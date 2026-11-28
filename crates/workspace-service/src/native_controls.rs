@@ -1762,7 +1762,7 @@ fn standalone_status_question(request: &Value, has_capture: bool) -> bool {
             && !request["attachments"].as_array().is_some_and(Vec::is_empty)
         || request.as_object().is_none_or(|fields| {
             fields.keys().any(|key| !matches!(
-                key.as_str(), "projectId" | "executionId" | "requestId" | "action" | "text" | "attachments"
+                key.as_str(), "projectId" | "executionId" | "requestId" | "action" | "text" | "attachments" | "expectedVersion"
             ))
         })
     {
@@ -1778,7 +1778,8 @@ fn standalone_status_question(request: &Value, has_capture: bool) -> bool {
             | "what are you waiting for?" | "why are you waiting?"
             | "статус?" | "статус задачи?" | "какой статус?" | "какой статус задачи?"
             | "как продвигается задача?" | "чего ждёшь?" | "чего ждешь?"
-            | "чего ты ждёшь?" | "чего ты ждешь?" | "чего ты ждешь сейчас?"
+            | "чего ты ждёшь?" | "чего ты ждешь?" | "чего ты ждёшь сейчас?" | "чего ты ждешь сейчас?"
+            | "что ты сейчас ждёшь?" | "что ты сейчас ждешь?"
     )
 }
 
