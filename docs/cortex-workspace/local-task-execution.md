@@ -1365,6 +1365,8 @@ A created sprint has two graphs. The **approved plan** (`Plan vN`) is the plan v
 
 **Execution order.** The reply's `order {mode, queueState, working, notStarted}` is the single projection the desktop uses. Working tasks come first, in the durable order in which they started (`startOrder`; unknown order sorts last). Not-started tasks follow by `rank` (1-based) from the same readiness and priority rule the queue applies: Hybrid ranks behind a prerequisite that is Ready to merge or Done, Automatic only behind Done; picks that assume a running prerequisite settles are `conditional`. Unranked tasks follow in priority order with a `reason` (`task_missing`, `task_state_unknown`, `sprint_closed`, `queue_paused`, `queue_held`, `queue_complete`, `queue_blocked`, `dependencies_blocked`, `native_worktree_unavailable`). `next` is set on at most one task, only for a running queue with a live runtime; it is the current candidate, not a reservation. In Manual the ranks are suggestions and nothing is Next. Board, List and the queue bar of a sprint show this order (Working before Not started, then blocked, paused and unknown tasks with their reason); the status text reads "Next in", "Queued 2nd in" or, in Manual, "Suggested 2nd in". The All work view keeps its global grouping; only the tasks of one sprint are ordered within the places they already hold.
 
+When a declared typed output is unavailable and blocks Automatic, the queue stays paused across scheduler checks. The hold changes only when observable readiness changes.
+
 The live read and both edits are owner actions of the local desktop. Paired remote devices are refused all three, and the model-facing `sprint_graph` read keeps its contract and scope.
 
 ### Re-checking the sprint after an owner change

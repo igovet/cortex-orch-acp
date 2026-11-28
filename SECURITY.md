@@ -25,7 +25,8 @@ proof gates producer completion. Missing current outputs trigger bounded
 replanning, with published reports retained as history. A scoped
 consumer can read only its declared typed inputs through the sprint result
 tool. Reopening or replanning the producer invalidates earlier evidence.
-Manual dispositions never qualify an output.
+Manual dispositions never qualify an output. Automatic rechecks this evidence
+while paused and retains the same hold while the observable blocker persists.
 
 Core's assignment worktree journal binds the exact runtime node, plan revision,
 owner epoch and verified Git checkout in the logical project's existing channel

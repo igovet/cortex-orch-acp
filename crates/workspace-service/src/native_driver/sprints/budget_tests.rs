@@ -3199,6 +3199,67 @@ async fn automatic_sprint_repairs_content_unknown_without_pausing_or_touching_un
 }
 
 #[tokio::test]
+async fn automatic_sprint_keeps_typed_output_hold_on_an_unstarted_consumer() {
+    let (_scratch, _folder, service, runtime, project, _, _) =
+        automatic_fixture("dev", "main", "main").await;
+    let card = task_sprint(&service, &project, json!({
+        "action":"create","description":"Typed prerequisite","runMode":"automatic",
+        "targetBranch":"dev","checkout":{"kind":"main"}
+    })).await;
+    let plan = json!({"version":1,"items":[
+        {"key":"producer","title":"Produce","description":"Publish a verified artifact.","dependsOn":[],
+         "produces":[{"name":"decision","version":"1","kind":"markdown"}]},
+        {"key":"consumer","title":"Consume","description":"Use the verified artifact.","dependsOn":["producer"],
+         "consumes":[{"from":"producer","name":"decision","version":"1","kind":"markdown"}]}
+    ]});
+    call(&service, "product.sprint", &project, json!({
+        "action":"patch","sprintId":card,"patch":{"planning":"ready","plan":plan,"history":[plan]}
+    })).await;
+    let members = call(&service, "product.sprint", &project, json!({
+        "action":"materialize","sprintId":card,"planVersion":1
+    })).await["taskIds"].clone();
+    let (producer, consumer) = (members[0].as_str().unwrap(), members[1].as_str().unwrap());
+    call(&service, "product.sprint", &project, json!({
+        "action":"patch","sprintId":card,"patch":{"queueState":"running"}
+    })).await;
+
+    let initial = sprint(&service, &project, &card).await;
+    service.queue_pass(&project, &runtime, &initial).await.unwrap();
+    let producer_runtime = settled(&runtime, producer).await;
+    complete(&runtime, &producer_runtime, None).await;
+    let closed = call(&service, "product.task", &project, json!({
+        "action":"close","choice":"as_is","confirmed":true,"taskId":producer
+    })).await;
+    assert_eq!(closed["done"], true, "{closed}");
+    let board = call(&service, "product.board", &project, json!({})).await;
+    assert_eq!(board["tasks"][producer]["status"], "done");
+    assert_eq!(board["tasks"][producer]["notVerifiedByCortex"], true);
+
+    let running = sprint(&service, &project, &card).await;
+    service.queue_pass(&project, &runtime, &running).await.unwrap();
+    let held = sprint(&service, &project, &card).await;
+    assert_eq!(held["queueState"], "paused", "{held}");
+    assert_eq!(held["automaticQueue"]["kind"], "settlement_blocked");
+    assert_eq!(held["automaticQueue"]["code"], "deliverable_unverified");
+    assert_eq!(held["automaticQueue"]["taskId"], consumer);
+    assert!(held["automaticQueue"]["holdId"].is_string());
+    for _ in 0..3 {
+        service.queue_pass(&project, &runtime, &held).await.unwrap();
+        assert_eq!(sprint(&service, &project, &card).await, held);
+    }
+    let graph = call(&service, "product.sprint", &project, json!({
+        "action":"live_graph","sprintId":card
+    })).await;
+    assert_eq!(graph["order"]["queueState"], "paused");
+    assert_eq!(graph["order"]["working"], json!([]));
+    assert_eq!(graph["order"]["notStarted"], json!([{
+        "taskId":consumer,"rank":null,"reason":"deliverable_unverified","next":false,"conditional":false
+    }]));
+    assert!(service.native_tasks(&project).await.unwrap()[consumer]["executionId"].is_null());
+    service.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn automatic_sprint_finishes_exact_task_paths_then_starts_the_dependent() {
     let (_scratch, folder, service, runtime, project, id, tasks) =
         automatic_fixture("dev", "main", "main").await;

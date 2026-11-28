@@ -802,6 +802,7 @@ See [sprint planning limits](docs/cortex-workspace/local-task-execution.md#sprin
 Typed sprint dependencies let a plan name the exact version of a Markdown or
 JSON output a later task needs. The runtime checks the current immutable
 publication, independent review and verification before starting the consumer.
+Automatic keeps the queue paused while the same required output remains unavailable.
 [Typed sprint dependencies](docs/features/orchestration/index.md#typed-sprint-dependencies)
 
 Workspace saves a task from its description, then names it asynchronously through

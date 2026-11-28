@@ -604,31 +604,36 @@ pub(super) fn settling_hold(
         "settling":{"since":since,"owner":actor == BY_OWNER,"hold":original}})
 }
 
+fn deliverable_hold(code: &str) -> bool {
+    code.starts_with("deliverable_") || code == "invalid_deliverable_contract"
+}
+
 /// Codes the running queue derives again from the task once its effects are
 /// known, without repeating any effect. Any other settled hold is restored as it was.
 fn rederived(kind: &str, code: &str) -> bool {
     kind == "continuation"
         || kind == "settlement_blocked"
-            && matches!(
-                code,
-                "task_failed"
-                    | "task_blocked"
-                    | "task_recovery"
-                    | "task_stopped"
-                    | "task_paused"
-                    | "task_state_unknown"
-                    | "dependencies_blocked"
-                    | "task_missing"
-                    | "conflict_resolving"
-                    | "task_conflict"
-                    | "queue_blocked"
-                    | "archived_task"
-                    | "stale_result"
-                    | "workspace_drift"
-                    | "task_files_changed"
-                    | "review_required"
-                    | "automatic_acceptance_blocked"
-            )
+            && (deliverable_hold(code)
+                || matches!(
+                    code,
+                    "task_failed"
+                        | "task_blocked"
+                        | "task_recovery"
+                        | "task_stopped"
+                        | "task_paused"
+                        | "task_state_unknown"
+                        | "dependencies_blocked"
+                        | "task_missing"
+                        | "conflict_resolving"
+                        | "task_conflict"
+                        | "queue_blocked"
+                        | "archived_task"
+                        | "stale_result"
+                        | "workspace_drift"
+                        | "task_files_changed"
+                        | "review_required"
+                        | "automatic_acceptance_blocked"
+                ))
 }
 
 /// Which unknown effects a sprint task's runtime has, read from the same receipts
@@ -2515,23 +2520,14 @@ impl Service {
                     )
                     .await?;
                 }
-                (
-                    "settlement_blocked",
-                    "queue_blocked"
-                    | "dependencies_blocked"
-                    | "archived_task"
-                    | "task_missing"
-                    | "conflict_resolving"
-                    | "task_conflict"
-                    | "task_paused"
-                    | "task_blocked"
-                    | "task_recovery"
-                    | "task_failed"
-                    | "task_stopped"
-                    | "task_state_unknown",
-                    _,
+                ("settlement_blocked", code, _) if deliverable_hold(code) || matches!(
+                    code,
+                    "queue_blocked" | "dependencies_blocked" | "archived_task" | "task_missing"
+                    | "conflict_resolving" | "task_conflict" | "task_paused" | "task_blocked"
+                    | "task_recovery" | "task_failed" | "task_stopped" | "task_state_unknown"
                 ) => {
-                    // Observe current conditions, not an unconditional clear/re-pause loop.
+                    // A typed-input hold belongs to a draft that has no result
+                    // to settle. Re-evaluate it using the same rule that saved it.
                     let hold = members
                         .iter()
                         .filter(|id| !settled(id))
