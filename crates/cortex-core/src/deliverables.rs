@@ -231,13 +231,7 @@ fn resolve(
     {
         return blocked("deliverable_unverified", Some(input));
     }
-    let completed: bool = db.query_row(
-        "SELECT (?4 OR EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?1 AND id>?2 AND type='TASK_STATE_CHANGED'
-             AND json_extract(payload_json,'$.state')='COMPLETED'))
-         AND NOT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?1 AND id>?3
-             AND type IN ('OWNER_TASK_RESOLVED','USER_FORCE_FINISHED'))",
-        (&runtime, verification_id, since, completing), |r| r.get(0),
-    )?;
+    let completed = completion_keeps_deliverable(db, &runtime, since, verification_id, completing)?;
     let independent: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runtime_events e
          JOIN runtime_nodes n ON n.task_id=e.task_id AND n.assignment_ref=json_extract(e.payload_json,'$.assignment_ref')
@@ -417,6 +411,37 @@ fn accepted_publication(
         return blocked("deliverable_invalid_evidence", Some(input));
     }
     Ok(Ok(Publication { assignment, attempt, request, event: publication, result, report, sha256, entry }))
+}
+
+/// Administrative closure can preserve an already completed result. Any
+/// unverified disposition still blocks handoff for this generation.
+fn completion_keeps_deliverable(
+    db: &Connection,
+    runtime: &str,
+    since: i64,
+    verification_id: i64,
+    completing: bool,
+) -> CoreResult<bool> {
+    Ok(db.query_row(
+        "WITH completion AS (
+             SELECT min(id) AS id FROM runtime_events
+              WHERE task_id=?1 AND id>?2 AND type='TASK_STATE_CHANGED'
+                AND json_extract(payload_json,'$.state')='COMPLETED'
+         )
+         SELECT (?4 OR completion.id IS NOT NULL) AND NOT EXISTS(
+             SELECT 1 FROM runtime_events e WHERE e.task_id=?1 AND e.id>?3
+               AND (e.type='USER_FORCE_FINISHED' OR (
+                   e.type='OWNER_TASK_RESOLVED' AND (
+                       completion.id IS NULL OR e.id<=completion.id
+                       OR json_type(e.payload_json,'$.certified') IS NOT 'true'
+                       OR json_type(e.payload_json,'$.processes_unconfirmed') IS NOT NULL
+                       OR json_type(e.payload_json,'$.disposition') IS NOT NULL
+                   )
+               ))
+         ) FROM completion",
+        (runtime, verification_id, since, completing),
+        |r| r.get(0),
+    )?)
 }
 
 /// Review and verification require every declared output in the current
@@ -605,4 +630,53 @@ pub fn read_for_consumer(
     Ok(json!({"deliverable":entry,"binding":binding,
         "binding_token":binding_token,
         "binding_status":if is_bound {"bound"} else {"prospective_replan"}}))
+}
+
+#[cfg(test)]
+mod completion_gate_tests {
+    use super::*;
+
+    #[test]
+    fn only_confirmed_administrative_close_after_verified_completion_preserves_output() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY, task_id TEXT, type TEXT, payload_json TEXT)",
+        )
+        .unwrap();
+        let add = |id, kind: &str, payload: Value| {
+            db.execute(
+                "INSERT INTO runtime_events VALUES(?,'producer',?,?)",
+                (id, kind, payload.to_string()),
+            )
+            .unwrap();
+        };
+        add(10, "TASK_STATE_CHANGED", json!({"state":"COMPLETED"}));
+        let ready = |since, verified, completing| {
+            completion_keeps_deliverable(&db, "producer", since, verified, completing).unwrap()
+        };
+        assert!(ready(1, 9, false));
+
+        for (id, kind, payload) in [
+            (11, "OWNER_TASK_RESOLVED", json!({"certified":true})),
+            (12, "OWNER_TASK_RESOLVED", json!({"certified":false})),
+            (13, "OWNER_TASK_RESOLVED", json!({})),
+            (14, "OWNER_TASK_RESOLVED", json!({"certified":1})),
+            (15, "OWNER_TASK_RESOLVED", json!({"certified":"true"})),
+            (16, "OWNER_TASK_RESOLVED", json!({"certified":true,"disposition":"external"})),
+            (17, "OWNER_TASK_RESOLVED", json!({"certified":true,"processes_unconfirmed":true})),
+            (18, "USER_FORCE_FINISHED", json!({"certified":true})),
+            (8, "OWNER_TASK_RESOLVED", json!({"certified":true})),
+        ] {
+            add(id, kind, payload);
+            assert_eq!(ready(1, 9, false), id == 11, "event {id}");
+            db.execute("DELETE FROM runtime_events WHERE id=?", [id]).unwrap();
+        }
+
+        add(11, "OWNER_TASK_RESOLVED", json!({"certified":true}));
+        add(12, "TASK_REOPENED", json!({}));
+        assert!(!ready(12, 13, false));
+        assert!(ready(12, 13, true));
+        add(14, "TASK_STATE_CHANGED", json!({"state":"COMPLETED"}));
+        assert!(ready(12, 13, false));
+    }
 }

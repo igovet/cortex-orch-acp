@@ -119,6 +119,32 @@ pub(super) async fn run(replan: bool, automatic: bool) -> CoreResult<()> {
             }
         }
     }).await.expect("typed producer did not settle");
+    if !replan {
+        let (execution, version): (String, i64) = store.read(|db| {
+            Ok(db.query_row(
+                "SELECT execution_id, version FROM workspace_tasks WHERE project_id=? AND task_id=?",
+                (&project, a),
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })?;
+        let closed = service.control_execution(json!({
+            "projectId":project,"executionId":execution,"expectedVersion":version.to_string(),
+            "requestId":"a-administrative-close","action":"close_task","confirmed":true
+        })).await?;
+        assert_eq!(closed["state"], "COMPLETED");
+        let closure: bool = store.read(|db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?
+                 AND type='OWNER_TASK_RESOLVED' AND json_type(payload_json,'$.certified')='true')",
+                [&a_runtime], |r| r.get(0),
+            )?)
+        })?;
+        assert!(closure);
+        assert_eq!(
+            store.read(|db| cortex_core::deliverables::ready(&store, db, &project, b))?.unwrap(),
+            vec![requirement.clone()],
+        );
+    }
     let report = requirement["report_id"].as_str().unwrap();
     let path = store
         .key()
@@ -193,12 +219,29 @@ pub(super) async fn run(replan: bool, automatic: bool) -> CoreResult<()> {
         return Ok(());
     }
     service.stop().await.unwrap();
-    // Core's real reopen transition invalidates the old immutable output. The same
-    // report remains in the report store but cannot admit the next consumer.
-    store.write(|db| {
-        assert!(cortex_core::lifecycle::domain::reopen_tx(db, &a_runtime)?);
-        Ok(())
+    // Explicit owner rework establishes a new generation even after a certified close.
+    let (execution, version, actor, epoch): (String, i64, String, i64) = store.read(|db| {
+        Ok(db.query_row(
+            "SELECT w.execution_id,w.version,p.activated_by,e.owner_epoch
+             FROM workspace_tasks w JOIN workspace_projects p USING(project_id)
+             JOIN workspace_executions e ON e.execution_id=w.execution_id
+             WHERE w.project_id=? AND w.task_id=?",
+            (&project, a),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?)
     })?;
+    let reworked = cortex_core::workspace::control::rework(
+        &store, &project, &actor,
+        &json!({"projectId":project,"action":"rework","taskId":a,"executionId":execution,
+            "expectedVersion":version.to_string(),"ownerEpoch":epoch.to_string(),
+            "requestId":"a-rework","text":"Produce the next version of the sample."}),
+        None,
+        cortex_core::workspace::control::ReworkDisposition {
+            archived: false, closed: true, integrated: false, target: None,
+            history: json!({}), worktree_root: &fixture.0,
+        },
+    )?;
+    assert_eq!(reworked["state"], "PLANNING");
     assert_eq!(
         store
             .read(|db| cortex_core::deliverables::ready(
