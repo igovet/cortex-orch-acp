@@ -1314,8 +1314,9 @@ Sprints have three run modes. **Manual** starts each ready task yourself. **Hybr
 task at a time and stops each passing result at Ready to merge, so you confirm each merge. **Automatic**
 runs the queue in the project folder's current branch (separate worktrees are refused), accepts passing
 results under the same rules, commits them locally on that branch and reaches Done without per-task owner
-action. Hybrid and Automatic send repairable results and failed runs with known effects back to the
-coordinator by themselves. When the queue needs an owner decision, **Open task** opens the conversation
+action. Automatic also recognizes an external commit of the exact accepted content
+on the target branch and finishes without making another commit. Hybrid and Automatic
+send repairable results and failed runs with known effects back to the coordinator by themselves. When the queue needs an owner decision, **Open task** opens the conversation
 with a pinned card that lists what is asked: you can let the agent fix it once more, authorize Automatic
 to finish an eligible version on the named branch (Hybrid: accept it with its recorded checks), or close
 the task as is. Closing as is keeps pending files in the project folder and lets the queue proceed once

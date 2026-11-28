@@ -1352,6 +1352,11 @@ not hold). Repeating a successful deletion returns its recorded result.
 
 Only a clean worktree with recorded app-creation provenance and a matching Git checkout may be removed, using non-forcing Git removal. Dirty, unproven legacy or unavailable worktrees are retained and their paths are shown in a dismissible notice. The project folder and all Git branches (including unmerged commits) remain untouched. This does not grant permission to discard files. Successful deletion updates the window immediately from the service acknowledgement; a background refresh cannot resurrect deleted tasks. Bulk deletion skips per-task VACUUM, leaving physical space reclamation to ordinary cleanup.
 
+Automatic recognizes an external commit of the exact accepted content on the current
+target branch. The commit must directly follow the accepted Git base, and the complete
+working-tree, index and commit contents must agree. Automatic records completion
+without staging or committing anything.
+
 ## Live sprint graph and execution order
 
 A created sprint has two graphs. The **approved plan** (`Plan vN`) is the plan version that Create tasks materialized. The service protects the materialized plan and its history from generic sprint updates. The **live sprint** is what the service actually runs: every task bound to the sprint, including drafts added later with **New task**, with the dependencies saved on each task (`product.tasks[id].dependencies`). After creation the sprint page opens on **Live sprint**. **Approved plan vN** and past versions stay one press away, read-only, and keep each plan row's task state, matched to its task by stable task ID. A line on the live page says how many tasks are not matched to the plan or whose links differ from it.

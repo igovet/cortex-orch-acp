@@ -536,23 +536,43 @@ async fn integrate(
     if contained && !no_file_changes && !record["acceptance"]["committedDigest"].is_string() {
         return already_in_target();
     }
+    let path = match &binding { Some(w) => w.path.clone(), None => super::retention::task_path(root, record, git).await? };
+    let external_commit = if automatic && record["acceptance"]["automatic"] == true
+        && binding.is_none() && record["checkout"]["kind"] == "main"
+    {
+        match facts["targetBranch"].as_str() {
+            Some(target) => git.prove_external_accepted_commit(&path, record, target).await,
+            None => None,
+        }
+    } else {
+        None
+    };
+    let verification_record = if let Some(observed) = &external_commit {
+        // Apply the same result identity mapping as a Workspace Commit.
+        // Completion independently rechecks the current checkout and receipts.
+        inspected["acceptance"]["committedDigest"] = json!(observed.digest);
+        &inspected
+    } else {
+        record
+    };
     let verified = verified_result(
         root,
         project,
         task,
         &params["digest"],
-        record,
+        verification_record,
         "Only a completed runtime result can be accepted.",
         automatic,
     )
     .await?;
-    let path = match &binding { Some(w) => w.path.clone(), None => super::retention::task_path(root, record, git).await? };
     if record["requiresFreshResult"]
         == serde_json::json!({"resultId":verified["resultId"],"version":verified["version"]})
     {
         return Err(refuse("review_required", "The source changed after this result. Run fresh checks and review the new result before integration."));
     }
-    if truth(&record["acceptedRevision"]) && !(binding.is_some() && record["acceptance"]["committedDigest"].is_string()) {
+    if truth(&record["acceptedRevision"]) && external_commit.is_none()
+        && !(binding.is_some() && record["acceptance"]["committedDigest"].is_string())
+    {
         let current = super::legacy_source::capture(&path).map_err(context::core)?;
         if current.as_deref() != record["acceptedRevision"].as_str()
             && !own_files_intact_since_acceptance(root, project, task, record, &path)?
@@ -660,12 +680,13 @@ async fn integrate(
     // changes), so this does not turn unknown work into a successful finish.
     let attributed_landed = automatic && source == target && task_already_landed(&facts);
     let verified_no_effect = automatic
+        && external_commit.is_none()
         && source == target
         && !attributed_landed
         && facts["commitAvailable"] != true
         && !facts["repairPaths"].is_array()
         && accepted_without_pending_effects(root, &path, project, task, target, record, git).await?;
-    let already_landed = attributed_landed || verified_no_effect;
+    let already_landed = attributed_landed || verified_no_effect || external_commit.is_some();
     if source == target {
         if method != "commit" {
             return Err(refuse("same_branch", format!("This task is already on {target}. Use Commit to this branch, or confirm Close task; there is no branch integration.")));
@@ -737,7 +758,7 @@ async fn integrate(
         effects::private_index(&path, git).await?;
     }
     let mut pending_paths = Vec::new();
-    if method == "commit" {
+    if method == "commit" && external_commit.is_none() {
         let current = task_facts_git::read_for_finish(root, &inspected, task, git).await?;
         let unchanged = if verified_no_effect {
             !current["repairPaths"].is_array() && current["commitAvailable"] != true
@@ -807,6 +828,7 @@ async fn integrate(
         automatic,
         already_landed,
         verified_no_effect,
+        external_commit: external_commit.as_ref(),
         owned_worktree: binding.is_some(),
     };
     let outcome = effects::apply(&plan, &mut product, git).await;

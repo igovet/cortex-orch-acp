@@ -2200,6 +2200,30 @@ impl Git {
         }
         Ok(())
     }
+    /// An external commit can carry the accepted identity only for the same
+    /// project-folder branch, exact direct parent, and complete accepted content.
+    pub(super) async fn prove_external_accepted_commit(
+        &mut self,
+        path: &Path,
+        record: &Value,
+        target: &str,
+    ) -> Option<crate::native_effects::CommitObservation> {
+        let source = accepted_commit_source(record, None)?;
+        let parent = source["head"].as_str()?;
+        if source["branch"] != target
+            || !valid_sha(parent)
+            || self.out(path, &["rev-parse", "HEAD"]).await.ok()?.trim() == parent
+            || !self.operation(path).await.ok()?.is_null()
+        {
+            return None;
+        }
+        let (actual_parent, observed) =
+            tokio::time::timeout(Duration::from_secs(30), self.prove_accepted_commit(path))
+                .await
+                .ok()??;
+        (actual_parent == parent && observed.branch == target && source["content"] == observed.content)
+            .then_some(observed)
+    }
     /// A normal, clean single-parent commit. Compare its entire Git tree with the
     /// bounded raw-byte witness: status alone can hide filters, staged variants or
     /// index visibility flags.

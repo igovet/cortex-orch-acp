@@ -4204,6 +4204,58 @@ async fn automatic_sprint_closes_already_landed_work_without_an_extra_commit() {
 }
 
 #[tokio::test]
+async fn automatic_sprint_recognizes_only_exact_external_commit_after_acceptance() {
+    for matches_accepted in [true, false] {
+        let (_scratch, folder, service, runtime, project, id, tasks) =
+            automatic_fixture("dev", "main", "main").await;
+        let mut jobs = Jobs::default();
+        service.sprint_pass(&project, &runtime, &mut jobs, false).await.unwrap();
+        let task = settled_peer(&runtime, &tasks[0]).await;
+        let original_head = git_fixture(&folder, &["rev-parse", "HEAD"]);
+
+        std::fs::write(folder.join("work.txt"), "reviewed unstaged changes\n").unwrap();
+        assert_eq!(git_fixture(&folder, &["diff", "--name-only"]), "work.txt");
+        assert!(git_fixture(&folder, &["diff", "--cached", "--name-only"]).is_empty());
+        verified_fixture(&runtime, task, false).await;
+        let accepted = call(&service, "product.task", &project,
+            json!({"action":"auto_ready","taskId":tasks[0]})).await;
+        assert_eq!(accepted["accepted"], true, "{accepted}");
+        let before = call(&service, "product.board", &project, json!({})).await;
+        assert_eq!(before["tasks"][&tasks[0]]["acceptance"]["commitSource"]["head"], original_head);
+        assert!(before["tasks"][&tasks[0]]["acceptance"]["committedDigest"].is_null());
+
+        if !matches_accepted {
+            std::fs::write(folder.join("work.txt"), "different unreviewed changes\n").unwrap();
+        }
+        git_fixture(&folder, &["add", "--", "work.txt"]);
+        git_fixture(&folder, &["commit", "-qm", "External owner commit"]);
+        let external_head = git_fixture(&folder, &["rev-parse", "HEAD"]);
+        assert_eq!(git_fixture(&folder, &["rev-parse", "HEAD^"]), original_head);
+        let finish = service.automatic_sprint_action(&project, "automatic.finish",
+            json!({"sprintId":id,"taskId":tasks[0]})).await.unwrap();
+        let board = call(&service, "product.board", &project, json!({})).await;
+        let first = &board["tasks"][&tasks[0]];
+        if matches_accepted {
+            assert_eq!(finish["result"]["done"], true, "{finish}");
+            assert_eq!(first["status"], "done", "{first}");
+            assert_eq!(first["integration"]["sourceHead"], external_head);
+            assert_eq!(first["integration"]["committed"], false);
+            assert!(first["acceptance"]["committedDigest"].is_string());
+            service.sprint_pass(&project, &runtime, &mut jobs, false).await.unwrap();
+            assert!(service.native_tasks(&project).await.unwrap()[&tasks[1]]["executionId"].is_string());
+        } else {
+            assert_eq!(finish["code"], "stale_result", "{finish}");
+            assert_eq!(first["status"], "ready_to_merge", "{first}");
+            assert!(first["acceptance"]["committedDigest"].is_null());
+            assert!(service.native_tasks(&project).await.unwrap()[&tasks[1]]["executionId"].is_null());
+        }
+        assert_eq!(git_fixture(&folder, &["rev-parse", "HEAD"]), external_head);
+        assert!(git_fixture(&folder, &["status", "--porcelain"]).is_empty());
+        service.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn automatic_sprint_closes_verified_clean_git_tree_without_write_attribution() {
     let (_scratch, folder, service, runtime, project, id, tasks) =
         automatic_fixture("dev", "main", "main").await;

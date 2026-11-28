@@ -33,6 +33,7 @@ pub(super) struct Plan<'a> {
     pub automatic: bool,
     pub already_landed: bool,
     pub verified_no_effect: bool,
+    pub external_commit: Option<&'a crate::native_effects::CommitObservation>,
     pub owned_worktree: bool,
 }
 
@@ -166,7 +167,17 @@ fn fresh(plan: &Plan<'_>) -> Value {
 }
 pub(super) async fn apply(plan: &Plan<'_>, product: &mut Value, git: &mut Git) -> Result<Value> {
     let path = plan.path;
-    if plan.automatic {
+    if let Some(expected) = plan.external_commit {
+        let record = &product["tasks"][plan.task];
+        if !git.prove_external_accepted_commit(path, record, plan.target).await
+            .is_some_and(|actual| actual.head == expected.head && actual.digest == expected.digest)
+        {
+            return Err(refuse(
+                "workspace_drift",
+                "The accepted external commit changed before automatic finish. No commit was attempted.",
+            ));
+        }
+    } else if plan.automatic {
         // Do not land on a branch or checkout that changed during admission.
         let branch = git.out(path, &["branch", "--show-current"]).await?;
         let observed =
@@ -207,6 +218,12 @@ pub(super) async fn apply(plan: &Plan<'_>, product: &mut Value, git: &mut Git) -
         .to_owned();
     if plan.verified_no_effect && product["tasks"][plan.task]["acceptance"]["commitSource"]["head"] != source_head {
         return Err(refuse("workspace_drift", "The accepted Git tree changed before automatic finish."));
+    }
+    if let Some(expected) = plan.external_commit {
+        if expected.head != source_head {
+            return Err(refuse("workspace_drift", "The accepted external commit changed before automatic finish."));
+        }
+        product["tasks"][plan.task]["acceptance"]["committedDigest"] = json!(expected.digest);
     }
     if plan.method == "commit" {
         done(
