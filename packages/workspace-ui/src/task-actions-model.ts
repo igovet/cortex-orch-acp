@@ -24,7 +24,7 @@ export type TaskAction = {
 /** Open at the panel that owns the next decision. */
 export const taskRoute = (v: TaskView): Route => automaticAcceptanceHold(v) ? decisionRoute(v) : { name: "task", machine: v.machine.id, task: v.id };
 
-type ActionScope = Pick<Ws, "go" | "select" | "inspectable" | "gate" | "can" | "t" | "open" | "run" | "stopTask" | "closeTask" | "archiveTask" | "returnForRework" | "noOpener" | "externalLabel"> & {
+type ActionScope = Pick<Ws, "copyText" | "go" | "select" | "inspectable" | "gate" | "can" | "t" | "open" | "run" | "stopTask" | "closeTask" | "archiveTask" | "returnForRework" | "noOpener" | "externalLabel"> & {
   store: Pick<Ws["store"], "index" | "state" | "clock" | "pendingTask">;
   router: Pick<Ws["router"], "route">;
   panels: Pick<Ws["panels"], "pins" | "togglePin">;
@@ -111,7 +111,7 @@ export function taskActionsFor(v: TaskView, ws: ActionScope): TaskAction[] {
     () => ws.run({ type: "open_editor", projectId: project.id, ...(checkout ? { checkoutId: checkout.id } : {}) }),
     noEditor ?? (missingWorktree ? "Worktree unavailable" : undefined),
     { group: "workspace", sub: !noEditor && missingWorktree ? "This task’s worktree is no longer available. Refresh the project." : undefined });
-  add("copy_branch", "Copy branch", "branch", () => { void navigator.clipboard?.writeText(task.checkout.branch); }, undefined, { group: "workspace" });
+  add("copy_branch", "Copy branch", "branch", () => ws.copyText(task.checkout.branch), undefined, { group: "workspace" });
   add("diagnostics", "Diagnostics", "help", () => ws.go({ name: "settings", section: "diagnostics", machine: machine.id }), undefined, { group: "workspace" });
   return result;
 }

@@ -393,8 +393,9 @@ impl crate::Service {
             if reply["ok"] == true && !self.state.lock().await.native.contains_key(project) {
                 let product = if fact_bundle { &mut reply["result"]["product"] } else { &mut reply["result"] };
                 if let Some(tasks) = product.get_mut("tasks").and_then(Value::as_object_mut) {
-                    for task in tasks.values_mut().filter(|task| task["reworkAvailable"] == true) {
+                    for task in tasks.values_mut().filter(|task| task["reworkAvailable"] == true || task["resultReworkAvailable"] == true) {
                         task["reworkAvailable"] = json!(false);
+                        task.as_object_mut().unwrap().remove("resultReworkAvailable");
                         task["reworkUnavailableReason"] = json!("project_inactive");
                         task["reworkWarnings"] = json!([]);
                         for key in ["reworkVersion", "reworkOwnerEpoch", "reworkExecutionId"] {
@@ -434,7 +435,7 @@ impl crate::Service {
         let project = call.project_id.ok_or_else(|| task_rework::error("invalid_project"))?;
         let mut request = call.params;
         if request.as_object().is_none_or(|p| p.keys().any(|k| !matches!(k.as_str(),
-            "action" | "taskId" | "executionId" | "requestId" | "expectedVersion" | "ownerEpoch" | "text" | "attachments"
+            "action" | "taskId" | "executionId" | "requestId" | "expectedVersion" | "ownerEpoch" | "text" | "attachments" | "resultVersion" | "resultDigest"
         ))) {
             return Err(task_rework::error("invalid_request"));
         }
@@ -455,6 +456,14 @@ impl crate::Service {
                 .map_err(|_| task_rework::error("invalid_request"))?;
             workspace_protocol::validate("Decimal", &request["ownerEpoch"])
                 .map_err(|_| task_rework::error("stale_epoch"))?;
+        }
+        if request.get("resultVersion").is_some() || request.get("resultDigest").is_some() {
+            if request["executionId"].is_null()
+                || !request["resultVersion"].as_str().is_some_and(|s| s.parse::<i64>().is_ok())
+                || !request["resultDigest"].as_str().is_some_and(|s| !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control))
+            {
+                return Err(task_rework::error("invalid_request"));
+            }
         }
         if !request["text"].as_str().is_some_and(|text| !text.trim().is_empty() && text.chars().count() <= 32_000) {
             return Err(task_rework::error("invalid_message"));
@@ -1099,16 +1108,27 @@ mod lane_tests {
         assert_eq!(result.unwrap()["code"], "invalid_task");
 
         let held = service.helper.owner_accepts.clone().acquire_owned().await.unwrap();
+        // Virtual time is for the lane deadlines, not for scheduling socket I/O.
+        // Wait for the request bytes to be readable before polling the client
+        // into the held lane; do not guess readiness with a sleep.
+        tokio::time::resume();
         let (mut peer, socket) = tokio::net::UnixStream::pair().unwrap();
-        let client = tokio::spawn(service.clone().client(socket));
         crate::write_frame(&mut peer, &json!({
             "jsonrpc":"2.0","id":1,"method":"machine.call",
             "params":{"op":"product.task","projectId":project_id,"params":{"action":"accept"}}
         })).await.unwrap();
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        assert!(!client.is_finished());
+        socket.readable().await.unwrap();
+        let client = service.clone().client(socket);
+        tokio::pin!(client);
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(client.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        }).await;
         drop(peer);
-        tokio::time::timeout(Duration::from_secs(1), client).await.unwrap().unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(1), client)
+            .await
+            .expect("client did not cancel an Accept queued at disconnect")
+            .unwrap();
         drop(held);
         assert_eq!(service.helper.owner_accepts.available_permits(), 1);
         drop(ordinary);

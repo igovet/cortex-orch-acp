@@ -19,7 +19,7 @@ import { CHECK_ICON } from "./worker";
 export type WsDialog =
   | { kind: "edit-task"; taskId: string }
   | { kind: "accept"; taskId: string; automaticFinish?: NonNullable<ReturnType<typeof automaticFinishOffer>> }
-  | { kind: "changes"; taskId: string; text?: string }
+  | { kind: "changes"; taskId: string; text?: string; attachments?: import("@cortex/workspace-domain").AttachmentInput[]; result?: { digest: string; sourceVersion?: string }; sent?: () => void }
   | { kind: "cortex"; taskId: string }
   | { kind: "clear-legacy-merge"; taskId: string }
   | { kind: "merge"; taskId: string; how: "squash" | "pr" }
@@ -118,14 +118,25 @@ function Changes(props: { d: Of<"changes">; onClose: () => void }) {
   const view = useTask(props.d.taskId);
   const [text, setText] = createSignal(props.d.text ?? "");
   const files = createAttachments(), mic = createDictation();
-  const send = () => { if (text().trim() && !files.busy()) ws.ok({ type: "request_changes", taskId: props.d.taskId, text: text(), attachments: files.files(), now: ws.store.clock() }, () => { props.onClose(); }); };
+  if (props.d.attachments) files.set(props.d.attachments);
+  const expected = props.d.result ?? view().task.result;
+  const changed = () => !!expected && (view().task.result?.digest !== expected.digest || view().task.result?.sourceVersion !== expected.sourceVersion);
+  const [sending, setSending] = createSignal(false);
+  const send = async () => {
+    if (changed() || sending() || !text().trim() || files.busy()) return;
+    setSending(true);
+    try {
+      const receipt = await ws.run({ type: "request_changes", taskId: props.d.taskId, text: text(), attachments: files.files(), now: ws.store.clock() });
+      if (receipt.ok) { props.d.sent?.(); props.onClose(); }
+    } finally { setSending(false); }
+  };
   return <>
     <Head title={`Request changes to v${view().task.result?.version ?? ""}`} close="Cancel" onClose={props.onClose} />
     <div class="dlg-b">
       <MessageComposer class="mc-inline" label="What should change" placeholder="Say what should change. Tag @files or use /skills." text={text()} onText={setText} files={files} mic={mic} autofocus
         suggest={{ projectId: view().task.projectId, taskId: props.d.taskId, skills: true }}
         effect="Sending reopens this task. Any acceptance of this version goes away." route={<TaskRoute settings={view().task.settings} />}
-        send={{ label: "Send and reopen", needs: "request_changes", why: text().trim() ? files.busy() ? "Wait for the files to finish attaching" : undefined : "Say what should change", go: send }} />
+        send={{ label: "Send and reopen", needs: "request_changes", why: changed() ? "The result changed. Reopen this request for the current version." : sending() ? "Sending…" : text().trim() ? files.busy() ? "Wait for the files to finish attaching" : undefined : "Say what should change", go: send }} />
     </div>
     <ActionBar place="dialog"><button class="btn btn-line btn-lg" onClick={() => props.onClose()}>Cancel</button></ActionBar>
   </>;

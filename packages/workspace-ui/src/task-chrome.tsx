@@ -1,3 +1,4 @@
+import { externalWaiters } from "./session-model";
 import { createEffect, createMemo, createSignal, For, on, Show, type JSX } from "solid-js";
 import { capabilityOf, taskRenamable, type Task } from "@cortex/workspace-domain";
 import { asOf, automaticAcceptanceHold, checkCounts, clock, dayClock, engineLimits, humanStatus, nothingToCommit, sameBranch, windowTitle, sprintModeLabel, sprintTitle, type TaskView } from "./selectors";
@@ -129,7 +130,7 @@ export function TaskActions(props: { view: TaskView; git?: JSX.Element; place?: 
     </Show>;
   }
   return <>
-    <StallBadge task={task()} />
+    <Show when={!externalWaiters(model() ?? undefined).length}><StallBadge task={task()} /></Show>
     <Button id="answer" />
     <Button id="needed" />
     <Show when={!conversation()}>

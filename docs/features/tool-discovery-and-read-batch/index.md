@@ -40,9 +40,9 @@ naming the exact location, when the request exceeds its byte or depth bound
 (`request_too_large`, `invalid_arguments` at `calls`), an id repeats
 (`calls[i].id`), a member is not offered to the channel (`tool_not_available` at
 `calls[i].tool`) or a member's arguments do not match that tool's own schema
-(`calls[i].arguments`). Each member then runs, one at a time and in order,
-through exactly the handler a direct call of that tool uses, so it has the same
-guards, path rules, paging and size bounds. An inline `project_read` adds channel
+(`calls[i].arguments`). Each member uses the same guards, path rules, paging and size bounds as its
+direct call. Independent reads may overlap. The returned items always follow
+the original request order. An inline `project_read` adds channel
 read coverage just like a direct read; `project_git` retains its snapshot under
 its `request_key`. A refusal of a member, such as a private path, is that item's
 error in the standard shape.
@@ -76,7 +76,8 @@ Argument contracts and units live in the advertised schemas. Current limits:
   instead of recursively spilling; request a smaller original page.
 - Five seconds is a monotonic admission budget, not an interruptible read timeout.
 
-Execution is sequential and **not a snapshot or transaction**. Each native read
+Each member observes the state available to its own read. There is no shared
+transaction or point-in-time snapshot. Each native read
 retains its task/owner binding, authorization and cursor semantics. A native
 `next_cursor` or `next_offset`, failure, encoding or truncation flag remains
 inside that item's result unchanged. Caller-selected small pages avoid waste.
@@ -180,3 +181,57 @@ A missing client-dispatched malformed call, unsupported native cancellation inte
 Codex and Claude use the same model-facing `tools_discover` call to find Cortex tools and inspect an unfamiliar input schema. The engine's MCP client still obtains its initial registrations through the protocol handshake. An invalid argument response names the schema field and the failed constraint. For an atomic edit that fails to match, the field identifies the replacement in the ordered array.
 
 A supervised `command_run` that continues beyond five seconds after its launch handshake returns its reference and a pending state. The original channel can use `command_status` while continuing other work. An identical request key refers to the same command. Only the settled record supplies the final exit or failure.
+
+Workers can use `command_wait` for a running command from their own attempt and
+end the turn. The runtime waits for the supervisor, reads the retained outcome
+and continues the assignment. No worker status loop is needed. A host command
+started through `outside_command` can opt into this behavior with `allow_wait`.
+The original host permission applies to the foreground process. A failed exit,
+cancellation or lost outcome stays visible. An execution with an unknown
+outcome is never automatically run a second time to obtain a receipt.
+
+The no-paid native service probes cover completion of the foreground process
+and recovery after a service restart. They require the command backend on the
+test host. Run them sequentially from the checkout.
+
+```sh
+umask 022
+timeout --kill-after=5 900 ~/.cargo/bin/cargo test --locked --offline -p workspace-service --test native_desktop -- command-wait-probe
+timeout --kill-after=5 900 ~/.cargo/bin/cargo test --locked --offline -p workspace-service --test native_desktop -- command-wait-restart-probe
+```
+
+## Waiting for an external job
+
+An execution or review worker with project read access can use
+`external_job_wait` to observe an existing job's status file within its bound
+checkout. After a waiting response, the worker ends its turn. The runtime
+performs the bounded checks and continues the same assignment with its
+observation. An identical retry returns the current retained state. The wait leaves
+unrelated work running and grants no authority to start, restart, or cancel the job.
+
+A producer can publish a JSON object of up to 64 KiB atomically or append
+LF-terminated JSONL records. Each record identifies the run and declares it
+running, successful or failed. Cortex searches for the latest matching record
+within a bounded JSONL tail. Missing, incomplete or unmatched evidence leaves
+the job unconfirmed. Malformed complete evidence ends the wait with an error.
+A timeout ends the wait without establishing the job's result. A producer's declaration is an
+observation and cannot count as a passed Cortex check.
+
+Workspace Conversation and the worker detail can display the run identifier,
+last observation and, while the wait is active, the next check and deadline.
+Recovery retains the wait's identity. If the original worker session has ended,
+the service does not deliver the old continuation to another session.
+
+## Multiple tool calls in one turn
+
+An engine can send several ordinary MCP `tools/call` requests before it receives
+the first reply. Cortex matches each reply to its JSON-RPC request ID. A client
+can, for example, request two known source files through independent calls or
+combine them into one `read_batch`. Individual replies can become available
+in completion order. The batch always returns a single ordered array.
+
+Cortex limits the number of concurrent reads and orders operations that require
+exclusive access on the same connection. It authenticates the calling channel
+and applies the tool’s existing authorization. Engines decide when they have
+enough information to send multiple requests. If an engine waits for each
+reply, the transport cannot infer the next tool or its arguments.

@@ -1,3 +1,4 @@
+import { CopyButton } from "./message-copy";
 import { createMemo, createSignal, createUniqueId, For, onCleanup, Show } from "solid-js";
 import { draftNotice, WRITING_CHANGES } from "./copy";
 import { GitLetter } from "./diff";
@@ -75,8 +76,7 @@ function Status(props: { repo: ProjectRepo; c: RepoCheckout; codeAt: (path: stri
   };
   const last = () => props.repo.commits.find(x => x.branch === c().branch);
   const conflictTo = (): Route => ({ name: "task", machine: task()!.machine.id, task: task()!.id, tab: "changes", sub: "conflict" });
-  // The toolbar has no room for words. Its line of facts is what explains a control that is off (0 behind: nothing to pull),
-  // and a press on the control gives the whole reason.
+  // A disabled control refers to the checkout facts that explain its state.
   const facts = createUniqueId();
   const describe = (off: unknown) => off ? facts : undefined;
   return <aside class="side-pane" aria-label="Status" ref={revealCutIn}>
@@ -84,11 +84,11 @@ function Status(props: { repo: ProjectRepo; c: RepoCheckout; codeAt: (path: stri
       mid={<span tabindex="0" data-tooltip="Commits ahead of and behind the base branch" id={facts} class="cap muted trunc tnum">{c().ahead} ahead, {c().behind} behind <span class="mono">{c().base}</span><Show when={remote() && noUpstream()}>, no upstream</Show></span>}
       end={<>
         {/* Git is read when this page opens, after the owner's own Git action and when a task's work moves; this reads it now. */}
-        <button data-tooltip="" class="ib" aria-label="Refresh Git status" ref={refreshButton} onClick={() => void ws.busy(ws.store.refreshProjectFacts(props.repo.projectId, true), refreshButton)}><I n="refresh" /></button>
+        <button data-tooltip="Re-read local checkout status" class="btn git-cmd" aria-label="Refresh Git status" ref={refreshButton} onClick={() => void ws.busy(ws.store.refreshProjectFacts(props.repo.projectId, true), refreshButton)}><I n="refresh" /><span>Refresh</span></button>
         <Show when={remote()}>
-        <button data-tooltip="" class="ib" aria-label="Fetch" {...ws.needs("git_fetch")} aria-describedby={describe(ws.gate("git_fetch"))} onClick={() => ws.run({ type: "git_fetch", projectId: props.repo.projectId, now: ws.store.clock() })}><I n="refresh" /></button>
-        <button data-tooltip="" class="ib" data-why={pullBlocked()} aria-label={diverged() ? "Pull…" : "Pull"} {...ws.needs("git_pull")} aria-disabled={pullBlocked() || !ws.can("workspace.git_pull") ? "true" : undefined} aria-describedby={describe(pullBlocked() || !ws.can("workspace.git_pull"))} onClick={pull}><I n="download" /></button>
-        <button data-tooltip="" class="ib" aria-label="Push" {...ws.needs("git_push")} aria-describedby={describe(ws.gate("git_push"))} onClick={() => ws.open({ kind: "push", checkoutId: c().id })}><I n="upload" /></button>
+        <button data-tooltip="Fetch from remote" class="btn git-cmd" aria-label="Fetch" {...ws.needs("git_fetch")} aria-describedby={describe(ws.gate("git_fetch"))} onClick={() => ws.run({ type: "git_fetch", projectId: props.repo.projectId, now: ws.store.clock() })}><I n="cloud" /><span>Fetch</span></button>
+        <button data-tooltip="" class="btn git-cmd" data-why={pullBlocked()} aria-label={diverged() ? "Pull…" : "Pull"} {...ws.needs("git_pull")} aria-disabled={pullBlocked() || !ws.can("workspace.git_pull") ? "true" : undefined} aria-describedby={describe(pullBlocked() || !ws.can("workspace.git_pull"))} onClick={pull}><I n="download" /><span>{diverged() ? "Pull…" : "Pull"}</span></button>
+        <button data-tooltip="" class="btn git-cmd" aria-label="Push" {...ws.needs("git_push")} aria-describedby={describe(ws.gate("git_push"))} onClick={() => ws.open({ kind: "push", checkoutId: c().id })}><I n="upload" /><span>Push</span></button>
         </Show>
       </>} />
     <div class="gscroll">
@@ -131,7 +131,6 @@ function History(props: { repo: ProjectRepo; c: RepoCheckout }) {
   const [sha, setSha] = createSignal<string | null>(null);
   const selected = () => props.repo.commits.find(x => x.sha === sha()) ?? props.repo.commits[0];
   const title = (id: string | null) => id ? ws.store.index().byId.get(id)?.task.title ?? null : null;
-  const copy = () => { void navigator.clipboard?.writeText(selected().sha); };
   const row = (c: () => Commit) => <div class="hrow" role="option" tabindex="0" aria-selected={selected()?.sha === c().sha ? "true" : "false"} onClick={() => setSha(c().sha)} onKeyDown={e => { if (e.key === "Enter") setSha(c().sha); }}>
     <svg viewBox="0 0 56 34" aria-hidden="true"><For each={c().graph.paths}>{p => <path class={`g ${p.cls}`} d={p.d} />}</For><circle class={c().graph.dot.cls} cx={c().graph.dot.x} cy="17" r="3.5" /></svg>
     <span class="row hmsg"><span class="trunc">{c().message}</span><Show when={title(c().taskId)}>{t => <span class="tagc task"><I n="message" s={12} />{t()}</span>}</Show><For each={c().tags}>{tag => <span class="tagc w-wide">{tag}</span>}</For></span>
@@ -144,7 +143,7 @@ function History(props: { repo: ProjectRepo; c: RepoCheckout }) {
       <SectionHead class="cdetail-h" title={x().message}>
         <button class="btn btn-sm" {...ws.needs("revert_commit")} onClick={() => ws.open({ kind: "revert-commit", checkoutId: props.c.id, sha: x().sha, message: x().message })}>Revert commit…</button>
         <button class="btn btn-sm" {...ws.needs("create_branch")} onClick={() => ws.open({ kind: "branch", projectId: props.repo.projectId, at: x().sha })}>Create branch here</button>
-        <button class="btn btn-sm" onClick={copy}><I n="copy" s={12} />Copy SHA</button></SectionHead>
+        <CopyButton class="btn btn-sm" iconSize={12} label="Copy SHA" text={() => selected().sha} /></SectionHead>
       <div class="cap muted">{x().author}, {x().when}{title(x().taskId) ? `, in ${title(x().taskId)}` : ""}. {x().files} files, <span class="add">+{x().add}</span> <span class="del">−{x().del}</span>{props.repo.remote && !x().pushed ? ". Not pushed" : ""}</div>
     </div>}</Show>
   </>;

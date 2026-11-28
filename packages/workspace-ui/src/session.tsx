@@ -1,7 +1,10 @@
+import { ProjectCiEvidence } from "./project-release";
+import { ReleaseChecks } from "./release-qualification";
 import { createComputed, createEffect, createMemo, createSignal, For, Match, on, onCleanup, Show, Switch, useContext, type Accessor, type JSX } from "solid-js";
 import { capabilityOf, FEATURES, isOpen, type Activity, type Decision, type OwnerHoldAction, type TimelineEntry, type Worker } from "@cortex/workspace-domain";
 import { CodeView } from "./code";
 import { archiveRow, daysLeft } from "./archive-model";
+import { createResultQuestions, ResultQuestionHistory } from "./result-questions";
 import { AttachChips, Composer, TaskAttachments } from "./composer";
 import { questionCopy } from "./copy";
 import { useWs } from "./ctx";
@@ -17,8 +20,9 @@ import { inConflict, mergeControls, repoOf, sentence, taskCheckout } from "./rev
 import type { Route, TaskTab } from "./router";
 import { age, attemptsSpentOn, clock, humanStatus, ownerHold, replanStopping, reviewDeadEnd, sprintRoute, stopReason, type OwnerHold } from "./selectors";
 import { inTask } from "./status-text";
-import { attemptsByNode, closeBlocked, contextOf, coordinatorLine, duration, elapsedOf, isFinished, messageDelivery, reviewLine, workersOutcome, phases, recordedCoordinatorRoute, resumeState, sessionModel, taskSettings, tokens, unconfirmedState, verificationFace, workerState, workingNow, type SessionModel } from "./session-model";
-import { CORTEX, Pill, StopCommand, VERIFICATION, WorkerPane, WaitingIndicator, WorkingIndicator } from "./worker";
+import { attemptsByNode, closeBlocked, contextOf, coordinatorLine, duration, elapsedOf, isFinished, messageDelivery, reviewLine, workersOutcome, phases, recordedCoordinatorRoute, resumeState, sessionModel, taskSettings, tokens, unconfirmedState, verificationFace, workerLabel, workerState, workingNow, type SessionModel } from "./session-model";
+import { externalWaiters } from "./session-model";
+import { CORTEX, ExternalWaitLine, Pill, StopCommand, VERIFICATION, WorkerPane, WaitingIndicator, WorkingIndicator } from "./worker";
 import { TaskOwnerActions } from "./owner-actions";
 import { SpendLine } from "./task-spend";
 import { createOpenState, Fold, TextSteps } from "./feed";
@@ -160,10 +164,10 @@ function Plan(props: { m: SessionModel }) {
     return { text: w.status === "completed" && f.tone === "st-ok" ? "Done" : w.status === "pending" || w.status === "not_started" ? "Pending" : w.status === "working" ? "Running" : f.label, tone: f.tone, icon: f.icon, spin: f.spin };
   };
   return <div class="surface">
-    <div class="plan-h"><I n="list" s={14} class="faint" />Plan r{plan().revision}<span class="r">Executing {props.m.planDone} of {props.m.planTotal} done, {plan().note}</span></div>
+    <div class="plan-h"><I n="list" s={14} class="faint" />Plan r{plan().revision}<span class="r">Executing {props.m.planDone} of {props.m.planTotal} done{plan().note ? `, ${plan().note}` : ""}</span></div>
     <For each={plan().nodes}>{n => {
       const f = () => label(worker(n.workerId));
-      return <div class="node"><span class="s"><span class={`st ${f().tone}`}><I n={f().icon} s={14} class={f().spin ? "spin" : undefined} />{f().text}</span></span>{n.title}<span class="who">{n.who}</span></div>;
+      return <div class="node"><span class="s"><span class={`st ${f().tone}`}><I n={f().icon} s={14} class={f().spin ? "spin" : undefined} />{f().text}</span></span>{n.title}<span class="who">{n.roleLabel ?? (worker(n.workerId)?.roleLabel || n.who)}</span></div>;
     }}</For>
   </div>;
 }
@@ -174,9 +178,56 @@ function WorkerRow(props: { w: Worker; now: number; selected: boolean; onPick: (
   const goal = () => props.w.waitsFor ? `Waits for ${props.w.waitsFor}` : props.w.now ?? props.w.goal;
   return <button class="wrow" role="tab" aria-selected={props.selected ? "true" : "false"} onClick={e => props.onPick(e.currentTarget)}>
     <I n={f().icon} class={`${f().spin ? "spin " : ""}${f().tone === "st-idle" ? "faint" : f().tone}`} />
-    <span class="trunc"><span class="role">{props.w.role}</span><br /><span class="goal">{goal()}</span></span>
+    <span class="trunc"><span class="role">{workerLabel(props.w)}</span><br /><span class="goal">{goal()}</span></span>
     <span class={`route${props.w.route ? "" : " faint"}`}>{ws.route(props.w.route)}</span><span class={`st ${f().tone}`}>{f().label}</span><span class="el">{duration(elapsedOf(props.w, props.now))}</span>
   </button>;
+}
+
+/** One clean line of a worker's brief: Markdown entities decoded, whitespace folded, cut with an ellipsis. The full text stays behind an explicit expand. */
+export const briefLine = (text: string, max = 80) => {
+  const s = resultPreview(text).replace(/\s+/g, " ").trim();
+  return s.length > max ? `${s.slice(0, max - 1).trimEnd()}…` : s;
+};
+
+/**
+ * Narrow layouts pick the worker whose activity shows from this list: a button that opens a sheet (full width at the bottom on a
+ * phone, a compact popover on desktop) in place of a native select, whose dialog printed every worker's whole brief. Each row
+ * reads role label, state, one clipped line, route and elapsed time; the full brief opens only on request.
+ */
+function WorkerPicker(props: { m: SessionModel; now: number; pick: string; onPick: (key: string) => void }) {
+  const ws = useWs();
+  const menu = () => `m-worker-pick-${props.m.view.id}`;
+  const verification = () => verificationFace(props.m);
+  const current = () => props.pick === CORTEX ? "Coordinator" : props.pick === VERIFICATION ? "Runtime verification" : (() => { const w = props.m.workers.find(x => x.id === props.pick); return w ? workerLabel(w) : "Worker"; })();
+  const choose = (key: string, el: Element) => { closePop(el); props.onPick(key); };
+  const Row = (p: { key: string; icon: string; spin?: boolean; tone: string; title: string; state: string; line?: string; route?: string | null; elapsed?: string; brief?: string }) => <li class="wp-item">
+    <button type="button" class="wp-open" data-worker={p.key} aria-current={props.pick === p.key ? "true" : undefined} aria-label={`${p.title}, ${p.state}. Open its activity`} onClick={e => choose(p.key, e.currentTarget)}>
+      <I n={p.icon} s={14} class={`${p.spin ? "spin " : ""}${p.tone === "st-idle" ? "faint" : p.tone}`} />
+      <span class="wp-text"><span class="wp-l1"><span class="wp-role">{p.title}</span><span class={`st ${p.tone}`}>{p.state}</span></span>
+        <Show when={p.line}><span class="wp-line">{p.line}</span></Show>
+        <span class="wp-meta"><Show when={p.route}><span class="route">{p.route}</span></Show><Show when={p.elapsed}><span class="el">{p.elapsed}</span></Show></span></span>
+      <Show when={props.pick === p.key}><I n="check" s={14} class="wp-on" /></Show>
+    </button>
+    <Show when={p.brief && p.brief.trim().length > (p.line?.length ?? 0)}><details class="wp-brief"><summary>Full brief</summary><div class="wp-brief-text">{p.brief}</div></details></Show>
+  </li>;
+  return <div class="ws-worker-picker">
+    <button type="button" class="btn ws-worker-picker-btn" popovertarget={menu()} aria-haspopup="dialog" aria-label={`Worker: ${current()}. Change`}>
+      <I n="users" s={14} /><span class="wp-cur trunc">{current()}</span><I n="chevron-down" s={12} />
+    </button>
+    <Pop id={menu()} class="ws-worker-pop" label="Choose a worker" ref={el => el.addEventListener("toggle", e => { if ((e as ToggleEvent).newState === "open") el.querySelector("[aria-current]")?.scrollIntoView?.({ block: "nearest" }); })}>
+      <div class="wp-h"><span>Workers</span><button type="button" class="ib" popovertarget={menu()} popovertargetaction="hide" aria-label="Close workers"><I n="x" s={14} /></button></div>
+      <ul class="wp-list" aria-label="Workers">
+        <Row key={CORTEX} icon="bot" tone={props.m.view.fact.tone} title="Coordinator" state={props.m.mode === "live" ? "Coordinating" : props.m.view.fact.text} line={props.m.session.coordinator.note ? briefLine(props.m.session.coordinator.note) : undefined} route={ws.route(recordedCoordinatorRoute(props.m, ws.store.mode === "demo"))} />
+        <For each={props.m.workers.map(w => w.id)}>{id => <Show when={props.m.workers.find(w => w.id === id)}>{w => {
+          const f = () => workerState(w());
+          return <Row key={id} icon={f().icon} spin={f().spin} tone={f().tone} title={workerLabel(w())} state={f().label}
+            line={briefLine(w().waitsFor ? `Waits for ${w().waitsFor}` : isFinished(w()) ? (w().result?.summary ?? w().goal) : (w().now ?? w().goal))}
+            route={ws.route(w().route)} elapsed={duration(elapsedOf(w(), props.now))} brief={w().goal} />;
+        }}</Show>}</For>
+        <Row key={VERIFICATION} icon={verification().icon} spin={verification().spin} tone={verification().tone} title="Runtime verification" state={verification().label} line="Automatic, not a worker" />
+      </ul>
+    </Pop>
+  </div>;
 }
 
 /** The worker the team bar names first: the newest one at work, else the newest still active, else the newest one. */
@@ -205,9 +256,9 @@ function TeamBar(props: { m: SessionModel; now: number; pick: string; onPick: (k
       <Show when={lead()}>{w => {
         const f = () => workerState(w());
         const line = () => w().waitsFor ? `Waits for ${w().waitsFor}` : isFinished(w()) ? resultPreview(w().result?.summary ?? w().goal) : w().now ?? w().goal;
-        return <button type="button" class="ws-team-lead" aria-label={`${w().role}, ${f().label}. Open its activity`} onClick={e => pick(w().id, e.currentTarget)}>
+        return <button type="button" class="ws-team-lead" aria-label={`${workerLabel(w())}, ${f().label}. Open its activity`} onClick={e => pick(w().id, e.currentTarget)}>
           <I n={f().icon} s={14} class={`${f().spin ? "spin " : ""}${f().tone === "st-idle" ? "faint" : f().tone}`} />
-          <span class="ws-team-role">{w().role}</span><span class={`st ${f().tone}`}>{f().label}</span>
+          <span class="ws-team-role">{workerLabel(w())}</span><span class={`st ${f().tone}`}>{f().label}</span>
           <span class="ws-team-now trunc">{line()}</span>
         </button>;
       }}</Show>
@@ -800,6 +851,13 @@ export function Conversation(props: {
   const waiting = () => runtimeVisible() && stranded() && m().view.task.observedPhase !== "recovery"
     && (m().view.task.status === "needs_you" || m().view.task.conflict !== "none");
   const currentResult = () => runtimeVisible() && !!m().view.task.result && !held() && !planning();
+  const visibleScreen = useContext(ScreenActive);
+  let changeDraft: (() => void) | undefined;
+  const discussion = createResultQuestions(ws.store.resultQa, () => {
+    if (!ws.can(FEATURES.resultQa) || !props.model() || !currentResult()) return null;
+    const result = m().view.task.result;
+    return result?.sourceVersion && result.digest ? { taskId: m().view.id, sourceVersion: result.sourceVersion, digest: result.digest, version: result.version } : null;
+  }, () => visibleScreen() && !props.hidden && !planning(), follow.jump);
   const team = () => <Show when={runtimeVisible()}><TeamBar m={m()} now={props.now} pick={props.pick} onPick={props.onPick} /></Show>;
   return <section class="task-panel" classList={{ "sp-conv": !!props.sprintFeed }} aria-label="Conversation" hidden={props.hidden}>
     <div class="timeline" classList={{ "ws-history-end": partialTail() !== undefined }} ref={scroller} aria-busy={loading() ? "true" : undefined} onScroll={() => { follow.onScroll(); checkEarlier(true); }}>
@@ -809,11 +867,18 @@ export function Conversation(props: {
         <Show when={loading()}><Skeleton kind="conversation" label="Loading the conversation…" /></Show>
         <Show when={props.model() && !loading()}>
           <Show when={!props.sprintFeed}><Brief m={m()} /></Show>
+          <Show when={!props.sprintFeed && m().view.task.releaseQualification}>{qualification => <ReleaseChecks qualification={qualification()} />}</Show>
+          <Show when={!props.sprintFeed && m().view.task.projectReleaseQualification && ws.can(FEATURES.projectRelease) && ws.store.projectRelease}>{port => <ProjectCiEvidence port={port()} taskId={m().view.id} projectId={m().view.task.projectId} started={!!m().view.task.executionId} active={visibleScreen() && !props.hidden} />}</Show>
           <HistoryState m={m()} />
         </Show>
         <Show when={runtimeVisible()}>
         <Show when={follow.reserving()}><ReserveSkeleton ref={el => (reserve = el)} /></Show>
         <Earlier m={m()} onShow={() => { showPressed = true; }} />
+        <Show when={m().view.task.workerPlan && !m().session.timeline.some(entry => entry.kind === "plan")}>
+          <Fold text={`Plan r${m().session.plan!.revision}: ${m().planDone} of ${m().planTotal} done`} open={opened.is("accepted-plan")} onToggle={() => opened.toggle("accepted-plan")}>
+            {() => <Plan m={m()} />}
+          </Fold>
+        </Show>
         <For each={ids()}>{id => <Switch>
           <Match when={entry(id).kind === "cortex"}>{(() => {
             const text = () => (entry(id) as Extract<TimelineEntry, { kind: "cortex" }>).text;
@@ -865,7 +930,8 @@ export function Conversation(props: {
         <Show when={!loading()}>{saved?.tail}</Show>
         {/* The last line says what the task is doing now, as its header does: waiting for an answer is not working. */}
         <Show when={runtimeVisible() && m().mode === "live" && m().view.task.observedPhase !== "recovery"}>
-          <Show when={workingNow(m())} fallback={<Show when={!stranded()}><WaitingIndicator /></Show>}><WorkingIndicator text={coordinatorLine(m())} /></Show>
+          <For each={externalWaiters(m())}>{w => <ExternalWaitLine wait={w.externalWait!} />}</For>
+          <Show when={!externalWaiters(m()).length || m().view.liveDecision}><Show when={workingNow(m())} fallback={<Show when={!stranded()}><WaitingIndicator /></Show>}><WorkingIndicator text={coordinatorLine(m())} /></Show></Show>
         </Show>
         {/* Current controls follow all retained rows, including late messages. The feed can still be scrolled
             independently of the composer; tall batches never take space away from the reading viewport. */}
@@ -878,7 +944,7 @@ export function Conversation(props: {
               </Show>
             }</Keyed>
             <Show when={waiting()}><Waiting m={m()} /></Show>
-            <Show when={currentResult()}><ResultCard m={m()} /></Show>
+            <Show when={currentResult()}><ResultCard m={m()} requestChanges={() => changeDraft ? changeDraft() : ws.open({ kind: "changes", taskId: m().view.id })} /><ResultQuestionHistory discussion={discussion} model={m} /></Show>
           </div>
           </Show>
           <Show when={props.route && props.model() && !planning()}><OwnerHoldCard m={m()} route={props.route!} /><UnconfirmedCard m={m()} route={props.route!} recheck={props.recheck} /><DeadEndCard m={m()} /><TaskOwnerActions task={m().view.id} /></Show>
@@ -893,7 +959,7 @@ export function Conversation(props: {
       <Pill follow={follow} />
       <FirstViewNotice view={first} />
       <Show when={ws.can(capabilityOf(props.sprintFeed ? "plan_message" : "send_message"))} fallback={team()}>
-        <Composer model={props.model} team={team()} folded={props.model()?.open.some(d => d.kind === "question")} onUnsent={props.sprintFeed?.onUnsent} />
+        <Composer model={props.model} registerChanges={action => { changeDraft = action; }} discussion={discussion} team={team()} folded={props.model()?.open.some(d => d.kind === "question")} onUnsent={props.sprintFeed?.onUnsent} />
       </Show>
     </div>
   </section>;
@@ -905,7 +971,7 @@ function WorkerCard(props: { w: Worker; now: number; to: Route; selected: boolea
   const line = () => props.w.waitsFor ? `Waits for ${props.w.waitsFor}` : reviewLine(props.w) ?? (isFinished(props.w) ? resultPreview(props.w.result?.summary ?? props.w.goal) : props.w.now ?? props.w.goal);
   const elapsed = () => duration(elapsedOf(props.w, props.now));
   return <A class="wcard" role="tab" to={props.to} aria-selected={props.selected ? "true" : "false"}>
-    <span class="l1"><span class="ic"><I n={f().icon} s={14} class={`${f().spin ? "spin " : ""}${f().tone === "st-idle" ? "faint" : f().tone}`} /></span>{props.w.role}<span class={`st ${f().tone}`}>{f().label}</span></span>
+    <span class="l1"><span class="ic"><I n={f().icon} s={14} class={`${f().spin ? "spin " : ""}${f().tone === "st-idle" ? "faint" : f().tone}`} /></span>{workerLabel(props.w)}<span class={`st ${f().tone}`}>{f().label}</span></span>
     <span class="l2 trunc" style={{ display: "block" }}>{line()}</span>
     <span class="l3"><Show when={ws.route(props.w.route)}>{route => <span>{route()}</span>}</Show><Show when={elapsed()}><span>{elapsed()}</span></Show>
       <Show when={contextOf(props.w.context)}>{c => <span>Context {c().percent}%</span>}</Show><Show when={props.w.usage !== null}><span>Usage {tokens(props.w.usage!)}</span></Show></span>
@@ -1155,13 +1221,17 @@ export function TaskWorkers(props: { model: Accessor<SessionModel>; now: number;
   // Its own first-reveal gate: the worker list and a picked worker's activity wait for the task's first facts read, so a
   // worker never reads as not part of the task, and the list never as empty, before they are in.
   const first = createTaskFirstView(ws, m, "workers", () => [factsRead(ws, m())]);
+  const pickedWorkerLabel = () => {
+    const worker = m().workers.find(w => w.id === props.pick);
+    return worker ? workerLabel(worker) : "Worker";
+  };
   const waitsForWorker = () => first.loading() && props.pick !== CORTEX && props.pick !== VERIFICATION;
   return <div class="task-body live">
     <section class="task-panel" aria-label="Workers" aria-busy={first.loading() ? "true" : undefined}>
       <Show when={!first.loading()} fallback={<Skeleton kind="list" label="Loading the workers…" class="ws-skel-pane" />}><WorkersList m={m()} now={props.now} pick={props.pick} /></Show>
       <FirstViewNotice view={first} class="ws-skel-pane" />
     </section>
-    <section class="livepane" aria-label={`${props.pick === CORTEX ? "Coordinator" : props.pick === VERIFICATION ? "Runtime verification" : m().workers.find(w => w.id === props.pick)?.role ?? "Worker"} activity`} aria-busy={waitsForWorker() ? "true" : undefined}><label class="ws-worker-picker">Worker <select class="inp" value={props.pick} onChange={e => props.onPick(e.currentTarget.value)}><option value={CORTEX}>Coordinator</option><Keyed each={m().workers} by={w => w.id}>{w => <option value={w().id}>{w().role} · {workerState(w()).label}{w().goal ? " · " + w().goal : ""}</option>}</Keyed><option value={VERIFICATION}>Runtime verification</option></select></label>
+    <section class="livepane" aria-label={`${props.pick === CORTEX ? "Coordinator" : props.pick === VERIFICATION ? "Runtime verification" : pickedWorkerLabel()} activity`} aria-busy={waitsForWorker() ? "true" : undefined}><WorkerPicker m={m()} now={props.now} pick={props.pick} onPick={props.onPick} />
       <Show when={!waitsForWorker()} fallback={<Skeleton kind="activity" label="Loading activity…" />}><WorkerPane model={props.model} pick={props.pick} now={props.now} /></Show></section>
   </div>;
 }

@@ -103,12 +103,86 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
         }).cloned().ok_or(Error::Forbidden)?;
         tools.extend([question, retry]);
     }
+    if role == "worker" && stage == Some("review") {
+        for tool in &mut tools {
+            if tool["name"] == "read_capsule" {
+                tool["inputSchema"]["properties"]["review_coverage"] = json!({"type":"boolean",
+                    "description":"True: return the latest review packet's file coverage against the observed checkout, including unread paths, their observed versions, and whether all current listed requirements are covered. This is advisory; result_submit still checks current review binding and verdict. Omit for the normal capsule."});
+            } else if tool["name"] == "result_submit" {
+                let description = tool["description"].as_str().unwrap_or("");
+                tool["description"] = json!(format!("{description} Use the review packet's coverage guidance. When coverage is uncertain before submission, use read_capsule with review_coverage=true. Read paths marked read_required with project_read. A changed_since_packet entry means the review packet is stale; use current_read to avoid rereading an already inspected version. The runtime will require any necessary rebind at submission."));
+            }
+        }
+    }
+    if role == "worker" && matches!(stage, Some("execution" | "review"))
+        && tools.iter().any(|tool| matches!(tool["name"].as_str(), Some("command_run" | "outside_command")))
+    {
+        for tool in &mut tools {
+            if matches!(tool["name"].as_str(), Some("command_run" | "outside_command")) {
+                tool["inputSchema"]["properties"]["allow_wait"] = json!({"type":"boolean",
+                    "description":"True for a potentially long foreground command. If the reply is running, use command_wait with its returned tool_call_ref, then end the turn. This keeps the actual command under Cortex supervision and leaves permission checks in force. Do not launch a detached shell wrapper or poll for a result."});
+                let desc = tool["description"].as_str().unwrap_or_default().replace(
+                    "Use command_status on this channel until settled.",
+                    "Use command_wait for a live command you need to finish, then end the turn.",
+                );
+                tool["description"] = json!(format!("{desc} For long commands, select allow_wait and hand the returned running reference to command_wait."));
+            }
+        }
+        tools.push(json!({"name":"command_wait","title":"Wait for a command",
+            "description":"Select one command already started on this assignment's channel. A waiting reply means end the turn now; Cortex will resume this assignment once with the outcome. A terminal reply can be used immediately. No command is started or restarted by this call.",
+            "inputSchema":{"type":"object","additionalProperties":false,"required":["tool_call_ref","request_key"],
+                "properties":{"tool_call_ref":{"type":"string","minLength":1,"maxLength":128,"description":"Exact reference returned by command_run or an outside_command started with allow_wait."},
+                    "request_key":{"type":"string","minLength":1,"maxLength":128,"description":"Unique request key, retained for retrying the identical call."}}}}));
+    }
+    if role == "coordinator" {
+        for tool in &mut tools {
+            let guidance = match tool["name"].as_str() {
+                Some("user_question_request") => "Write the question and every option label and description in the currently selected chat language. Preserve exact quoted evidence and command arguments.",
+                Some("answer_submit" | "synthesis_submit") => "Write owner-facing prose and any unresolved verification descriptions in the currently selected chat language. Preserve exact quoted evidence, command arguments and evidence identifiers.",
+                _ => continue,
+            };
+            let description = tool["description"].as_str().unwrap_or_default();
+            tool["description"] = json!(format!("{description} {guidance}"));
+        }
+    }
+    if role != "worker" || !matches!(stage, Some("execution" | "review")) {
+        tools.retain(|tool| tool["name"] != "external_job_wait");
+    }
     tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     Ok(tools)
 }
 pub fn active_steering_read(name: &str) -> bool {
     matches!(name, "tools_discover" | "read_batch" | "read_capsule" | "read_report"
         | "list_reports" | "read_skill" | "list_sources" | "read_source" | "project_read")
+}
+
+#[cfg(test)]
+#[test]
+fn external_job_wait_is_scoped_to_workers_with_project_reads() {
+    for (role, profile, stage, expected) in [
+        ("worker", Some("worker-general"), Some("execution"), true),
+        ("worker", Some("worker-code-reviewer"), Some("review"), true),
+        ("worker", Some("worker-explorer"), Some("execution"), true),
+        ("worker", Some("worker-senior-consultant"), Some("execution"), false),
+        ("worker", Some("worker-general"), None, false),
+        ("coordinator", None, None, false),
+    ] {
+        let tools = catalogue(role, profile, stage).unwrap();
+        let tool = tools.iter().find(|tool| tool["name"] == "external_job_wait");
+        assert_eq!(tool.is_some(), expected, "{profile:?} {stage:?}");
+        if let Some(tool) = tool {
+            let schema = &tool["inputSchema"];
+            let mut args = json!({"path":"jobs/status.jsonl","run_id":"run-7","request_key":"watch-7"});
+            assert!(validate(schema, &args).is_ok());
+            args["timeout_seconds"] = json!(3600);
+            assert!(validate(schema, &args).is_ok());
+            args["timeout_seconds"] = json!(3601);
+            assert!(validate(schema, &args).is_err());
+            args["timeout_seconds"] = json!(60);
+            args["path"] = json!("jobs/status.txt");
+            assert!(validate(schema, &args).is_err());
+        }
+    }
 }
 
 #[cfg(test)]

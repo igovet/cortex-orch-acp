@@ -599,7 +599,7 @@ pub(crate) fn submit(
                  ON e.execution_id=w.execution_id AND w.task_id=e.task_id
                  JOIN workspace_projects p USING(project_id)
                  WHERE e.runtime_task_id=? AND p.project_root=? AND p.activated_by=?",
-                (runtime, store.key().root().to_str(), crate::actor()), |r| r.get(0),
+                (runtime, store.key().checkout_root().to_str(), crate::actor()), |r| r.get(0),
             ).optional()?.ok_or(CoreError::Refused("sprint_membership_required"))?;
             if current_epoch != i.epoch {
                 return Err(CoreError::Refused("stale_execution"));
@@ -861,7 +861,7 @@ fn apply(
             _ => None,
         })
         .collect();
-    let store_root = store.key().root().to_string_lossy().into_owned();
+    let store_root = store.key().checkout_root().to_string_lossy().into_owned();
     let machine_actor = crate::actor();
     let wrote = std::cell::Cell::new(false);
     let payload = json!({"before_digest":before_digest,"after_digest":after_digest,"updated":updated,

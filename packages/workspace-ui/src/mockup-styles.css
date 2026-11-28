@@ -389,7 +389,7 @@ body[data-tab="workers"] .detail { display: flex; }
 .timeline.ws-history-end { display: flex; flex-direction: column; }
 .ws-history-end > .tl-in { flex: none; margin-block: auto 0; }
 
-.tl-in button, .tl-in a { user-select: none; }
+.tl-in button { user-select: none; }
 .brief { padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r-card); font-size: var(--t-sec); line-height: 19px; color: var(--fg-2); }
 .brief .meta { display: flex; gap: 14px; margin-top: 6px; font-size: var(--t-cap); color: var(--fg-3); }
 .brief .meta a { color: var(--fg-2); text-decoration: underline; text-underline-offset: 2px; }

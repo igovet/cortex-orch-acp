@@ -44,7 +44,7 @@ pub fn change(
             Change::Edit { expected, payload } => {
                 let root: String = db.query_row("SELECT project_root FROM workspace_projects WHERE project_id=?",
                     [project], |r| r.get(0))?;
-                if root != store.key().root().to_string_lossy() { return refuse("unauthorized"); }
+                if root != store.key().checkout_root().to_string_lossy() { return refuse("unauthorized"); }
                 if version.to_string() != expected { return refuse("stale_version"); }
                 let payload = payload.as_object().ok_or(CoreError::Refused("invalid_workspace_request"))?;
                 for (key, value) in payload {

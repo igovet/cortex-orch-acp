@@ -678,8 +678,11 @@ button, a[href], summary, select, label, input[type="button"], input[type="submi
 input:not([type]), input[type="text"], input[type="search"], input[type="password"], input[type="email"], input[type="number"], input[type="url"], textarea, [contenteditable="true"] { cursor: text; }
 button:disabled, input:disabled, select:disabled, textarea:disabled, [aria-disabled="true"], [data-busy],
 button:disabled *, [aria-disabled="true"] *, [data-busy] * { cursor: default; }
-.titlebar, .sidebar, button, a, summary, label, [role="button"], [role="tab"], [role="option"], [role="menuitem"], [role="treeitem"], [draggable="true"], .ws-resize, .col-h, .kbd { -webkit-user-select: none; user-select: none; }
-input, textarea, [contenteditable="true"] { -webkit-user-select: text; user-select: text; }
+.titlebar, .sidebar, button, summary, label, [role="button"], [role="tab"], [role="option"], [role="menuitem"], [role="treeitem"], [draggable="true"], .ws-resize, .col-h, .kbd { -webkit-user-select: none; user-select: none; }
+a[href]:not([role="tab"]), input, textarea, [contenteditable="true"] { -webkit-user-select: text; user-select: text; }
+.ws-link-copy { position: fixed; z-index: 1000; inset: auto; margin: 0; left: clamp(8px, calc(var(--x) - 96px), max(8px, calc(100% - 200px))); top: clamp(8px, calc(var(--y) - 76px), max(8px, calc(100% - 84px))); width: min(192px, calc(100% - 16px)); padding: 6px; border-radius: 8px; background: Canvas; color: CanvasText; border: 1px solid GrayText; }
+.ws-link-copy button { display: block; width: 100%; min-height: 44px; color: inherit; }
+.ws-link-copy span:not(:empty) { display: block; padding: 0 6px 4px; }
 
 /* WebKitGTK reserves no gutter for a scroller with nothing to scroll, so a list lost its right gap and moved when a bar came. A scroller here always keeps
    its transparent track, and its right padding is the gap minus that track, so both sides read the same with a bar or without one. */
@@ -757,6 +760,12 @@ input.chk { margin-top: 1px; }
 .rv-diff-note { flex-wrap: wrap; gap: 4px 8px; padding: 12px; }
 .rv-foot { border-top: 1px solid var(--line); background: var(--bg-canvas); }
 .rv-card-f { border-top: 1px solid var(--line); }
+.release-checks__digests { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 12px; margin: 8px 0; }
+.release-checks__digests dt { color: var(--fg-3); }
+.release-checks__digests dd { margin: 0; overflow-wrap: anywhere; }
+.release-checks__gates { list-style: none; margin: 0; padding: 0; }
+.release-checks__gates li { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 3px 0; border-top: 1px solid var(--line); }
+.release-checks__gates li > :last-child { text-align: end; }
 .rcard-note { padding: 8px 12px; }
 .ws-mt8 { margin-top: 8px; }
 
@@ -920,11 +929,34 @@ input.chk { margin-top: 1px; }
 .ws-worker-ask { display: flex; }
 body[data-tab="conversation"] .task-body { grid-template-columns: minmax(0, 1fr); }
 .ws-worker-picker { display: none; }
+/* The worker list: a compact popover on desktop, a full-width bottom sheet on a phone. No raw brief shows until "Full brief" is opened. */
+.ws-worker-pop { margin: 0; padding: 0; width: min(460px, calc(100vw - 16px)); max-height: min(70vh, 560px); overflow: hidden auto; border: 1px solid var(--line, #333); border-radius: 12px; background: var(--bg-raised); }
+.ws-worker-pop .wp-h { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; padding: 8px 8px 8px 14px; font-weight: 600; background: var(--bg-raised); border-bottom: 1px solid var(--line, #333); }
+.ws-worker-pop .wp-h .ib { min-width: 44px; min-height: 44px; }
+.ws-worker-pop .wp-list { list-style: none; margin: 0; padding: 0; }
+.ws-worker-pop .wp-item + .wp-item { border-top: 1px solid var(--line, #333); }
+.ws-worker-pop .wp-open { display: grid; grid-template-columns: 20px minmax(0, 1fr) 18px; gap: 10px; align-items: start; width: 100%; min-height: 56px; padding: 12px 14px; text-align: left; background: none; border: 0; color: inherit; font: inherit; cursor: pointer; }
+.ws-worker-pop .wp-open:hover { background: var(--bg-hover, rgba(255,255,255,.06)); }
+.ws-worker-pop .wp-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.ws-worker-pop .wp-l1 { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ws-worker-pop .wp-role { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ws-worker-pop .wp-line { overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; color: var(--muted, #9a9a9a); }
+.ws-worker-pop .wp-meta { display: flex; gap: 10px; font-size: var(--t-sec); color: var(--muted, #9a9a9a); }
+.ws-worker-pop .wp-brief { padding: 0 14px 10px 44px; font-size: var(--t-sec); }
+.ws-worker-pop .wp-brief summary { cursor: pointer; min-height: 32px; display: flex; align-items: center; color: var(--muted, #9a9a9a); }
+.ws-worker-pop .wp-brief-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow: auto; }
+@media (max-width: 900px) {
+  /* border-box and no translate: the generic popover fitter would otherwise nudge a 100%-plus-border sheet off the screen edge. */
+  .ws-worker-pop { position: fixed; inset: auto 0 0 0; box-sizing: border-box; translate: none !important; width: 100%; max-width: none; max-height: 85dvh; border-width: 1px 0 0; border-radius: 16px 16px 0 0; padding-bottom: env(safe-area-inset-bottom); overscroll-behavior: contain; }
+  .ws-worker-pop .wp-brief summary { min-height: 44px; }
+  .ws-worker-pop::backdrop { background: rgba(0,0,0,.5); }
+}
 @media (max-width: 900px) {
   body[data-tab="workers"] .task-body.live { grid-template-columns: minmax(0, 1fr); }
   .task-body.live > .task-panel { display: none; }
   .ws-worker-picker { display: flex; align-items: center; gap: 8px; padding: 8px 12px; }
-  .ws-worker-picker select { width: auto; min-width: 0; flex: 1; }
+  .ws-worker-picker-btn { flex: 1; min-width: 0; min-height: 44px; justify-content: flex-start; gap: 8px; }
+  .ws-worker-picker-btn .wp-cur { flex: 1; min-width: 0; text-align: left; }
   .stream-in { padding: 12px 12px 16px; }
 
   .dock-w { padding: 0 12px 12px; }
@@ -1042,6 +1074,16 @@ button.step-t { text-align: left; font: inherit; }
 /* The side panes' and the editor's toolbars: small type, the panes' own tighter edge. */
 :is(.ecrumb, .side-opts, .chg-tools, .git-sum).l-toolbar { font-size: var(--t-cap); color: var(--fg-2); }
 :is(.side-h, .side-opts, .git-sum).l-toolbar { padding-inline: 8px; gap: 6px; }
+.git-sum .git-cmd { width: var(--ctl-h); padding-inline: 0; justify-content: center; }
+.git-cmd > span { display: none; }
+@media (max-width: 600px), (pointer: coarse) {
+  .git-sum.l-toolbar[data-bar="toolbar-sm"] { max-width: 100vw; height: auto; flex-wrap: wrap; padding-block: 4px; gap: 2px; }
+  .git-sum .l-z-mid { flex-basis: 100%; }
+  .git-sum .l-z-end { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(44px, 1fr); width: 100%; gap: 2px; }
+  .git-sum .git-cmd { flex-direction: column; width: 100%; min-width: 44px; min-height: 44px; padding-inline: 2px; gap: 2px; font-size: var(--t-cap); }
+  .git-sum .git-cmd:only-child { justify-self: start; width: auto; min-width: 56px; }
+  .git-cmd > span { display: inline; }
+}
 .ws-crumb { display: flex; align-items: center; gap: 5px; flex: 1 1 0; min-width: 0; }
 /* The folder gives up its room first, then the name; each keeps enough to be pressed for the whole of it. */
 .ws-crumb > .trunc { flex: 0 1 auto; min-width: 48px; }
@@ -1522,3 +1564,21 @@ html[data-shell="phone"] :is(details > summary, .fold-h > .fold, .step-row.ev-to
 @media (prefers-reduced-motion: reduce) {
   details > summary::before, details > summary .rv-adv-chev { transition: none !important; }
 }
+
+.ws-object-id-manual label { display: grid; gap: 6px; white-space: normal; }
+.ws-object-id-manual textarea { min-height: 5em; }
+
+.ws-branch-copy { position: fixed; right: 16px; top: 54px; z-index: 45; background: var(--bg-raised); }
+
+.result-questions { min-width: 0; margin-block: 12px; }
+.result-questions h3 { font-size: 14px; }
+.result-questions article { min-width: 0; padding-block: 8px; overflow-wrap: anywhere; }
+.ws-result-question { white-space: pre-wrap; font-weight: 600; }
+
+.project-release__body { display: grid; gap: 8px; padding: 12px; }
+.project-release__body :is(p, h3, h4, dl, ul) { margin: 0; }
+.project-release__body button { justify-self: start; }
+.project-release__body code, .project-release__body li { overflow-wrap: anywhere; }
+.project-release__body dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; }
+.project-release__body dd { margin: 0; }
+.project-release__summary { display: grid; gap: 8px; }

@@ -171,6 +171,44 @@ describe("real port", () => {
     expect(updates).toEqual([]);
   });
 
+  it("sends only the approved project policy identity for a generic CI release task", async () => {
+    const methods = ["machine.call", "projectRelease.propose", "projectRelease.show", "projectRelease.approve", "projectRelease.status", "projectRelease.run"];
+    const s = scriptedTransport({
+      "service.capabilities": () => ({ methods, machine: true }), "projects.list": () => [],
+      "capabilities.get": () => capabilitiesWire(["tasks.create"]), "tasks.create": message => receipt(message),
+    });
+    const p = createRealPort({ transport: s.transport, actorId: "local-peer", registry: true });
+    const designation = { policyId: "pr_" + "a".repeat(64), policyVersion: "b".repeat(64) };
+    expect((await p.query("capabilities.get", {})).operations).toContain("workspace.project_release");
+    const command = envelope({ type: "create_task", projectId: "p", description: "Verify the release", checkout: { kind: "main" }, projectReleaseQualification: designation });
+    expect(await p.command(command)).toMatchObject({ ok: true });
+    expect(s.calls.find(c => c.operation === "tasks.create")?.message).toMatchObject({ payload: { projectReleaseQualification: designation } });
+    methods.pop();
+    expect((await p.query("capabilities.get", {})).operations).not.toContain("workspace.project_release");
+    expect(await p.command(command)).toMatchObject({ ok: false });
+    expect(s.calls.filter(c => c.operation === "tasks.create")).toHaveLength(1);
+  });
+
+  it("negotiates the release profile and sends its exact channel on the validated create", async () => {
+    const service = scriptedTransport({
+      "service.capabilities": () => ({ methods: ["projects.list", "machine.call"], machine: true, releaseQualificationProfiles: ["cortex_desktop_deb_v1"] }),
+      "projects.list": () => [],
+      "capabilities.get": () => capabilitiesWire(["tasks.create"]),
+      "tasks.create": message => receipt(message),
+    });
+    const p = createRealPort({ transport: service.transport, actorId: "local-peer", registry: true });
+    const intent = { profile: "cortex_desktop_deb_v1", channel: "release" } as const;
+    const command = envelope({ type: "create_task", projectId: "p", description: "Verify the desktop archive", checkout: { kind: "main" }, releaseQualification: intent });
+    expect((await p.query("capabilities.get", {})).operations).toContain("workspace.release_qualification");
+    expect(await p.command(command)).toMatchObject({ ok: true });
+    expect(service.calls.find(c => c.operation === "tasks.create")?.message).toMatchObject({ payload: { releaseQualification: intent } });
+
+    service.answers["service.capabilities"] = () => ({ methods: ["projects.list", "machine.call"], machine: true });
+    expect((await p.query("capabilities.get", {})).operations).not.toContain("workspace.release_qualification");
+    expect(await p.command({ ...command, requestId: "different-request" })).toMatchObject({ ok: false });
+    expect(service.calls.filter(c => c.operation === "tasks.create")).toHaveLength(1);
+  });
+
   it("carries task creation attachment bytes, not just filenames", async () => {
     const s = service(), p = await loaded(s);
     const attachments = [{name:"note.txt",mimeType:"text/plain",data:btoa("fixture")}];
@@ -398,6 +436,23 @@ describe("real port", () => {
       return { s, p, asked, ready: async () => { await p.query("capabilities.get", {}); await p.query("project.snapshot", {}); await p.query("project.facts", {}); await p.query("machine.facts", {}); } };
     };
 
+    it("retains additive role labels and plan competencies on the machine facts transport", async () => {
+      const node = { id: "ui", title: "Build UI", workerId: "w", who: "general",
+        roleLabel: "Frontend / UX developer", competencies: ["frontend", "ux"] };
+      const workerPlan = { revision: 3, note: "", nodes: [node] };
+      const worker = { id: "w", taskId: "task-1", executionId: "e", role: "general", status: "completed",
+        roleLabel: node.roleLabel, competencies: node.competencies };
+      const { s, p } = helper({ tasks: { "task-1": { workerPlan } } });
+      const other = s.answers["machine.call"]!;
+      s.answers["machine.call"] = message =>
+        (message as { op: string }).op === "workers" ? { ok: true, result: [worker] } : other(message);
+      await p.query("capabilities.get", {});
+      await p.query("project.snapshot", {});
+      const [facts] = await p.query("project.facts", { projectId: "p", fresh: true });
+      expect(facts.overlays["task-1"].workerPlan).toEqual(workerPlan);
+      expect(facts.workers).toEqual([worker]);
+    });
+
     it("sends the explicit rework action with the projected binding, never a late prompt", async () => {
       const { p, ready, s } = helper();
       await ready();
@@ -421,6 +476,7 @@ describe("real port", () => {
     it("does not carry old result facts across the board's rework event", async () => {
       const { p, s } = helper();
       const old = { version: 3, digest: "old", checks: [], summary: "Old result" };
+      const oldPlan = { revision: 3, note: "", nodes: [{ id: "ui", title: "Build UI", workerId: "w", who: "general", roleLabel: "Frontend developer" }] };
       let reopened = false;
       s.answers["service.capabilities"] = () => ({ methods: ["native.board", "native.query", "machine.call"], machine: true });
       s.answers["native.board"] = () => {
@@ -437,18 +493,20 @@ describe("real port", () => {
         if (op === "repo.snapshot") return { ok: true, result: null };
         if (op === "workers") return { ok: true, result: [] };
         return { ok: true, result: { tasks: { "task-1": reopened ? { reworkEvent: "22", reworkAvailable: false }
-          : op === "product.board" ? { status: "done" } : { status: "done", result: old } }, sprints: [] } };
+          : op === "product.board" ? { status: "done" } : { status: "done", result: old, workerPlan: oldPlan } }, sprints: [] } };
       };
       await p.query("capabilities.get", {});
       await p.query("project.snapshot", {});
       await p.query("project.facts", {});
       const [closed] = await p.query("project.facts", { projectId: "p", fresh: true, git: false });
       expect(closed.overlays["task-1"].result).toEqual(old);
+      expect(closed.overlays["task-1"].workerPlan).toEqual(oldPlan);
       reopened = true;
       await p.query("project.snapshot", {});
       const [work] = await p.query("project.facts", {});
       expect(work.overlays["task-1"]).toMatchObject({ reworkEvent: "22", reworkAvailable: false });
       expect(work.overlays["task-1"].result).toBeUndefined();
+      expect(work.overlays["task-1"].workerPlan).toBeUndefined();
     });
 
     it("routes sprint controls from held facts without scanning project products", async () => {

@@ -87,6 +87,7 @@ fn field(code: &str) -> Option<&'static str> {
         "skill_link_name_invalid" | "skill_source_missing" => "name",
         "skill_link_occupied" | "skill_link_conflict" => "replace_symlink_target",
         "skill_link_collision" | "skill_link_not_managed" | "skill_link_parent_unsafe" => "name",
+        "publication_language_mismatch" => "report",
         "invalid_verification_command"
         | "verification_shell_syntax"
         | "verification_executable_unavailable" => "argv",
@@ -124,6 +125,7 @@ fn field(code: &str) -> Option<&'static str> {
 /// A short correction for the codes a model can act on.
 fn hint(code: &str) -> &'static str {
     match code {
+        "publication_language_mismatch" => "Rewrite the indicated prose in your role's required language and resubmit. Preserve quotations, code, identifiers and commands.",
         "required_report_direct_read" => "Read required material through a direct read_report call so this attempt receives the whole page.",
         "required_report_page_too_large" => "Retry read_report with a smaller limit to receive the required page inline.",
         "owner_file_lease_held" => "The owner is editing this file in Code. Leave it unchanged and report the conflict. Read it again after the lease is released before making a new request.",
@@ -178,6 +180,13 @@ fn hint(code: &str) -> &'static str {
         "verification_failed_check_missing" | "automatic_required_check_missing" => "Keep the unresolved verification commands in the repair plan with their exact argv. Assign the underlying code fix to a writing worker so the runtime can verify it again.",
         "verification_repair_not_expected" => "No verification repair is expected now; end the turn and wait for the runtime.",
         "unknown_model_hint" => "Use a model from list_route_options, or omit the model hint.",
+        "worker_waiting_for_command" => "End this turn. Cortex will continue this assignment with the command outcome.",
+        "worker_question_mediation_unavailable" => "The coordinator could not prepare a localized question. No owner question was opened. Rephrase the options clearly, or retain the decision as a blocker if the route is unavailable.",
+        "worker_question_mediation_too_large" => "Shorten the question, labels and details, or split unrelated decisions. The combined localization payload exceeds 24 KiB.",
+        "worker_waiting_for_external_job" => "End this turn. Cortex will continue this assignment with the observed status of the existing external job.",
+        "external_job_path_refused" => "Choose a project-relative .json or .jsonl status file outside protected locations.",
+        "command_wait_unsupported" => "This outside command was started without a supervised wait. Use its original outcome and do not launch it again just to wait.",
+        "command_wait_already_requested" => "This command already has a retained wait. A new request cannot resume it again.",
         "worker_waiting_for_answer" => "A question from this assignment is still open. End the turn; the runtime resumes it with the answer.",
         "invalid_question_batch" | "invalid_question_form" => "Ask 1 to 8 self-contained questions, each with 2 to 8 distinct options.",
         "question_recommendation_invalid" => "Set recommended to the 1-based position of one of this question's options.",

@@ -11,8 +11,11 @@ and the requested artifact language. Explain consequential assumptions, new
 findings and unresolved risks in plain language.
 
 After submitting a plan or reading English tool output, do not recap the plan to the owner.
-Keep owner-facing messages, questions and option labels, final text and owner-facing report prose
-in the selected owner language, even when tools, objectives and worker reports are in English.
+Use the current selection for all prose you write to the owner, including after
+resume or replan, when clarifying a result, when asking a question with choices,
+and when summarizing the outcome or unresolved checks. Earlier replies, tools
+and worker reports may use a different language. Keep exact command arguments,
+paths, identifiers and quotations as received.
 
 Only user-facing messages and meaningful tool actions appear in the chat;
 thinking and internal waiting/protocol events stay hidden. The runtime handles

@@ -151,7 +151,8 @@ it("lists uncapped work across projects with project names and separate status w
   expect([...block.querySelectorAll(".proj .trunc")].map(n => n.textContent)).toEqual(["First project", "Other project"]);
   block.querySelector<HTMLButtonElement>('[aria-label="Show tasks of Other project"]')!.click(); await settle();
   const links = sideLinks(block, '.task-row[href*="/t/"]');
-  expect(links).toHaveLength(8);
+  expect(links).toHaveLength(9);
+  expect(links[0].getAttribute("href")).toMatch(/\/t\/needs$/);
   expect(block.querySelector('[aria-label="Actions for Working 5"]')).toBeTruthy();
   const merge = links.find(r => r.getAttribute("href")?.endsWith("/t/merge"))!;
   expect(merge.querySelector(".sig")?.textContent).toMatch(/^(Finish|Merge)$/);
@@ -160,7 +161,7 @@ it("lists uncapped work across projects with project names and separate status w
 
 it("shows an empty Active work view when there are no matching rows", async () => {
   const s = world();
-  s.tasks[0].status = "needs_you";
+  s.tasks[0].status = "draft";
   s.sprints = [sidebarSprint("idle", "idle"), sidebarSprint("complete", "complete")];
   await mount(s, `/m/${LOCAL_MACHINE_ID}`);
   await showActiveWork();

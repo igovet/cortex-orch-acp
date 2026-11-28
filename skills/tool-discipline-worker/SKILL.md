@@ -16,6 +16,10 @@ work uses the advertised permission route and follows the user's current mode.
 A denied action is final; never substitute a native tool, copy or temporary file.
 Use scope or replan requests only when the plan itself must change.
 
+When you already know the inputs to several independent reads, issue them in the
+same turn if your engine supports it. Use the advertised read batch for eligible
+Cortex reads when the client sends individual calls one at a time.
+
 Run reportable checks through Cortex MCP `command_run` or its approved outside
 route and retain terminal receipts for the structured result. Native workspace
 aids, where permitted, do not produce Cortex command evidence. Writing workers

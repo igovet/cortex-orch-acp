@@ -7,6 +7,50 @@ See the [protocol](protocol.md#local-desktop-slice-built) for the current local 
 For update, native/API-key connection, voice-settings and command-control behavior,
 see [desktop maintenance and controls](maintenance-and-controls.md).
 
+## Registered linked Git worktrees
+
+You can register and activate an existing linked Git worktree as a Workspace
+project. **Project folder** tasks start in that registered checkout, not in the
+repository's main checkout. Result review and acceptance use the checkout
+recorded for the task, including a separate Workspace-created worktree when
+selected. Registrations share the repository's channel-local history database
+without sharing task authority. The existing single runtime owner per store
+still applies; registering another checkout does not move existing tasks.
+
+## Opening the sidebar on narrow screens
+
+In the connected or offline Workspace, **Menu** on Android and **Sidebar**
+in a narrow desktop or web window open navigation from every page. On
+a touch screen, swipe from left to right to open it. A right-to-left swipe in
+the open drawer, a tap outside it, or **Close menu** dismisses it. Android
+Back also closes an open drawer before leaving the page.
+
+A table or other horizontal scroller that can still scroll in the gesture's
+direction takes priority for that whole swipe. A swipe started on a surface
+that handles its own horizontal touch movement, such as the sprint graph,
+stays with that surface. Vertical scrolling, editors, active text selections
+and the system back-gesture edges keep their native behavior. Close any
+blocking dialog first. Opening the drawer does not change the sidebar
+preference for wide desktop windows.
+
+## Sidebar read status
+
+Read marks follow the selected Workspace machine and channel. Opening a new
+task or sprint update clears its sidebar mark on the connected desktop and
+phone. Reading a sprint board's summary does not mark its member cards read.
+A later question, result or execution with its own identity still appears as new.
+The first confirmed board initializes a project's baseline; a newly paired
+client does not initialize it again.
+
+A client imports legacy local marks that match the current confirmed update,
+once per relevant project after the service acknowledges them. Old local
+codes cannot stand in for a newer change. The service keeps the latest 4096
+distinct acknowledgements per project, including sprint and sprint-summary
+marks. An evicted code no longer counts as seen. While disconnected an open
+client can keep provisional marks in memory and retry after reconnection;
+only a service-confirmed mark survives closing the client. Clients connected
+to an older service without the feature retain the local-only behavior.
+
 ## Conversation loading and order
 
 With Workspace wire 1.12, opening a started task shows a loading state until
@@ -233,14 +277,21 @@ size/inode/mtime/ctime identity; smaller files are freshly hashed without a
 content cache. No-follow descriptor-relative traversal and before/after state
 checks fail closed on observed races. Without a Git list, the 50,000-entry/
 20-second bounds never produce a partial digest. Git selection uses fixed
-installed Git with a private HOME under Landlock (writes only to its scratch,
-excluded entries hidden) and disabled hooks/fsmonitor. Linked-worktree pointers
-and common metadata are supported. Unavailable Git/sandbox/metadata uses the
-legacy whole-tree fallback; a successful list selects tracked and untracked,
-not-ignored paths plus the root ignore boundary, with the legacy 300-second
-scan budget and no entry cap. Non-UTF-8/malformed or over-64-MiB lists, private-mask
-enumeration limits, non-UTF-8 source names/targets and depth of 129 or more
-directory components retain the provider. Runtime event/check revision,
+installed Git with a private HOME under Landlock and disabled hooks/fsmonitor.
+The private directory uses the process's temporary root (`TMPDIR` when set);
+it must stay outside the checkout and Git metadata. This lets Git selection
+run in a verifier that allows writes in its private temporary root only.
+The active Git directory is readable but not writable; a linked worktree uses
+its resolved Git directory and common metadata. Git metadata does not enter
+the manifest, and unrelated Git metadata and Cortex private-store paths in the
+checkout remain masked from the command. A successful list selects tracked and
+non-ignored untracked paths plus the root ignore file, with the 300-second
+scan budget and no fallback entry cap. If Git, the sandbox or the metadata is
+unavailable, the bounded filesystem fallback does not interpret Git ignore
+rules. It can therefore hit its limit on ignored build output that normal Git
+selection would skip. An over-64-MiB or malformed list, an exhausted
+private-mask walk or an over-depth source is unobservable, not a partial
+witness. Runtime event/check revision,
 exact command, completeness, integer exit and digest rules, current review/report
 integrity, open-check acknowledgement and fresh-result fences retain their DTOs.
 A displayed Accept control is not an acceptance mutation or rerun closure.
@@ -250,9 +301,10 @@ under `crates/workspace-service/tests/`; the Rust tests need no helper or engine
 the former generator `generate_git_source_fixture` (removed with the Python runtime) additionally captures four Git manifests and
 eleven exact control DTOs in `fixtures/legacy-git-source.json` and
 `fixtures/task-git-source-verification.json`. The listed-walk interpreter uses
-actual fixture-only Git file lists; this is separate from real sandbox success.
-The capture host and Rust transport checks report unavailable sandbox listing
-and exercise the bounded whole-tree fallback, not positive sandbox qualification.
+fixture Git file lists. A separate regression runs the real Landlock listing
+against an ordinary checkout and a linked worktree. An ignored build tree bigger
+than the test's fallback budget does not block the scan; a force-added file
+under that tree and non-ignored untracked source still enter the witness.
 Literal-gap rerun successes now also read natively: the latest finished attempt
 must match the current owner's epoch, exact target hash/argv/cwd, reviewed and
 current source digest, unique ordered request/start/finish records, complete
@@ -785,8 +837,9 @@ the send's `requestId` as its id; a history `user` row carries no request
 identity, so it is matched by text among the rows that arrived after the send.
 A refused send keeps its text and files on its line with Retry; the local copy
 is display only and never stands for a recorded message. Attachments of an owner message are validated before admission and retained with it (see Attachments); an invalid file refuses before mutation. Retry is allowed only for waiting/blocked/recovering work, not a
-completed task. An ordinary owner message (Request changes) can reopen a
-COMPLETED or FAILED result that is still open. A plain late message to a closed
+completed task. Workspace provides **Request changes…** to reopen an
+eligible result that is still open. Questions about a current result use the
+separate [read-only answer path](#questions-about-results). A plain late message to a closed
 or cancelled execution still refuses with `task_not_resumable`; use the separate
 [Return for rework](#return-for-rework) action.
 
@@ -1413,7 +1466,23 @@ not the Push dialog's remote field. When a remote exists, Pull is disabled with 
 remote state. Local-only repositories omit Fetch, Pull, Push, PR creation and push-status wording rather than showing dead network controls. Local commits, review, squash merge and confirmed
 closure still work.
 
+## Questions about results
+
+When Conversation shows an eligible current result, its text question uses a
+read-only answer path. The question and answer appear in Conversation and stay
+bound to the task and the result’s version and digest. Asking leaves the
+implementation, acceptance and execution state unchanged. To resume work,
+choose **Request changes…**. Attached files stay in the draft until they
+accompany an explicit request for changes.
+
 ## Result links
+
+Double-click a word or triple-click a paragraph on a desktop text link to select it. A plain mouse click opens the link after the desktop’s configured double-click interval (400 ms in browser-only shells). Keyboard activation is immediate. Drag with the mouse to select link text, starting on the link or on nearby
+text. On touch screens, press and hold. If the engine reports a touch context
+menu without selecting the link, Workspace selects the whole label and offers
+**Copy link text**; native selection handles depend on the engine. Copy uses
+the visible text, not the link destination. A selection gesture does not open
+the link; a normal click, tap or keyboard activation does.
 
 On the local desktop, a Markdown video or subtitle file link opens a path popup.
 Select **Open in default app** to hand the file to the operating system, or
@@ -1444,9 +1513,7 @@ owner merge confirmation stays visibly actionable on the board, list and sidebar
 A complete, current runtime verification with valid workspace binding promotes
 work to Ready to merge. Owner acceptance and integration remain separate.
 New untracked UTF-8 text files appear as full additions within the shared diff-size budget; symlinks and
-binary or oversized content are not read as text. A conversational no-file follow-up retains the
-implementation summary when the observed source digest is unchanged; its reply remains in conversation,
-and new runtime checks still govern acceptance. A recorded missing-command/tool blocker can survive
+binary or oversized content are not read as text. A recorded missing-command/tool blocker can survive
 session-owner renewal only for the exact same check and source, never a policy refusal, stale attempt or
 pass. Acceptance observes the checkout again. `results.get.acceptanceAvailable` reflects current evidence
 rather than an always-false placeholder. `product.read.tasks[taskId].reviewActions` supplies
@@ -1498,7 +1565,7 @@ includes the clean Cortex-created worktree, recognizes an already removed folder
 and never removes the main project. All three cleanup paths verify ownership and
 cleanliness, use Git without force and keep the branch. Removing a merged checkout can make its old verification evidence unavailable; the scheduler preserves Done and the recorded integration instead of reopening the task. Only [Return for rework](#return-for-rework) clears the current closure and integration disposition. The previous integration stays in history.
 
-Acceptance binds the runtime-evidence event version, not the execution display version: late transcript/progress writes cannot stale an unchanged result. New runtime evidence and changed source still invalidate old decisions. The UI uses current service review actions and source-drift warnings rather than inferring availability from check counts. An unsuccessful or unconfirmed Accept keeps its reason and Refresh result action beside the result after the transient toast closes. A paused queue identifies the blocking task and its review reason; review it, then use Continue queue.
+Acceptance binds the runtime-evidence event version, not the execution display version: late transcript/progress writes cannot stale an unchanged result. New runtime evidence and changed source still invalidate old decisions. The UI uses current service review actions and source-drift warnings rather than inferring availability from check counts. An unsuccessful or unconfirmed Accept keeps its reason and **Refresh result** action beside the result after the transient toast closes. Refresh result asks the task's project for current review and acceptance state without reloading unrelated projects. While facts are pending or an older reply is discarded, the sidebar keeps its last confirmed archive and sprint information. Refreshing does not accept the result. A paused queue identifies the blocking task and its review reason; review it, then use Continue queue.
 
 Automatic sprint acceptance is recorded by the sprint service's `auto_ready` action, not by an owner click. The action decides from the sprint's current run mode at the moment the acceptance
 would be written: it reads the run mode under the machine lock that a `product.sprint` `patch` of `runMode` also takes, in the same critical section that writes the acceptance. Switching a

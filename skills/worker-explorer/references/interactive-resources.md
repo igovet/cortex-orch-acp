@@ -15,8 +15,9 @@ when available and do not reuse snapshot-local handles after their observed stat
 has changed. Call grouping and tab count follow the tool's guarantees and the task,
 not a fixed choreography.
 
-When an operation returns a running handle, retain and poll or resume that same
-handle to a terminal receipt. Never launch the same or an equivalent command or
+When a Cortex command returns a running handle, use its runtime wait operation
+when available. For an external resource, use its supported completion or resume
+operation and retain the original handle through the terminal receipt. Never launch the same or an equivalent command or
 operation while the original handle remains active. Keep waits bounded. If the
 operation cannot reach a terminal result within the assignment constraints, cancel
 or close only the owned handle, retain the timeout or cancellation receipt, and

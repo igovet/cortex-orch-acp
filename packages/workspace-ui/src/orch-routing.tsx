@@ -239,7 +239,7 @@ export function Routing(props: { tab?: string }) {
       <Show when={ENGINES.some(e => m().config.catalogue[e.id].models.length > 0)} fallback={<div class="surface ws-empty">No models known yet: refresh the model lists under Models.</div>}><ModelPolicies c={c} /></Show>
     </Group>
     <Group id="set-roles" title="Roles and pins" hint={[HELP.pins, "role pins"]}>
-      <Rec>New plans choose General or Explorer with competencies for the work. Review, verification and consultation use runtime-assigned roles. A pin on an earlier role applies to nodes that retain that role.</Rec>
+      <Rec>General and Explorer are routing identities. Plan and worker cards use competency-based display labels; pins still apply to the routing identity. Review, verification and consultation use runtime-assigned roles. A pin on an earlier role applies to nodes that retain that role.</Rec>
       <Roles c={c} />
     </Group>
     <Group id="set-kinds" title="Work kinds" hint={[HELP.affinity, "work kinds"]}>

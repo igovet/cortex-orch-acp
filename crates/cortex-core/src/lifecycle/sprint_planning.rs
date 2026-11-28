@@ -13,6 +13,25 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 
 pub const POLICY: &str = "sprint_planning_read_only";
+pub const PROMPT_PREFIX: &str = "Sprint planning (read-only).";
+pub const DESCRIPTION_HEADER: &str = "\n\nSprint description:\n";
+pub const HISTORY_HEADER: &str = "\n\nEarlier sprint conversation:\n";
+
+/// The admitted goal for planning includes a long runtime-authored preamble.
+/// Resolve its language from the selection or owner description, including older drafts.
+pub(super) fn prompt_language(goal: &str) -> Option<&'static str> {
+    let (instructions, body) = goal.strip_prefix(PROMPT_PREFIX)?.split_once(DESCRIPTION_HEADER)?;
+    for line in instructions.lines() {
+        match line.trim() {
+            "- Write in Russian." => return Some("ru"),
+            "- Write in English." => return Some("en"),
+            _ => {}
+        }
+    }
+    let description = body.split_once(HISTORY_HEADER).map_or(body, |(text, _)| text);
+    Some(domain::infer_language(description))
+}
+
 pub const SUBMITTED: &str = "SPRINT_PLAN_SUBMITTED";
 
 pub(crate) fn bind_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {

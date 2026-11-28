@@ -52,6 +52,61 @@ impl Drop for Fixture {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+#[tokio::test]
+async fn sidebar_seen_survives_restart_and_notifies_another_connection() {
+    use tokio::{net::UnixStream, time::timeout};
+    async fn ask(client: &mut UnixStream, method: &str, params: Value) -> Value {
+        write_frame(client, &json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
+            .await.unwrap();
+        let response = timeout(Duration::from_secs(2), read_frame(client)).await.unwrap().unwrap();
+        assert_eq!(response["id"], 1);
+        response
+    }
+
+    let f = Fixture::new();
+    let s = Native::bind(f.config()).await.unwrap();
+    let locator = s.register(&f.0.join("projects/one"), "One").await.unwrap();
+    let project = locator["projectId"].as_str().unwrap();
+    let runner = tokio::spawn(s.clone().serve());
+    let mut desktop = connect(s.socket_path()).await.unwrap();
+    let mut phone = connect(s.socket_path()).await.unwrap();
+    assert_eq!(ask(&mut phone, "service.subscribe", json!({})).await["result"], json!({"subscribed":true}));
+    assert_eq!(ask(&mut desktop, "sidebar.read", json!({"projectId":project})).await["result"],
+        json!({"initialized":false,"marks":[]}));
+    let a = json!({"row":"t:task","code":"aaaaaaaaaaaaaaaa"});
+    let b = json!({"row":"t:task","code":"bbbbbbbbbbbbbbbb"});
+    let mark = json!({"projectId":project,"marks":[a],"baseline":[]});
+    assert_eq!(ask(&mut desktop, "sidebar.markSeen", mark.clone()).await["result"],
+        json!({"initialized":true,"marks":[a]}));
+    let notice = timeout(Duration::from_secs(2), read_frame(&mut phone)).await.unwrap().unwrap();
+    assert_eq!(notice["method"], "service.event");
+    assert_eq!(notice["params"], json!({"type":"sidebar_seen","projectId":project}));
+    assert_eq!(ask(&mut phone, "sidebar.read", json!({"projectId":project})).await["result"]["marks"], json!([a]));
+    let late_baseline = json!({"row":"t:new-unread","code":"3333333333333333"});
+    assert_eq!(ask(&mut phone, "sidebar.markSeen", json!({"projectId":project,"marks":[b],"baseline":[late_baseline]}))
+        .await["result"]["marks"], json!([a,b]));
+    assert_eq!(timeout(Duration::from_secs(2), read_frame(&mut phone)).await.unwrap().unwrap()["params"]["type"], "sidebar_seen");
+    assert_eq!(ask(&mut desktop, "sidebar.markSeen", mark).await["result"]["marks"], json!([a,b]));
+    assert!(timeout(Duration::from_millis(40), read_frame(&mut phone)).await.is_err(), "a replay must not broadcast");
+    assert!(ask(&mut desktop, "sidebar.markSeen", json!({"projectId":"unknown","marks":[a]})).await.get("error").is_some());
+    assert!(ask(&mut desktop, "sidebar.markSeen", json!({"projectId":project,"marks":[{"row":"t:task","code":"unsafe text"}]})).await.get("error").is_some());
+    let sqlite = f.config().state_dir.join("sidebar/seen.sqlite3");
+    assert_eq!(std::fs::metadata(sqlite).unwrap().permissions().mode() & 0o777, 0o600);
+    drop((phone, desktop));
+    s.stop().await.unwrap();
+    runner.await.unwrap().unwrap();
+    drop(s);
+
+    let s = Native::bind(f.config()).await.unwrap();
+    let runner = tokio::spawn(s.clone().serve());
+    let mut reader = connect(s.socket_path()).await.unwrap();
+    assert_eq!(ask(&mut reader, "sidebar.read", json!({"projectId":project})).await["result"],
+        json!({"initialized":true,"marks":[a,b]}));
+    drop(reader);
+    s.stop().await.unwrap();
+    runner.await.unwrap().unwrap();
+}
+
 async fn activated() -> (Fixture, std::sync::Arc<Service>, String) {
     let f = Fixture::new();
     let s = Native::bind(f.config()).await.unwrap();

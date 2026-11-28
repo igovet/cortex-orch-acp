@@ -264,9 +264,7 @@ it("retries a failed earlier read, and coming back to the worker keeps its rows 
   });
   const stream = () => document.querySelector<HTMLElement>(".livepane .stream")!;
   const pick = async (id: string) => {
-    const select = document.querySelector<HTMLSelectElement>(".ws-worker-picker select")!;
-    select.value = id;
-    select.dispatchEvent(new Event("change", { bubbles: true }));
+    document.querySelector<HTMLButtonElement>(`.ws-worker-pop [data-worker="${id}"]`)!.click();
     await settle();
   };
   const original = stream();
@@ -316,9 +314,7 @@ it("drops an earlier read still under way when the reader leaves the worker, and
   });
   const stream = () => document.querySelector<HTMLElement>(".livepane .stream")!;
   const pick = async (id: string) => {
-    const select = document.querySelector<HTMLSelectElement>(".ws-worker-picker select")!;
-    select.value = id;
-    select.dispatchEvent(new Event("change", { bubbles: true }));
+    document.querySelector<HTMLButtonElement>(`.ws-worker-pop [data-worker="${id}"]`)!.click();
     await settle();
   };
   stream().querySelector<HTMLButtonElement>(".ws-earlier button")!.click(); await settle();

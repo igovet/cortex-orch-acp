@@ -573,7 +573,7 @@ describe("what needs the owner", () => {
     expect(card("d").classList.contains("need-you")).toBe(false);
     expect(all(".sidebar .tasks .task-row .sig.st-warn").map(x => x.textContent).sort()).toEqual(["Needs you", "Review"]);
     $(".sb-view-head .seg button:last-child")!.click(); await settled();
-    expect(all(".sb-work .task-row .sig.st-warn").map(x => x.textContent)).toEqual(["Review"]);
+    expect(all(".sb-work .task-row .sig.st-warn").map(x => x.textContent).sort()).toEqual(["Needs you", "Review"]);
     all('[role="tab"]').find(t => t.textContent === "List")!.click(); await settled();
     expect(all(".lrow.need-you").length).toBe(2);
     expect(all(".lrow").length).toBe(4);
@@ -839,8 +839,10 @@ describe("the workers list", () => {
     coordinator.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
     expect(document.activeElement).toBe(card("Goal b"));
     expect(coordinator.getAttribute("aria-selected")).toBe("true");
-    const select = document.querySelector<HTMLSelectElement>(".ws-worker-picker select")!;
-    expect([...select.options].map(option => option.text)).toEqual(expect.arrayContaining(["frontend-dev · Working · Goal b", "frontend-dev · Finished · Goal a"]));
+    expect(document.querySelector(".ws-worker-picker select")).toBeNull();
+    const rows = [...document.querySelectorAll(".ws-worker-pop .wp-open")].map(r => r.getAttribute("aria-label"));
+    expect(rows).toEqual(expect.arrayContaining(["frontend-dev, Working. Open its activity", "frontend-dev, Finished. Open its activity"]));
+    expect(document.querySelector(".ws-worker-pop")!.textContent).toContain("Goal b");
   });
 
   it("still moves a worker that finishes into Finished", async () => {

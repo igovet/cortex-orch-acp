@@ -265,8 +265,9 @@ pub(crate) fn planning_request(
         Some("en") => "English",
         _ => "the language of the description",
     };
+    use cortex_core::lifecycle::sprint_planning::{DESCRIPTION_HEADER, HISTORY_HEADER, PROMPT_PREFIX};
     let mut text = format!(
-        "Sprint planning (read-only). Study this project and plan the sprint described below.\n\
+        "{PROMPT_PREFIX} Study this project and plan the sprint described below.\n\
          - This task is read-only: read and inspect the project, run read-only discovery and, \
          when the study needs it, plan only read-only specialists such as explorer, architect, \
          planner or auditors. Change no file and implement nothing.\n\
@@ -292,7 +293,7 @@ pub(crate) fn planning_request(
             limit.reason()
         ));
     }
-    text.push_str("\n\nSprint description:\n");
+    text.push_str(DESCRIPTION_HEADER);
     text.push_str(sprint["description"].as_str().unwrap_or(""));
     let earlier: Vec<String> = sprint["conversation"]
         .as_array()
@@ -309,7 +310,7 @@ pub(crate) fn planning_request(
         })
         .collect();
     if !earlier.is_empty() {
-        text.push_str("\n\nEarlier sprint conversation:\n");
+        text.push_str(HISTORY_HEADER);
         text.push_str(&earlier.join("\n"));
     }
     let length = text.chars().count();

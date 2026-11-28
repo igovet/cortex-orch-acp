@@ -1,3 +1,6 @@
+mod project_release_cli;
+mod release_cli;
+
 use std::path::PathBuf;
 use workspace_service::{dev_extraction::DevExtraction, Config, LaunchSpec, Service};
 
@@ -14,6 +17,24 @@ fn main() {
 
 #[tokio::main]
 async fn service_main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("release-qualification")) {
+        if let Err(e) = release_cli::execute(std::env::args_os().skip(2).collect()).await {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("project-release") {
+        let args: Vec<_> = std::env::args().skip(2).collect();
+        let status = match project_release_cli::run(&args).await {
+            Ok(status) => status,
+            Err(error) => {
+                eprintln!("{}: {error}", workspace_protocol::channel::current().service_binary);
+                1
+            }
+        };
+        std::process::exit(status);
+    }
     if std::env::args().nth(1).as_deref() == Some("--native-maintenance-worker") {
         let args: Vec<_> = std::env::args_os().skip(2).collect();
         let ok = if args.len() == 2 {

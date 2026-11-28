@@ -1,6 +1,6 @@
 import { createComputed, createEffect, createMemo, createSignal, For, Index, Match, on, onCleanup, Show, Switch, untrack, type Accessor, type Setter } from "solid-js";
 import { createOpenState, DiffBox, Fold, OutputBox, StepRow, type OpenState } from "./feed";
-import { FEATURES, type Activity, type Check, type Message, type Worker, type WorkspaceCommand } from "@cortex/workspace-domain";
+import { FEATURES, type Activity, type ExternalJobWait, type Check, type Message, type Worker, type WorkspaceCommand } from "@cortex/workspace-domain";
 import { AttachChips, createAttachments, createDictation, MessageComposer } from "./composer";
 import { useWs } from "./ctx";
 import { createTicker, createUnsent } from "./freshness";
@@ -10,7 +10,7 @@ import { createLocalInput, taskDraftScope } from "./local-drafts";
 import type { Route } from "./router";
 import { clock, refusalReason } from "./selectors";
 import { displayStep, feedOf, hasRecordedDetail, isHiddenActivity, oneRowPerCall, stepFailed, viewOfActivity, type FeedItem, type FeedRun } from "./tool-names";
-import { contextLine, duration, elapsedOf, isFinished, recordedCoordinatorRoute, reviewLine, tokens, verificationFace, workerModel, workerState, type SessionModel } from "./session-model";
+import { contextLine, duration, elapsedOf, isFinished, recordedCoordinatorRoute, reviewLine, tokens, verificationFace, workerModel, workerLabel, workerState, type SessionModel } from "./session-model";
 
 import { ResultText } from "./result-text";
 import { CopySource, MessageTools } from "./message-copy";
@@ -26,6 +26,16 @@ import { createEdgeApproach, createRevealer, nearEdge } from "./edge-pager";
 export type StreamMemory = FollowPosition & { identity?: string; older?: Activity[]; olderMessages?: Message[]; cursor?: string | null; from?: string | null };
 
 export const CORTEX = "cortex", VERIFICATION = "verification";
+
+export function ExternalWaitLine(props: { wait: ExternalJobWait }) {
+  const stamp = (ms: number) => <time datetime={new Date(ms).toISOString()}>{new Date(ms).toLocaleString()}</time>;
+  return <div class="res-sec" aria-label="External job">
+    <strong>{props.wait.open ? props.wait.historical ? "Last recorded external wait" : "Waiting for external job" : "External job wait ended"}</strong> · Run <code>{props.wait.runId}</code>
+    <div class="cap">Last confirmed state: {props.wait.state ?? "No observation yet"}<Show when={props.wait.observedAt != null}> · {stamp(props.wait.observedAt!)}</Show></div>
+    <Show when={props.wait.open && !props.wait.historical && props.wait.nextCheck != null}><div class="cap">Next check: {stamp(props.wait.nextCheck!)}</div></Show>
+    <Show when={props.wait.open && !props.wait.historical && props.wait.deadline != null}><div class="cap">Deadline: {stamp(props.wait.deadline!)}</div></Show>
+  </div>;
+}
 
 /** The live line. A worker's page derives it from that worker's `activity`; the Conversation passes the coordinator's own `text`. */
 export function WorkingIndicator(props: { activity?: Activity[]; text?: string; showAllTools?: boolean }) {
@@ -207,7 +217,7 @@ function WorkerComposer(props: { model: Accessor<SessionModel>; w: Worker; onSen
   const idBase = () => "live";
   const closed = () => props.model().mode === "offline" ? "The machine is disconnected. Use Re-check state above before messaging."
     : props.model().view.unknown ? "This task's state is not confirmed. Use Re-check state above before messaging."
-    : props.w.status === "working" ? undefined : `${props.w.role} is not running, so it cannot be messaged`;
+    : props.w.status === "working" ? undefined : `${workerLabel(props.w)} is not running, so it cannot be messaged`;
   const empty = () => !text().trim();
   // A machine that cannot reach one worker still reaches Cortex, which runs them all. The message says who it is for, and the field says where it goes.
   const direct = () => ws.can(FEATURES.workerMessages);
@@ -249,13 +259,13 @@ function WorkerComposer(props: { model: Accessor<SessionModel>; w: Worker; onSen
   const route = () => ws.route(props.w.route);
   const live = () => props.w.status === "working" || props.w.status === "waiting_you";
   const stop = () => !!props.onStop && live() && empty() && files.files().length === 0;
-  const stopEffect = () => props.w.status === "working" ? `Stop ends only ${props.w.role}; the task keeps running. Write a message to send it instead.`
-    : `Stop ends only ${props.w.role}; the task keeps running.`;
-  return <MessageComposer group="Worker composer" label={`Message ${props.w.role}`} placeholder={direct() ? `Message ${props.w.role} directly, tag @files…` : `Message ${props.w.role}, tag @files…`} text={text()} onText={write} files={files} mic={mic} off={closed()}
+  const stopEffect = () => props.w.status === "working" ? `Stop ends only ${workerLabel(props.w)}; the task keeps running. Write a message to send it instead.`
+    : `Stop ends only ${workerLabel(props.w)}; the task keeps running.`;
+  return <MessageComposer group="Worker composer" label={`Message ${workerLabel(props.w)}`} placeholder={direct() ? `Message ${workerLabel(props.w)} directly, tag @files…` : `Message ${workerLabel(props.w)}, tag @files…`} text={text()} onText={write} files={files} mic={mic} off={closed()}
     draft={{ shown: local.hasDraft(), warning: local.warning() ? ws.t("textDraftStorageUnavailable") : undefined, discard: () => local.set("") }}
     suggest={{ projectId: props.model().view.project.id, taskId: props.model().view.id }}
     attachOff={direct() && !ws.can(FEATURES.workerAttachments) ? "Files can't be sent to one worker. Attach them to a message about the task instead." : undefined}
-    effect={stop() ? stopEffect() : direct() ? `To ${props.w.role}, this attempt only. It does not widen scope or access.` : `To the coordinator about ${props.w.role}. It decides how to pass it on and does not widen scope or access.`}
+    effect={stop() ? stopEffect() : direct() ? `To ${workerLabel(props.w)}, this attempt only. It does not widen scope or access.` : `To the coordinator about ${workerLabel(props.w)}. It decides how to pass it on and does not widen scope or access.`}
     route={<div class="c-route"><Show when={route()}>{r => <span class="sel mc-fixed" role="note" aria-label={`Recorded model: ${r()}`}><I n="cpu" s={14} /><span class="sel-t">{r()}</span></span>}</Show></div>}
     delivery={<Show when={direct()}>
       <button type="button" class="sel" popovertarget={`m-delivery-${idBase()}`} aria-label="Delivery: Next step"><I n="clock" s={14} /><span class="sel-t">Next step</span><I n="chevron-down" s={12} /></button>
@@ -266,7 +276,7 @@ function WorkerComposer(props: { model: Accessor<SessionModel>; w: Worker; onSen
       </Pop>
     </Show>}
     send={stop() ? { label: "Stop worker…", needs: "stop_worker", go: () => props.onStop?.(), run: { icon: "stop" } }
-      : { label: `Send to ${props.w.role}`, needs: "send_message", why: files.busy() ? "Attachments are still loading" : empty() ? "Write a message first" : undefined, go: () => send(text()), insertAndSend: send }} />;
+      : { label: `Send to ${workerLabel(props.w)}`, needs: "send_message", why: files.busy() ? "Attachments are still loading" : empty() ? "Write a message first" : undefined, go: () => send(text()), insertAndSend: send }} />;
 }
 
 /** A reason for a stop: the shared writing surface with dictation. The stop itself is the dialog's own confirmation. */
@@ -292,7 +302,7 @@ export function StopCommand(props: { target: { worker: Worker; item: Activity } 
       <div class="dlg-h"><h2>Stop this command?</h2><button data-tooltip="" class="ib" aria-label="Keep it running" onClick={() => props.onClose()}><I n="x" /></button></div>
       <div class="dlg-b">
         <div class="card2"><div class="card2-h"><I n="terminal" s={12} /><code>{t().item.text}</code><span class="r"><span class="st st-run"><I n="loader" s={12} class="spin" />Running</span></span></div></div>
-        <div class="cap muted">{t().worker.role} keeps working and will not repeat this command. The task stays in Working.</div>
+        <div class="cap muted">{workerLabel(t().worker)} keeps working and will not repeat this command. The task stays in Working.</div>
         <ReasonField label="Reason, sent to the worker" value={reason()} onText={setReason} />
       </div>
       <ActionBar place="dialog"><button class="btn btn-line btn-lg" data-autofocus onClick={() => props.onClose()}>Keep running</button>
@@ -308,7 +318,7 @@ function StopWorker(props: { worker: Worker | null; onClose: () => void }) {
   createEffect(on(workerKey, key => { if (key) setReason(""); }));
   return <Modal open={!!props.worker} onClose={props.onClose} label="Stop this worker?">
     <Show when={props.worker}>{w => <>
-      <div class="dlg-h"><h2>Stop {w().role}?</h2><button data-tooltip="" class="ib" aria-label="Keep working" onClick={() => props.onClose()}><I n="x" /></button></div>
+      <div class="dlg-h"><h2>Stop {workerLabel(w())}?</h2><button data-tooltip="" class="ib" aria-label="Keep working" onClick={() => props.onClose()}><I n="x" /></button></div>
       <div class="dlg-b">
         <div class="cap muted">Only this worker stops. The task keeps running, and its messages that have not arrived are marked as not delivered.</div>
         <ReasonField label="Reason, optional" value={reason()} onText={setReason} />
@@ -498,7 +508,8 @@ function Stream(props: { model: Accessor<SessionModel>; w: Worker; readOnly?: bo
     }}</For>
     <SentMessages place={sentHere()} worker />
     <Show when={keys().length === 0}><div class="cap faint">No activity recorded yet.</div></Show>
-    {typing()}
+    <Show when={props.w.externalWait}>{wait => <ExternalWaitLine wait={wait()} />}</Show>
+    <Show when={!props.w.externalWait?.open}>{typing()}</Show>
   </>;
   return <>
     <div class="stream" ref={scroller} onScroll={() => { follow.onScroll(); nearStart(true); }}><div class="stream-in">
@@ -527,7 +538,7 @@ export function Head(props: { w: Worker; now: number }) {
   createEffect(on(workerId, () => setGoalOpen(false), { defer: true }));
   const folds = () => longGoal(props.w.goal);
   return <div class="d-h">
-    <div class="d-title">{props.w.role}<Face w={props.w} /></div>
+    <div class="d-title">{workerLabel(props.w)}<Face w={props.w} /></div>
     <div class={`d-goal${folds() ? goalOpen() ? " ws-goal-open" : " ws-goal-folded" : ""}`} id={`goal-${props.w.id}`}><ResultText breaks text={props.w.goal} /></div>
     <Show when={folds()}><button class="lnk ws-goal-toggle" aria-expanded={goalOpen() ? "true" : "false"} aria-controls={`goal-${props.w.id}`} onClick={() => setGoalOpen(!goalOpen())}>{goalOpen() ? "Show less of the goal" : "Show the whole goal"}</button></Show>
     <Grid w={props.w} now={props.now} />
@@ -593,7 +604,7 @@ function WorkerOutcome(props: { w: Worker; model: Accessor<SessionModel>; onAsk?
     return m.workers.filter(w => w.taskId === task.id && w.executionId === task.executionId &&
       !w.stale && !w.superseded && w.replacedIn === undefined);
   });
-  const actor = (w: Worker) => w.node ? w.role + " (" + w.node + ")" : w.role;
+  const actor = (w: Worker) => w.node ? `${workerLabel(w)} (${w.node})` : workerLabel(w);
   const acting = () => currentWorkers().filter(w => w.status === "working");
   const waiting = () => currentWorkers().filter(w => w.status === "waiting_you");
   const checksLine = () => {

@@ -247,5 +247,6 @@ it("offers no Stop where nothing runs: a question waits, or the task is in revie
   expect(all("button").some(b => b.getAttribute("aria-label") === "Stop")).toBe(false);
   dispose?.(); document.body.innerHTML = "";
   await mount(world({ status: "review", result, workspaceDigest: "d" }));
-  expect(action().getAttribute("aria-label")).toBe("Send and reopen");
+  expect(action().getAttribute("aria-label")).toBe("Ask about result v1");
+  expect(action().getAttribute("aria-disabled")).toBe("true");
 });

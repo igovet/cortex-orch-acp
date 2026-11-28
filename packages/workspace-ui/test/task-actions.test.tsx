@@ -35,7 +35,7 @@ it.each([
       store: { index: () => index, state: () => s, clock: () => 0, pendingTask: () => false },
       router: { route: () => taskRoute },
       panels: { pins: () => [], togglePin: noop },
-      run, go: noop, select: noop, inspectable: () => true, gate: () => undefined, can: () => true,
+      run, copyText: noop, go: noop, select: noop, inspectable: () => true, gate: () => undefined, can: () => true,
       t: key => key, open: noop, stopTask: noop, closeTask: noop, archiveTask: noop, returnForRework: noop,
       noOpener: () => undefined, externalLabel: () => "Open in editor",
     });

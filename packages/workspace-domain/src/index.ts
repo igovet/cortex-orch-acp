@@ -1,4 +1,5 @@
 export type * from "./types";
+export type * from "./project-release";
 export { DomainError, entity, machineFor, nonempty, projectFor, requireFact } from "./core";
 export * from "./catalog";
 export * from "./config";

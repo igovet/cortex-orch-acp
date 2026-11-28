@@ -161,12 +161,12 @@ function AcceptBlockerBody(props: { m: SessionModel; id?: string }) {
   };
   return <>
     <Show when={ws.store.acceptanceIssue()?.taskId === t().id && !t().acceptance && ws.store.acceptanceIssue()}>{issue => <Strip class="rv-accept-error" tone="fail" role="alert" icon={<I n="alert" s={14} class="st-bad" />}
-      action={<button class="btn btn-line btn-sm" onClick={() => void ws.store.reload()}>Refresh result</button>}>{issue().message} Acceptance was not confirmed. Refresh the result before trying again.</Strip>}</Show>
+      action={<button class="btn btn-line btn-sm" onClick={() => ws.store.refreshResult(t().projectId)}>Refresh result</button>}>{issue().message} Acceptance was not confirmed. Refresh the result before trying again.</Strip>}</Show>
     <Show when={reason()}>{why => <Strip id={props.id} class="rv-why" tone={t().reviewActions?.pending ? "info" : "warn"} role="status" icon={t().reviewActions?.pending ? <I n="circle" s={14} class="faint" /> : <I n="alert" s={14} class="st-warn" />} action={<>
       <Show when={canRepair()}><button class="btn btn-primary btn-sm" {...ws.needs("request_changes")} aria-busy={repairPending()} disabled={repairPending()} data-why={repairPending() ? "Sending repair request to the agent…" : undefined} onClick={e => askAgentToFix(e.currentTarget)}>Ask agent to fix</button></Show>
       <Show when={t().reviewActions?.pending !== true}><Switch>
         <Match when={t().conflict !== "none"}><A class="btn btn-line btn-sm" to={conflict()}>Open the conflict</A></Match>
-        <Match when={t().reviewActions?.unblockAction === "refresh"}><button class="btn btn-line btn-sm" onClick={() => void ws.store.reload()}>Refresh result</button></Match>
+        <Match when={t().reviewActions?.unblockAction === "refresh"}><button class="btn btn-line btn-sm" onClick={() => ws.store.refreshResult(t().projectId)}>Refresh result</button></Match>
         <Match when={canRerun()}><button class="btn btn-line btn-sm" {...ws.needs("rerun_check")} onClick={e => void ws.busy(rerun(), e.currentTarget)}>{rerunnable().some(c => c.outcome === "failed") ? (rerunnable().length === 1 ? "Rerun the failed check" : "Rerun failed checks") : (rerunnable().length === 1 ? "Run the missing check" : "Run the missing checks")}</button></Match>
       </Switch></Show>
     </>}>{sentence(why())}</Strip>}</Show>
@@ -227,7 +227,7 @@ function ResultSummary(props: { m: SessionModel }) {
 }
 
 /** The result in the conversation. It says what is not proven before it offers Accept. */
-export function ResultCard(props: { m: SessionModel }) {
+export function ResultCard(props: { m: SessionModel; requestChanges?: () => void }) {
   const ws = useWs();
   const why = createUniqueId();
   const t = () => props.m.view.task;
@@ -257,7 +257,7 @@ export function ResultCard(props: { m: SessionModel }) {
     <Show when={props.m.view.project.hasGit === false}><div class="rcard-note cap muted">{ws.t("changesWithoutGit")}</div></Show>
     <Show when={!automaticAcceptanceHold(props.m.view)}><AcceptBlocker m={props.m} id={why} /></Show>
     <ActionBar place="card" class="rv-card-f" label="Result actions" start={<><A class="lnk" to={changes()}>Review changes</A><Show when={c()}>{x => <span class="cap muted tnum">{x().files} files, <Counts add={x().add} del={x().del} /></span>}</Show></>}>
-      <Show when={reviewActionsShown(props.m) && changesOffered(t()) && !stale(t()) && t().reviewActions?.pending !== true}><button class="btn btn-sm" {...ws.needs("request_changes")} onClick={() => ws.open({ kind: "changes", taskId: t().id })}>Request changes…</button></Show>
+      <Show when={reviewActionsShown(props.m) && changesOffered(t()) && !stale(t()) && t().reviewActions?.pending !== true}><button class="btn btn-sm" {...ws.needs("request_changes")} onClick={() => props.requestChanges ? props.requestChanges() : ws.open({ kind: "changes", taskId: t().id })}>{ws.t("resultRequestChanges")}…</button></Show>
       <Show when={reviewActionsShown(props.m) && !stale(t()) && !automaticAcceptanceHold(props.m.view)}><Show when={t().status === "ready_to_merge"} fallback={<Show when={acceptOffered(t())}><AcceptButton m={props.m} small describedBy={describedBy()} /></Show>}><Show when={!t().acceptance}><AcceptButton m={props.m} small line describedBy={describedBy()} /></Show><A class="btn btn-primary btn-sm" to={ready()}>{sameBranch(t(), props.m.view.target) ? "Finish task" : "Open Ready to merge"}</A></Show></Show>
     </ActionBar>
   </div>;

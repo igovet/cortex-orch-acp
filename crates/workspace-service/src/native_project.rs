@@ -119,6 +119,17 @@ pub(super) fn writable(
     i: &Identity,
     path: Option<&str>,
 ) -> CoreResult<()> {
+    writable_for_command(db, i, path, None)
+}
+
+/// A released process can renew its existing lease while its own result is
+/// awaited. The normal admission path does not pass a command reference.
+pub(super) fn writable_for_command(
+    db: &rusqlite::Transaction<'_>,
+    i: &Identity,
+    path: Option<&str>,
+    released: Option<&str>,
+) -> CoreResult<()> {
     if crate::native_engine_policy::read_only(i) {
         return Err(CoreError::Refused("writing_worker_required"));
     }
@@ -130,7 +141,11 @@ pub(super) fn writable(
         .assignment
         .as_deref()
         .ok_or(CoreError::Refused("writing_worker_required"))?;
-    waits::check_mutation_tx(db, &i.task, a)?;
+    if let Some(reference) = released {
+        waits::check_command_lease_tx(db, &i.task, a, reference)?;
+    } else {
+        waits::check_mutation_tx(db, &i.task, a)?;
+    }
     if let Some(path) = path {
         safe(path)?;
         // The owner's write denials in force at this write (lifted ones excluded).
@@ -213,7 +228,7 @@ fn checkout_binding_for(store: &Store, db: &rusqlite::Connection, task: &str, ow
     let binding = cortex_core::workspace::worktrees::resolve_for_assignment_on(db, store.key(), task,
         &cortex_core::ownership::OwnerEpoch { owner, epoch }, assignment)?;
     Ok(binding.worktree.map(|w| json!({
-        "id":w.id, "root":w.path, "logical":binding.logical.root(), "owner_epoch":epoch
+        "id":w.id, "root":w.path, "logical":binding.logical.checkout_root(), "owner_epoch":epoch
     })))
 }
 
@@ -540,6 +555,71 @@ pub(super) fn current_sha256(root: &Path, path: &str) -> Option<String> {
     Some(digest(&b))
 }
 
+/// A bounded, no-follow content or absence observation. It does not record a
+/// reviewer read: the bytes are never delivered to the reviewer.
+pub(super) fn review_file_version(root: &Path, path: &str, budget: &mut u64) -> Option<String> {
+    safe(path).ok()?;
+    let folder = open_project_root(root).ok()?;
+    let current = || {
+        let live = open_project_root(root)?;
+        let (initial, now) = (folder.metadata()?, live.metadata()?);
+        if (initial.dev(), initial.ino()) != (now.dev(), now.ino()) {
+            return Err(CoreError::Refused("project_context_conflict"));
+        }
+        openat(&live, path, libc::O_PATH)
+    };
+    let absent = |e: &CoreError| matches!(e, CoreError::Io(e) if e.kind() == std::io::ErrorKind::NotFound);
+    let pinned = match openat(&folder, path, libc::O_PATH) {
+        Ok(file) => file,
+        Err(e) if absent(&e) && current().is_err_and(|e| absent(&e)) => return Some("absent".into()),
+        Err(_) => return None,
+    };
+    let before = pinned.metadata().ok()?;
+    if !before.is_file() || before.nlink() != 1 || before.len() > *budget {
+        return None;
+    }
+    // Only open the checked inode for I/O. Reopening by project name would
+    // permit a concurrently substituted device, FIFO or hard link.
+    let file = File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd())).ok()?;
+    let stable = |file: &File| {
+        file.metadata().is_ok_and(|m| m.nlink() == 1 && file_identity(&m) == file_identity(&before))
+    };
+    if !stable(&file) || !stable(&current().ok()?) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    let read = (&file).take(before.len() + 1).read_to_end(&mut bytes);
+    *budget = budget.saturating_sub(bytes.len() as u64);
+    read.ok()?;
+    if before.len() != bytes.len() as u64 || !stable(&file) || !stable(&current().ok()?) {
+        return None;
+    }
+    Some(digest(&bytes))
+}
+
+#[cfg(test)]
+#[test]
+fn review_version_observes_only_regular_unaliased_files() {
+    let root = std::env::temp_dir().join(format!("review-coverage-{}", crate::native_effects::identity().unwrap()));
+    fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    fs::create_dir(root.join("nested")).unwrap();
+    fs::write(root.join("nested/ordinary"), b"test").unwrap();
+    let mut budget = 8;
+    assert_eq!(review_file_version(&root, "nested/ordinary", &mut budget), Some(digest(b"test")));
+    assert_eq!(budget, 4);
+    fs::hard_link(root.join("nested/ordinary"), root.join("alias")).unwrap();
+    assert_eq!(review_file_version(&root, "alias", &mut budget), None);
+    std::os::unix::fs::symlink("ordinary", root.join("nested/symlink")).unwrap();
+    assert_eq!(review_file_version(&root, "nested/symlink", &mut budget), None);
+    let fifo = std::ffi::CString::new(root.join("nested/fifo").as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    assert_eq!(review_file_version(&root, "nested/fifo", &mut budget), None);
+    assert_eq!(review_file_version(&root, "nested/gone", &mut budget), Some("absent".into()));
+    assert_eq!(budget, 4);
+    fs::remove_dir_all(&root).unwrap();
+}
+
 pub(super) fn memory_source_path(path: &str) -> bool {
     cortex_core::store::fact_memory::source_path(path)
         && !crate::native_engine_policy::project_private(Path::new(path))
@@ -759,6 +839,18 @@ fn save_coverage(
     v: &Value,
     binding: Option<&Value>,
 ) -> CoreResult<()> {
+    save_verified_coverage(store, i, c, path, v, binding, || Ok(()))
+}
+
+fn save_verified_coverage(
+    store: &Store,
+    i: &Identity,
+    c: &Credential,
+    path: &str,
+    v: &Value,
+    binding: Option<&Value>,
+    verify: impl FnOnce() -> CoreResult<()>,
+) -> CoreResult<()> {
     let mut v = v.clone();
     if planning_observation(i) {
         v["path"] = json!(path);
@@ -767,7 +859,7 @@ fn save_coverage(
     }
     if let Some(binding) = binding { v["checkout"] = binding.clone(); }
     v["observed"] = json!(true);
-    store.write(|db|{let current=channels::authenticate(db,&c.channel_id,c.secret(),true)?;if &current!=i{return Err(CoreError::Refused("channel_identity_changed"));}db.execute("INSERT INTO runtime_requests VALUES (?,?,?,'native_file_read',?,?) ON CONFLICT(task_id,actor,request_key) DO UPDATE SET digest=excluded.digest,result_json=excluded.result_json WHERE operation='native_file_read'",
+    store.write(|db|{let current=channels::authenticate(db,&c.channel_id,c.secret(),true)?;if &current!=i{return Err(CoreError::Refused("channel_identity_changed"));}verify()?;db.execute("INSERT INTO runtime_requests VALUES (?,?,?,'native_file_read',?,?) ON CONFLICT(task_id,actor,request_key) DO UPDATE SET digest=excluded.digest,result_json=excluded.result_json WHERE operation='native_file_read'",
         (&i.task,coverage_key(path),&c.channel_id,v["sha256"].as_str().unwrap_or("absent"),v.to_string()))?;Ok(())})
 }
 fn planning_observation(i: &Identity) -> bool {
@@ -788,6 +880,122 @@ fn mime(b: &[u8]) -> Option<&'static str> {
         None
     }
 }
+/// One regular file read, bracketed by an exact channel and checkout binding.
+pub(super) struct ProjectRead {
+    pub(super) authority: Identity,
+    pub(super) root: std::path::PathBuf,
+    pub(super) path: String,
+    pub(super) binding: Option<Value>,
+    pub(super) file: CoreResult<PreparedRead>,
+}
+
+impl ProjectRead {
+    /// Keep authority failures separate from a particular file's tool error.
+    pub(super) fn deliver(
+        self,
+        store: &Store,
+        i: &Identity,
+        c: &Credential,
+        args: &Value,
+        batched: bool,
+    ) -> CoreResult<CoreResult<Value>> {
+        if i != &self.authority {
+            return Err(CoreError::Refused("channel_identity_changed"));
+        }
+        if self.binding.is_some() && checkout_binding(store, i)? != self.binding {
+            return Err(CoreError::Refused("worktree_binding_invalid"));
+        }
+        if args["path"].as_str() != Some(self.path.as_str()) {
+            return Err(CoreError::Refused("project_context_conflict"));
+        }
+        Ok(self.file.and_then(|file| {
+            file.deliver(store, i, c, args, batched, &self.root, self.binding.as_ref())
+        }))
+    }
+}
+
+/// Only ordinary small files use concurrent I/O. Other entries retain the
+/// ordinary handler, including directories, absent paths and hard links.
+pub(super) struct PreparedRead {
+    folder: File,
+    entry: File,
+    identity: [u64; 8],
+    bytes: Vec<u8>,
+    hash: String,
+}
+
+impl PreparedRead {
+    pub(super) fn capture(root: &Path, folder: &File, path: &str) -> CoreResult<Option<Self>> {
+        const MAX_BYTES: u64 = 1024 * 1024;
+        safe(path)?;
+        let entry = match openat(folder, path, libc::O_PATH) {
+            Ok(entry) => entry,
+            Err(CoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let m = entry.metadata()?;
+        if !m.is_file() || m.nlink() != 1 || m.len() > MAX_BYTES {
+            return Ok(None);
+        }
+        let identity = file_identity(&m);
+        // Open the pinned regular inode, never an entry substituted after the check.
+        let file = File::open(format!("/proc/self/fd/{}", entry.as_raw_fd()))?;
+        let mut bytes = Vec::new();
+        (&file).take(m.len() + 1).read_to_end(&mut bytes)?;
+        if m.len() != bytes.len() as u64 || identity != file_identity(&file.metadata()?) {
+            return Err(CoreError::Refused("project_unobservable_changed_while_reading"));
+        }
+        let hash = digest(&bytes);
+        let prepared = Self {
+            folder: folder.try_clone()?,
+            entry,
+            identity,
+            bytes,
+            hash,
+        };
+        prepared.validate(root, path)?;
+        Ok(Some(prepared))
+    }
+
+    fn validate(&self, root: &Path, path: &str) -> CoreResult<()> {
+        let changed = || CoreError::Refused("project_unobservable_changed_while_reading");
+        let folder = open_project_root(root).map_err(|_| changed())?;
+        let metadata = folder.metadata().map_err(|_| changed())?;
+        let pinned = self.folder.metadata().map_err(|_| changed())?;
+        if (metadata.dev(), metadata.ino()) != (pinned.dev(), pinned.ino()) {
+            return Err(changed());
+        }
+        let current = openat(&folder, path, libc::O_PATH)
+            .and_then(|entry| Ok(entry.metadata()?))
+            .map_err(|_| changed())?;
+        let observed = self.entry.metadata().map_err(|_| changed())?;
+        if current.nlink() != 1
+            || self.identity != file_identity(&current)
+            || self.identity != file_identity(&observed)
+        {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    pub(super) fn deliver(
+        self,
+        store: &Store,
+        i: &Identity,
+        c: &Credential,
+        args: &Value,
+        batched: bool,
+        root: &Path,
+        binding: Option<&Value>,
+    ) -> CoreResult<Value> {
+        let path = text(args, "path")?;
+        let verify = || self.validate(root, path);
+        verify()?;
+        render_file_read(store, i, c, args, batched, binding, &self.bytes, &self.hash,
+            planning_observation(i).then_some(self.identity), verify)
+    }
+}
+
 fn read(
     store: &Store,
     i: &Identity,
@@ -795,7 +1003,7 @@ fn read(
     args: &Value,
     batched: bool,
 ) -> CoreResult<Value> {
-    read_at(store, i, c, args, batched, store.key().root(), None)
+    read_at(store, i, c, args, batched, store.key().checkout_root(), None)
 }
 
 fn read_at(
@@ -878,9 +1086,27 @@ fn read_at(
     let (folder, name) = parent(root, path)?;
     let (b, _, identity) = read_project_entry(&folder, &name, planning_observation(i))?
         .ok_or(CoreError::Refused("file_missing"))?;
-    let hash = digest(&b);
+    render_file_read(store, i, c, args, batched, binding, &b, &digest(&b), identity, || Ok(()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_file_read(
+    store: &Store,
+    i: &Identity,
+    c: &Credential,
+    args: &Value,
+    batched: bool,
+    binding: Option<&Value>,
+    b: &[u8],
+    hash: &str,
+    identity: Option<[u64; 8]>,
+    verify: impl Fn() -> CoreResult<()>,
+) -> CoreResult<Value> {
+    let path = text(args, "path")?;
+    let start = args["offset"].as_u64().unwrap_or(1) as usize;
+    let limit = args["limit"].as_u64().unwrap_or(2000) as usize;
     let mut meta = json!({"path":path,"sha256":hash,"size_bytes":b.len()});
-    if let Some(mime) = mime(&b) {
+    if let Some(mime) = mime(b) {
         if b.len() > 10 * 1024 * 1024 {
             return Err(CoreError::Refused("file_too_large"));
         }
@@ -890,13 +1116,14 @@ fn read_at(
         // never reaches the model there, so a batched read grants no coverage, for a
         // write or for review (an unread changed image is a review limit instead).
         if !batched {
-            save_coverage(
+            save_verified_coverage(
                 store,
                 i,
                 c,
                 path,
                 &json!({"sha256":hash,"lines":[],"complete":true,"content":"image","file_identity":identity}),
                 binding,
+                &verify,
             )?;
             meta["read_coverage_complete"] = json!(true);
         }
@@ -908,20 +1135,21 @@ fn read_at(
     // identity only. That read is hash-bound coverage for a write precondition,
     // single or batched; a review treats such a changed file as having no
     // reviewable text (an `unverified` limit), never as reviewed.
-    if std::str::from_utf8(&b).map_or(true, |t| t.contains('\0')) {
+    if std::str::from_utf8(b).map_or(true, |t| t.contains('\0')) {
         meta["binary"] = json!(true);
-        save_coverage(
+        save_verified_coverage(
             store,
             i,
             c,
             path,
             &json!({"sha256":hash,"lines":[],"complete":true,"content":"binary","file_identity":identity}),
             binding,
+            &verify,
         )?;
         meta["read_coverage_complete"] = json!(true);
         return Ok(crate::native_sources::reply(meta));
     }
-    let text = std::str::from_utf8(&b).expect("checked above");
+    let text = std::str::from_utf8(b).expect("checked above");
     let lines = text.split_inclusive('\n').collect::<Vec<_>>();
     // `column` continues the line at `offset` from that 1-based character, so a
     // line longer than one segment is returned whole across consecutive pages.
@@ -930,7 +1158,7 @@ fn read_at(
     // returned in part on this channel continues after the characters returned, so the
     // same call advances instead of repeating its result.
     let resumed = if args["column"].is_null() {
-        coverage(store, i, c, path, &hash, binding)?["partial_lines"][start.to_string()]
+        coverage(store, i, c, path, hash, binding)?["partial_lines"][start.to_string()]
             .as_u64()
             .filter(|prefix| *prefix > 0)
             .map(|prefix| prefix as usize + 1)
@@ -947,7 +1175,7 @@ fn read_at(
     }
     let mut content = String::new();
     let mut truncated = Vec::new();
-    let mut covered = coverage(store, i, c, path, &hash, binding)?;
+    let mut covered = coverage(store, i, c, path, hash, binding)?;
     let mut seen = covered["lines"].as_array().cloned().unwrap_or_default();
     // Characters of an over-long line already returned contiguously from its
     // start, by line number; the line joins `lines` once every one was returned.
@@ -1051,6 +1279,7 @@ fn read_at(
     // retained output lookup does not record which project lines were read, so a
     // page the batch would defer records nothing and claims only the coverage
     // already recorded before it.
+    verify()?;
     if !batched || serde_json::to_vec(&meta)?.len() <= crate::native_batch::ITEM_BYTES {
         if covered["complete"] == true && memory_source_path(path) {
             covered["fact_source_path"] = json!(path);
@@ -1058,7 +1287,7 @@ fn read_at(
         if let Some(identity) = identity {
             covered["file_identity"] = json!(identity);
         }
-        save_coverage(store, i, c, path, &covered, binding)?;
+        save_verified_coverage(store, i, c, path, &covered, binding, &verify)?;
     } else {
         meta["read_coverage_complete"] = json!(prior_complete);
         meta["full_content_sha256"] = if prior_complete {
@@ -1098,7 +1327,7 @@ fn reconcile_file(
             || !retained_checkout_matches(store, task, binding)? {
             return Ok(None);
         }
-    } else if store.read(|db| Ok(task_root(db, task)? != store.key().root()))? {
+    } else if store.read(|db| Ok(task_root(db, task)? != store.key().checkout_root()))? {
         // A legacy partial receipt cannot establish a worktree effect.
         return Ok(None);
     }
@@ -1108,7 +1337,7 @@ fn reconcile_file(
             return Ok(None);
         }
     }
-    let observed = match parent(workspace.unwrap_or_else(|| store.key().root()), path) {
+    let observed = match parent(workspace.unwrap_or_else(|| store.key().checkout_root()), path) {
         Ok((folder, name)) => match bytes(&folder, &name) {
             Ok(b) => b.map(|(b, _)| digest(&b)).unwrap_or("absent".into()),
             Err(_) => return Ok(None),
@@ -1335,6 +1564,55 @@ mod long_line_tests {
     fn page(store: &Store, i: &Identity, c: &Credential, args: Value) -> Value {
         read(store, i, c, &args, false).unwrap()["structuredContent"].take()
     }
+    #[test]
+    fn staged_project_reads_bind_receipts_to_delivered_files_and_refuse_drift() {
+        let (f, store, i, c) = reviewer();
+        for path in ["a.txt", "b.txt", "c.txt"] {
+            fs::write(f.0.join(path), format!("{path}\n")).unwrap();
+        }
+        let [a, b, changed] = std::thread::scope(|scope| {
+            let root = &f.0;
+            let folder = open_project_root(root).unwrap();
+            ["a.txt", "b.txt", "c.txt"]
+                .map(|path| {
+                    let folder = folder.try_clone().unwrap();
+                    scope.spawn(move || PreparedRead::capture(root, &folder, path).unwrap().unwrap())
+                })
+                .map(|io| io.join().unwrap())
+        });
+        // Even a same-length replacement with the same text has new file identity.
+        fs::write(f.0.join("replacement"), "c.txt\n").unwrap();
+        fs::rename(f.0.join("replacement"), f.0.join("c.txt")).unwrap();
+        for (path, file) in [("a.txt", a), ("b.txt", b)] {
+            assert!(read_state(&store, &i, &c, path, None).unwrap().is_none());
+            let args = json!({"path":path,"line_numbers":false});
+            let reply = file.deliver(&store, &i, &c, &args, true, &f.0, None).unwrap();
+            let body = &reply["structuredContent"];
+            let receipt = read_state(&store, &i, &c, path, None).unwrap().unwrap();
+            assert_eq!(body["content"], format!("{path}\n"));
+            assert_eq!(body["sha256"], receipt["sha256"]);
+            assert_eq!(receipt["complete"], true);
+        }
+        assert_eq!(
+            changed.deliver(&store, &i, &c, &json!({"path":"c.txt"}), true, &f.0, None)
+                .unwrap_err().code(),
+            "project_unobservable_changed_while_reading"
+        );
+        assert!(read_state(&store, &i, &c, "c.txt", None).unwrap().is_none());
+    }
+
+    #[test]
+    fn staged_project_read_cannot_grant_coverage_after_revocation() {
+        let (f, store, i, c) = reviewer();
+        let path = "input.txt";
+        fs::write(f.0.join(path), "reviewable text\n").unwrap();
+        let folder = open_project_root(&f.0).unwrap();
+        let file = PreparedRead::capture(&f.0, &folder, path).unwrap().unwrap();
+        store.write(|db| channels::revoke_tx(db, &c.channel_id)).unwrap();
+        assert!(file.deliver(&store, &i, &c, &json!({"path":path}), false, &f.0, None).is_err());
+        assert!(read_state(&store, &i, &c, path, None).unwrap().is_none());
+    }
+
     #[test]
     fn plan_inputs_recheck_prior_coordinator_reads_in_the_same_checkout() {
         let (f, store, _, _) = reviewer();
@@ -1992,7 +2270,7 @@ pub(super) fn execute(
     root: &Path,
     scoped: bool,
 ) -> CoreResult<Value> {
-    let binding = if scoped && root != store.key().root() {
+    let binding = if scoped && root != store.key().checkout_root() {
         let value = checkout_binding(store, i)?.ok_or(CoreError::Refused("worktree_binding_invalid"))?;
         if value["root"].as_str().map(Path::new) != Some(root) {
             return Err(CoreError::Refused("worktree_binding_invalid"));
@@ -2016,7 +2294,7 @@ pub(super) fn execute(
         (Err(e), "project_edit", Some(path))
             if matches!(e.code(), "gateway_edit_not_found" | "gateway_edit_not_unique") =>
         {
-            let page_root = if scoped { root } else { store.key().root() };
+            let page_root = if scoped { root } else { store.key().checkout_root() };
             read_at(store, i, c, &json!({"path":path}), false, page_root, binding.as_ref()).ok()
         }
         _ => None,
@@ -2123,7 +2401,7 @@ fn execute_inner(
     }
     let path = text(args, "path")?;
     safe(path)?;
-    let root_path = if scoped { root } else { store.key().root() };
+    let root_path = if scoped { root } else { store.key().checkout_root() };
     store.write(|db| {
         authorize(db, i, c, None)?;
         writable_target(db, i, root_path, path, scoped)

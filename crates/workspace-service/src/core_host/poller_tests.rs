@@ -88,6 +88,57 @@ impl Drop for Fixture {
     }
 }
 
+#[tokio::test]
+async fn linked_registrations_share_commit_wakes_but_not_projection_readers() {
+    let fixture = Fixture::new();
+    let main = fixture.0.clone();
+    let linked = main.join("linked");
+    let git = |args: &[&str]| {
+        let result = std::process::Command::new("/usr/bin/git")
+            .current_dir(&main)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid"])
+            .args(args).output().unwrap();
+        assert!(result.status.success(), "{args:?}: {result:?}");
+    };
+    git(&["init", "-qb", "main"]);
+    git(&["-c", "commit.gpgsign=false", "commit", "-qm", "Base", "--allow-empty"]);
+    git(&["worktree", "add", "-qb", "linked", linked.to_str().unwrap()]);
+    project_guard::reserve(&linked).unwrap();
+    let main_key = key(&main).unwrap();
+    let linked_key = key(&linked).unwrap();
+    assert!(Arc::ptr_eq(&main_key.commit_signal(), &linked_key.commit_signal()));
+    let store = Store::open(main_key, OpenMode::Initialize).unwrap();
+    for (project, root, draft) in [("p-main", &main, "main-draft"), ("p-linked", &linked, "linked-draft")] {
+        store.write(|db| {
+            db.execute("INSERT INTO workspace_projects VALUES (?,?,?,'now',1)", (project, root.to_str(), actor()))?;
+            db.execute("INSERT INTO workspace_tasks(task_id,project_id,description,created_at) VALUES (?,?,'Draft','now')",
+                (draft, project))?;
+            Ok(())
+        }).unwrap();
+    }
+    let registry = Arc::new(Registry::default());
+    let (events, _) = broadcast::channel(16);
+    let read = |root: PathBuf, project: &'static str| {
+        let registry = registry.clone();
+        let events = events.clone();
+        tokio::task::spawn_blocking(move || {
+            let registration = registry.registration(project).unwrap();
+            registry.projected(root, project.into(), registration, events, |reader| {
+                reader.query(CoreQuery::TasksPage(Page { target: project.into(), cursor: None, limit: 10 }))
+            }).unwrap()
+        })
+    };
+    for (project, root, draft) in [("p-main", main.clone(), "main-draft"), ("p-linked", linked, "linked-draft"), ("p-main", main, "main-draft")] {
+        let value = serde_json::to_value(read(root, project).await.unwrap()).unwrap();
+        let tasks = value["data"]["value"]["items"].as_array().unwrap();
+        assert_eq!(tasks.len(), 1, "{value}");
+        assert_eq!(tasks[0]["taskId"], draft, "{value}");
+    }
+    registry.shutdown().await;
+}
+
 fn commit(store: &Store, project: &str, version: i64) {
     store
         .write(|db| {
@@ -393,7 +444,7 @@ async fn a_blocking_read_cannot_keep_a_removed_poller_alive_or_send_its_drained_
         result
     });
     registry.readers.lock().unwrap().slots.insert(
-        key.clone(),
+        reader_key(&key),
         Slot {
             entry: Arc::downgrade(&slot),
             running: Some(running),
@@ -440,7 +491,7 @@ async fn a_blocking_read_cannot_keep_a_removed_poller_alive_or_send_its_drained_
         Ok(Vec::new())
     });
     registry.readers.lock().unwrap().slots.insert(
-        key,
+        reader_key(&key),
         Slot {
             entry: Arc::downgrade(&new_entry),
             running: Some(running),

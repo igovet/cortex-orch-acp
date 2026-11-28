@@ -217,3 +217,30 @@ describe("See what is needed", () => {
     expect(button(document, "See what is needed")).toBeUndefined();
   });
 });
+
+it("shows the observed external run and check schedule only for the current assignment", async () => {
+  const job = { runId: "ci-478", open: true, state: "pending", observedAt: 1760000000000,
+    nextCheck: 1760000060000, deadline: 1760000600000 };
+  const s = world({ phase: "execution", runtimeState: "EXECUTING", executionState: "running" }, {
+    workers: [worker({ status: "working", externalWait: job }),
+      worker({ id: "prior", status: "working", executionId: "previous", externalWait: { ...job, runId: "ci-old" } })],
+  });
+  await mount(s);
+  const line = document.querySelector('[aria-label="External job"]')!;
+  expect(line.textContent).toContain("ci-478");
+  expect(line.textContent).toContain("Last confirmed state: pending");
+  expect([...line.querySelectorAll("time")].map(t => t.dateTime)).toEqual(
+    [job.observedAt, job.nextCheck, job.deadline].map(t => new Date(t).toISOString()));
+  expect(document.body.textContent).not.toContain("ci-old");
+});
+
+it("keeps a finished external run in Work details without a scheduled recheck", async () => {
+  const job = { runId: "ci-finished", open: false, state: "failure", observedAt: 1760000000000, nextCheck: null, deadline: 1760000600000 };
+  await mount(world({ phase: "execution", runtimeState: "EXECUTING", executionState: "running" }, {
+    workers: [worker({ externalWait: job })],
+  }), "/m/local/t/t/workers/w");
+  const line = document.querySelector('[aria-label="External job"]')!;
+  expect(line.textContent).toContain("External job wait ended");
+  expect(line.textContent).toContain("Last confirmed state: failure");
+  expect(line.textContent).not.toMatch(/Next check|Deadline/);
+});

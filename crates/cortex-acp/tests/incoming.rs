@@ -895,9 +895,132 @@ async fn completed_session_refuses_rebinding() {
     );
     c.close().await;
 }
+/// The two incoming client presentations must preserve the same language split
+/// across actual coordinator and worker prompts sent to the outgoing ACP peer.
+async fn incoming_orchestration_language() {
+    for (client, language, goal) in [
+        ("scripted-client", "en", "Сохрани точную цитату Альфа в отчёте."),
+        ("paseo", "ru", "Keep the source quotation Точная цитата Альфа."),
+    ] {
+        let f = Fixture::new("orchestration-language");
+        // Keep the fixture's prompt trace out of the real review packet.
+        std::fs::write(f.0.join(".git/info/exclude"), "/prompt-log.jsonl\n").unwrap();
+        std::fs::write(f.0.join("record-prompts"), "").unwrap();
+        std::fs::write(f.0.join("scenario.txt"), format!("incoming-language-{language}")).unwrap();
+        let mut c = Client::new();
+        let sid = c.open_as(&f.0, client).await;
+        c.send(
+            3,
+            "session/set_config_option",
+            json!({"sessionId":sid,"configId":"language","value":language}),
+        )
+        .await;
+        let configured = c.response(3).await;
+        let option = configured["result"]["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|option| option["id"] == "language")
+            .unwrap();
+        assert_eq!(option["currentValue"], language);
+        assert_eq!(option["category"], if client == "paseo" { "mode" } else { "other" });
+        if client == "paseo" {
+            assert_eq!(option["name"], "Coordinator language");
+        }
+
+        c.send(
+            4,
+            "session/prompt",
+            json!({"sessionId":sid,"prompt":[{"type":"text","text":goal}]}),
+        )
+        .await;
+        let response = tokio::time::timeout(Duration::from_secs(18), c.response(4))
+            .await
+            .unwrap_or_else(|_| {
+                let store =
+                    cortex_core::Store::open(f.key(), cortex_core::OpenMode::LiveReadOnly).unwrap();
+                let trail: String = store
+                    .read(|db| {
+                        Ok(db.query_row(
+                            "SELECT group_concat(type, ', ') FROM runtime_events
+                             WHERE task_id=(SELECT task_id FROM runtime_tasks LIMIT 1)",
+                            [],
+                            |row| row.get(0),
+                        )?)
+                    })
+                    .unwrap();
+                panic!("{client}: ACP prompt did not settle, runtime events: {trail}");
+            });
+        assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+        let log = std::fs::read_to_string(f.0.join("prompt-log.jsonl")).unwrap();
+        let mut coordinators = 0;
+        let mut workers = 0;
+        let directive = format!("Owner-selected response language: {language}.");
+        for line in log.lines() {
+            let row: Value = serde_json::from_str(line).unwrap();
+            let texts = row["prompt"].as_array().unwrap().iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect::<Vec<_>>().join("\n");
+            match row["mode"].as_str() {
+                Some("desktop-coordinator") => {
+                    coordinators += 1;
+                    assert!(texts.contains(&directive), "{client}: coordinator directive missing");
+                    assert!(!texts.contains("Worker communication language: English."));
+                }
+                Some("desktop-worker") => {
+                    workers += 1;
+                    assert!(texts.contains("Worker communication language: English."),
+                        "{client}: English worker directive missing");
+                    assert!(!texts.contains("Owner-selected response language:"),
+                        "{client}: owner language leaked into the worker prompt");
+                    assert!(texts.contains("Альфа"), "{client}: owner quotation lost from data");
+                }
+                _ => panic!("{client}: unexpected recorded peer mode {}", row["mode"]),
+            }
+        }
+        assert!(coordinators >= 2, "{client}: planning and final reconciliation must both be observed");
+        assert!(workers >= 1, "{client}: no real worker prompt was observed");
+
+        let store = cortex_core::Store::open(f.key(), cortex_core::OpenMode::LiveReadOnly).unwrap();
+        store.read(|db| {
+            let (stored_goal, stored_language): (String, String) = db.query_row(
+                "SELECT t.goal,l.language FROM runtime_tasks t JOIN task_language l USING(task_id)",
+                [], |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(stored_goal, goal);
+            assert_eq!(stored_language, language);
+            let owner_message: String = db.query_row(
+                "SELECT text FROM host_transcript WHERE session_id=? AND kind='user_message'",
+                [&sid], |row| row.get(0),
+            )?;
+            assert_eq!(owner_message, goal);
+            let worker_summary: String = db.query_row(
+                "SELECT json_extract(result_json,'$.summary') FROM runtime_nodes
+                 WHERE stage='execution' AND status='completed'",
+                [], |row| row.get(0),
+            )?;
+            assert_eq!(worker_summary, "Fixture result.");
+            let summary: String = db.query_row(
+                "SELECT synthesis FROM runtime_tasks WHERE state='COMPLETED'", [], |row| row.get(0),
+            )?;
+            let expected = if language == "ru" {
+                "Работа завершена и проверена.\n\n## Не проверено\n\n- Работа в реальной среде — причина: Владелец не запрашивал платную проверку"
+            } else {
+                "Verified work reconciled.\n\n## Not verified\n\n- Live behavior — blocker: paid live check not requested by the owner"
+            };
+            assert_eq!(summary, expected);
+            Ok(())
+        }).unwrap();
+        drop(store);
+        c.close().await;
+        println!("{client}: coordinator language {language} and English worker instructions observed across actual ACP prompts");
+    }
+}
+
 async fn journey() {
     let f = Fixture::new("complete");
     std::fs::write(f.0.join("scenario.txt"), "routing-menu").unwrap();
+    std::fs::write(f.0.join(".git/language-stream"), []).unwrap();
     let mut c = Client::new();
     let sid = c.open(&f.0).await;
     c.send(3, "authenticate", json!({"methodId":"unused"}))
@@ -937,6 +1060,27 @@ async fn journey() {
         .iter()
         .any(|f| f["params"]["update"]["sessionUpdate"] == "agent_message_chunk"));
     let live = tool_activity(&c.updates[..], &sid);
+    let prose = |updates: &[Value]| -> String {
+        updates.iter().filter(|f| f["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+            .filter_map(|f| f["params"]["update"]["content"]["text"].as_str()).collect()
+    };
+    let live_prose = prose(&c.updates);
+    let match_visible_language = |text: &str| {
+        assert!(text.contains("Часть сообщения скрыта"), "{text}");
+        assert!(text.contains("Проверка завершена, и отчёт готов. `report.json`"), "{text}");
+        assert!(!text.contains("The import was"), "{text}");
+        assert!(!text.contains("checks finished"), "{text}");
+        assert!(!text.contains("dashboard is ready"), "{text}");
+        assert!(!text.contains("The fixture passed its check"), "{text}");
+        assert!(!text.contains("Part of the message was withheld"), "{text}");
+    };
+    match_visible_language(&live_prose);
+    assert!(f.query("SELECT count(*) FROM host_transcript WHERE kind='agent_message'
+        AND text LIKE '%Part of the message was withheld%'") > 0);
+    assert!(f.query("SELECT count(*) FROM host_transcript WHERE kind='agent_message'
+        AND text LIKE '%The fixture passed its check and recorded the result%'") > 0);
+    assert_eq!(f.query("SELECT count(*) FROM host_transcript WHERE kind='agent_message'
+        AND (text LIKE '%Проверка завер' OR text LIKE '%полученные данные%' OR text LIKE '%опубликованном отчёте%')"), 0);
     c.send(
         6,
         "session/prompt",
@@ -948,6 +1092,17 @@ async fn journey() {
         "duplicate_request_id"
     );
     assert_eq!(f.query("SELECT count(*) FROM runtime_tasks"), 1);
+    // An unbound failed reservation must not turn a coordinator message's
+    // "is worker narration" predicate into SQL NULL during replay.
+    cortex_core::Store::open(f.key(), cortex_core::OpenMode::RuntimeValidate).unwrap()
+        .write(|db| {
+            db.execute(
+                "INSERT INTO delegation_provisioning(idempotency_key,task_id,role_id,step,status,owner_epoch,created_at,updated_at)
+                 SELECT 'unbound-language-fixture',task_id,'worker-general','launch','terminated',1,'fixture','fixture'
+                 FROM runtime_tasks", [],
+            )?;
+            Ok(())
+        }).unwrap();
     let previous = c.updates.len();
     c.send(
         7,
@@ -965,6 +1120,7 @@ async fn journey() {
                 || f["params"]["update"]["sessionUpdate"] == "available_commands_update"
         ));
     assert_eq!(tool_activity(&c.updates[previous..], &sid), live);
+    match_visible_language(&prose(&c.updates[previous..]));
     // An async completion must not discard a partially consumed next frame.
     use tokio::io::AsyncWriteExt;
     c.send(
@@ -1206,14 +1362,14 @@ async fn task_commands(language: &str) {
     let status = command_reply(&c, &sid, 13);
     if ru {
         assert!(status.starts_with("Настройки Cortex:"), "{status}");
-        assert!(status.contains("- language: Русский Язык собственных строк Cortex"), "{status}");
+        assert!(status.contains("- language: Русский Язык ответов координатора"), "{status}");
         assert!(status.contains("- access_mode: "), "{status}");
-        for english in ["Language for Cortex", "Workers ", " mode "] {
+        for english in ["Language for the coordinator", "Workers ", " mode "] {
             assert!(!status.contains(english), "{english}: {status}");
         }
     } else {
         assert!(status.starts_with("Cortex configuration status:"), "{status}");
-        assert!(status.contains("- language: English Language for Cortex's own status/question/stop lines; auto detects from your messages."), "{status}");
+        assert!(status.contains("- language: English Language for the coordinator's user-facing replies and Cortex status text. Automatic detects the initial task message. Workers communicate in English."), "{status}");
         assert!(status.contains("- access_mode: ") && status.contains(" mode Workers "), "{status}");
     }
     for (id, text, reply) in [
@@ -1533,24 +1689,15 @@ async fn permission() {
         })
         .await
         .unwrap();
-        // The worker's own reply to the decision is streamed to this session.
-        let mut seen = Vec::new();
-        let streamed = tokio::time::timeout(Duration::from_secs(15), async {
-            loop {
-                let frame = c.recv().await;
-                if frame["params"]["update"]["content"]["text"] == reply {
-                    assert_eq!(
-                        frame["params"]["update"]["sessionUpdate"],
-                        "agent_message_chunk"
-                    );
-                    break;
-                }
-                assert_ne!(frame["id"], 3, "{frame}");
-                seen.push(frame);
+        // The worker reply is retained without publishing worker narration to the ACP client.
+        let recorded = format!("SELECT count(*) FROM host_transcript WHERE session_id='{sid}' AND kind='agent_message' AND text='{reply}'");
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while f.query(&recorded) != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
-        .await;
-        assert!(streamed.is_ok(), "{label}: {seen:?}");
+        .await
+        .unwrap_or_else(|_| panic!("{label}: worker permission reply missing from the transcript"));
         assert_eq!(
             f.query("SELECT count(*) FROM runtime_events WHERE type='NATIVE_PERMISSION_CANCELLED'"),
             0
@@ -1559,6 +1706,7 @@ async fn permission() {
             .await;
         loop {
             let frame = c.recv().await;
+            assert_ne!(frame["params"]["update"]["content"]["text"], reply, "{frame}");
             if frame["id"] == 3 {
                 assert_eq!(frame["result"]["stopReason"], "cancelled", "{frame}");
                 break;
@@ -2843,6 +2991,15 @@ fn main() {
             return;
         }
     }
+    if arg == "orchestration-language" {
+        assert!(!namespace_host::assert_unavailable_view(),
+            "incoming language regression needs the executable plan-admission namespace");
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(55), incoming_orchestration_language())
+                .await.expect("incoming language regression exceeded its deadline");
+        });
+        return;
+    }
     if namespace_host::assert_unavailable_view() {
         return;
     }
@@ -2880,6 +3037,10 @@ fn main() {
         println!("incoming ACP: shared-project agents passed");
         return;
     }
+    if arg == "stream-language" {
+        rt.block_on(journey());
+        return;
+    }
     if arg == "steering" {
         rt.block_on(async {
             journey().await;
@@ -2904,6 +3065,7 @@ fn main() {
         completed_session_refuses_rebinding().await;
         slash_configuration().await;
         configured_mcp_ingress().await;
+        incoming_orchestration_language().await;
         journey().await;
         cancel().await;
         task_commands("en").await;

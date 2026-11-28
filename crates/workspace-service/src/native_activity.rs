@@ -338,6 +338,9 @@ fn display(
             // permission envelopes, read bodies and private report/draft bodies
             // are deliberately not copied into display history.
             selected(update, &mut safe, prior);
+            if let Some(notice) = update["_meta"].get("cortexMcpServerStatus") {
+                safe["_meta"] = json!({"cortexMcpServerStatus":notice});
+            }
             Some(Display::Update(safe))
         }
         // The runtime's own marker of a completed compaction (see `record_update`):
@@ -824,6 +827,42 @@ mod tests {
     }
     /// Deferred text commits on its own within the window, and on executor shutdown.
     /// Only a process killed inside the window loses it (display text only).
+    #[tokio::test]
+    async fn claude_mcp_failure_retains_typed_machine_activity() {
+        use cortex_engine::environment::EngineKind;
+        let f = Streaming::new();
+        let raw = json!({"sessionId":"wire","update":{
+            "sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Run /mcp for the error."},
+            "_meta":{"claudeCode":{"kind":"mcpServerStatus","server":"fixture","status":"failed"}}
+        }});
+        let convert = crate::native_sessions::normalize_mcp_notice;
+        let codex = convert(raw.clone(), EngineKind::Codex, "ru").unwrap();
+        assert_eq!(codex["update"]["sessionUpdate"], "agent_message_chunk");
+        let mut invalid = raw.clone();
+        invalid["update"]["_meta"]["claudeCode"]["server"] = json!("name with private content");
+        assert!(convert(invalid, EngineKind::Claude, "ru").is_none());
+        let safe = convert(raw, EngineKind::Claude, "ru").unwrap();
+        assert!(!safe.to_string().contains("/mcp"));
+        record(f.executor(), &f.credential, "wire", safe).await.unwrap();
+        f.executor().write(|db| {
+            let count: i64 = db.query_row("SELECT count(*) FROM host_transcript", [], |r| r.get(0))?;
+            assert_eq!(count, 0);
+            let (seq, raw): (i64, String) = db.query_row(
+                "SELECT seq,update_json FROM host_updates WHERE session_id='display'", [],
+                |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let update: Value = serde_json::from_str(&raw)?;
+            assert_eq!(update["sessionUpdate"], "tool_call");
+            assert_eq!(update["_meta"]["cortexMcpServerStatus"], json!({"server":"fixture","status":"failed"}));
+            assert!(update["toolCallId"].as_str().unwrap().ends_with(":mcp-server-status:fixture"));
+            let (text, status) = cortex_core::projections::tool_step(db, "display", seq, &raw)?.unwrap();
+            assert_eq!(status.as_deref(), Some("failed"));
+            assert!(text.contains("Не удалось запустить сервер MCP"), "{text}");
+            assert!(text.contains("mcpServerStatus"), "{text}");
+            assert!(!text.contains("/mcp"), "{text}");
+            Ok(())
+        }).unwrap().await.unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn deferred_text_commits_after_the_window_and_on_shutdown() {
         let mut s = Streaming::new();

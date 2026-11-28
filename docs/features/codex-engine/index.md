@@ -731,7 +731,11 @@ The accepted owner registry shape is:
 
 `env` is optional and should contain only variables required by the configured
 server; the installed `codebase-memory-mcp` registration does not require an
-extra environment variable. `mcpServers` is also accepted as the top-level key for compatibility with an
+extra environment variable. On the verified 0.10.8 registration, `search_graph`,
+`search_code`, `get_code_snippet` and a fresh `trace_path` may overlap after
+initialization and tool discovery when granted as read-only. Cursor-based traces,
+other tools and protocol control remain ordered. `mcpServers` is also accepted as
+the top-level key for compatibility with an
 ACP client payload, but the owner file should use `servers`. The reserved
 `cortex` name is never accepted from either source because Cortex owns that
 authenticated channel.

@@ -27,6 +27,8 @@ const FAILED_AS: Record<string, Face> = {
 /** A finished worker whose check failed never reads as a clean finish. A cancelled worker whose session is still being
  *  stopped reads as stopping; an attempt a newer plan replaced says so rather than reading as a current failure. */
 export function workerState(w: Worker): Face {
+  if (w.externalWait?.open && (w.status === "working" || w.status === "unknown") && !w.stale && !w.superseded && w.replacedIn === undefined)
+    return { label: w.externalWait.historical ? "Last recorded external wait" : "Waiting for external job", tone: "st-idle", icon: "hourglass" };
   if (w.status === "cancelled" && w.stopping) return { label: "Stopping…", tone: "st-warn", icon: "loader", spin: true };
   if (w.status === "failed" && w.replacedIn !== undefined) return { label: `Replaced in plan v${w.replacedIn}`, tone: "st-idle", icon: "refresh" };
   if (w.status === "failed" && w.blockerKind && Object.hasOwn(FAILED_AS, w.blockerKind)) return FAILED_AS[w.blockerKind];
@@ -97,7 +99,8 @@ function composerMode(v: TaskView): ComposerMode {
 export function sessionModel(index: WorkspaceIndex, id: string): SessionModel | null {
   const view = index.byId.get(id);
   if (!view) return null;
-  const session = index.state.sessions.find(s => s.taskId === id) ?? emptySession(id);
+  const recorded = index.state.sessions.find(s => s.taskId === id) ?? emptySession(id);
+  const session = view.task.workerPlan ? { ...recorded, plan: view.task.workerPlan } : recorded;
   const workers = view.workers, messages = index.state.messages.filter(m => m.taskId === id);
   const nodes = session.plan?.nodes ?? [], byId = new Map(workers.map(w => [w.id, w]));
   return {
@@ -119,7 +122,14 @@ export const stoppedAt = (m: SessionModel) => {
 export const workingNow = (m: SessionModel) => m.running.length > 0 || m.view.task.status === "working";
 /** The Conversation's live line, which speaks for the coordinator alone: while workers run it waits for them, and a worker's own
  *  step (its command, edit or read) is read on that worker's page, never here. */
-export const coordinatorLine = (m: SessionModel) => m.running.length === 0 ? "Working…" : m.running.length === 1 ? `Waiting for ${m.running[0].role}…` : `Waiting for ${m.running.length} workers…`;
+// Legacy servers and retained roles may not send a label.
+export const workerLabel = (w: Pick<Worker, "role" | "roleLabel">) => w.roleLabel || w.role;
+export const coordinatorLine = (m: SessionModel) => m.running.length === 0 ? "Working…" : m.running.length === 1 ? `Waiting for ${workerLabel(m.running[0])}…` : `Waiting for ${m.running.length} workers…`;
+
+/** Only waits belonging to the displayed live execution can replace its current activity. */
+export function externalWaiters(m: SessionModel | undefined): Worker[] {
+  return m?.workers.filter(w => w.externalWait?.open && !w.externalWait.historical) ?? [];
+}
 
 /** The review projection is optional for older services; without it the existing worker line remains unchanged. */
 export function reviewLine(w: Worker): string | null {
@@ -303,7 +313,7 @@ export function closeConsequences(m: SessionModel) {
 
   }
   if (unconfirmedState(m)?.closable) lines.push({ icon: "alert", text: "A process of this task is not confirmed as stopped. Closing stops what the service still runs for it and repeats nothing it did." });
-  if (live.length) lines.push({ icon: "users", text: `${count(live.length, "worker")} will be stopped: ${names(live.map(w => w.role))}` });
+  if (live.length) lines.push({ icon: "users", text: `${count(live.length, "worker")} will be stopped: ${names(live.map(workerLabel))}` });
   else if (m.workers.length) lines.push({ icon: "users", text: "All workers are already stopped" });
   if (m.open.length) lines.push({ icon: "question", text: `${count(m.open.length, "open question")} will be withdrawn` });
   if (m.queue.length || pending) lines.push({ icon: "queue", text: `${[m.queue.length ? count(m.queue.length, "queued message") : "", pending ? count(pending, "pending worker message") : ""].filter(Boolean).join(" and ")} will not be applied` });
@@ -377,9 +387,10 @@ export type ResumeState = { kind: ResumeKind; action: "continue_task" | "retry_t
 export const NOT_CONFIRMED = "Unavailable until this task's state is confirmed";
 export const REWORK_LABEL = "Return for rework";
 /** The machine decides eligibility; no inferred eligibility from a card's column or an old result. */
-export function reworkBinding(v: TaskView) {
+export function reworkBinding(v: TaskView, resultBound = false) {
   const t = v.task;
-  if (v.task.archive || v.column === "archive" || v.unknown || v.machine.connection !== "connected" || t.reworkAvailable !== true ||
+  const offered = t.reworkAvailable === true || (resultBound && t.resultReworkAvailable === true);
+  if (v.task.archive || v.column === "archive" || v.unknown || v.machine.connection !== "connected" || !offered ||
       typeof t.reworkVersion !== "string" ||
       !(t.reworkExecutionId === null ? t.reworkOwnerEpoch === null : typeof t.reworkExecutionId === "string" && typeof t.reworkOwnerEpoch === "string")) return null;
   return { expectedVersion: t.reworkVersion, executionId: t.reworkExecutionId ?? null, ownerEpoch: t.reworkOwnerEpoch ?? null };

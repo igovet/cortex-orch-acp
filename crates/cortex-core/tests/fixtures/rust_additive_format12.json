@@ -180,6 +180,12 @@
     "sql": "CREATE INDEX runtime_events_worker_released_assignment ON runtime_events(type, task_id, json_extract(payload_json,'$.assignment_ref')) WHERE type='WORKER_RELEASED'"
   },
   {
+    "name": "workspace_checkout_roots",
+    "type": "table",
+    "tbl_name": "workspace_checkout_roots",
+    "sql": "CREATE TABLE workspace_checkout_roots (\n checkout_root TEXT PRIMARY KEY NOT NULL,\n logical_root TEXT NOT NULL CHECK(checkout_root <> logical_root)\n)"
+  },
+  {
     "name": "runtime_events_access_granted_assignment",
     "type": "index",
     "tbl_name": "runtime_events",

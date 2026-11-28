@@ -59,6 +59,29 @@ packages; `build-deb` keeps only the newest two builds and caches per channel
 (`scripts/cortex-xtask.sh clean-builds`), and `target/` is cleaned only with an
 explicit `cargo clean`.
 
+### Temporary files from builds and verification
+
+The agent that starts a build, test or qualification run owns its cleanup,
+including work delegated to subagents. Before creating a large worktree,
+toolchain copy or compilation cache, check free space on the filesystem that
+backs the scratch directory. Reuse compatible inputs and retire a superseded
+run before creating its replacement.
+
+Give each run a private scratch directory and a separate private evidence
+directory. Set up cleanup at launch for success, failure and interruption.
+For detached jobs, bind cleanup to the job's lifetime. On restart, reconcile
+abandoned directories against the recorded job identity. Preserve the report,
+necessary diagnostic logs and any package needed for handoff or the next check.
+Verify retained package hashes before releasing the scratch copy.
+
+Once the last consumer finishes, remove that run's disposable worktrees,
+extracted packages, copied tools, dependencies and build outputs, including
+those under `/tmp` and `/var/tmp`. Check for remaining processes, mounts and
+dependent runs before removal. Use exact owned paths and unregister temporary
+Git worktrees with Git. Record the retained evidence path, reclaimed space
+and any still-active directory with its cleanup owner. `clean-builds` handles
+the package build tree; the launcher owns these additional directories.
+
 ## Qualification evidence discipline
 
 Apply these rules to ACP qualification evidence:

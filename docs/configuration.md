@@ -992,7 +992,7 @@ not a universal preset; exact model/connection identifiers must exist locally.
 | Setting | What it changes | Level | Profile-bound? | Example |
 |---|---|---|---|---|
 | Default route (engine, connection, exact model) | Route used as the user default for new work when no more specific choice applies | User defaults | Yes | `codex-acp`, `cn_0123456789ab`, `gpt-5.6-luna` |
-| Default language | Language preference for Cortex responses | User defaults | Yes | `en` |
+| Default language | Language for coordinator replies and Cortex status text. Workers communicate in English. | User defaults | Yes | `en` |
 | Named parameters | Default runtime parameters associated with work | User defaults | Yes | `effort=high` |
 | Owner policy ceiling | Widest owner-level allowed routes, recipients, permission level, limits, spend/fallback policy | User policy | Yes | `permission_level: "STANDARD"` |
 | Project policy ceiling | Narrows the owner ceiling for one project | Project | No | `permission_level: "READ_ONLY"` |

@@ -15,6 +15,38 @@ use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
 
+// Prefer what the exact attempt was given, including an explicit empty selection.
+pub(crate) fn worker_display_competencies(
+    db: &rusqlite::Connection,
+    task: &str,
+    assignment: &str,
+    delivery: Option<&str>,
+) -> CoreResult<Vec<String>> {
+    let delivery = delivery.and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    if let Some(modules) = delivery.as_ref().and_then(|v| v["competency_modules"].as_array()) {
+        return Ok(modules.iter().filter_map(|v| v["id"].as_str().map(str::to_owned)).collect());
+    }
+    cortex_core::lifecycle::plan::assignment_competencies(db, task, assignment)
+}
+
+/// Read-only preview of the accepted execution nodes, even before dispatch.
+fn worker_plan(plan: &Value, revision: i64, assignments: &std::collections::HashMap<&str, &str>) -> Value {
+    use workspace_protocol::worker_labels::display_label;
+    let nodes = plan["tasks"].as_array().into_iter().flatten().take(lifecycle::MAX_NODES).filter_map(|node| {
+        let id = node["id"].as_str()?;
+        let role = node["role"].as_str()?;
+        let title = node["objective"].as_str()?.chars().take(400).collect::<String>();
+        let modules = node["competencies"].as_array().into_iter().flatten()
+            .filter_map(Value::as_str).collect::<Vec<_>>();
+        let who = role.strip_prefix("worker-").unwrap_or(role);
+        let label = display_label(who, modules.iter().copied());
+        Some(json!({"id":id,"title":title,"who":who,"roleLabel":label,
+            "competencies":modules,"workerId":assignments.get(id)}))
+    }).collect::<Vec<_>>();
+    if nodes.is_empty() { Value::Null }
+    else { json!({"revision":revision,"note":"","nodes":nodes}) }
+}
+
 pub(super) struct RunningCommand {
     pub(super) task: String,
     pub(super) cancel: watch::Sender<bool>,
@@ -207,7 +239,7 @@ impl Runtime {
                 }
                 validate(&q)?;
                 s.read(|db| {
-                    control::binding(db, &s.key().root().to_string_lossy(), &p, &actor(),
+                    control::binding(db, &s.key().checkout_root().to_string_lossy(), &p, &actor(),
                         text(&q, "executionId")?).map(Ok)
                 })
             })
@@ -224,7 +256,7 @@ impl Runtime {
             // Preparation does not hold the general control lock. Recheck
             // the exact execution binding as well as the owner before commit.
             ownership::check_tx(db, &b.task, &b.owner)?;
-            let bound = control::binding(db, &store.key().root().to_string_lossy(), &project,
+            let bound = control::binding(db, &store.key().checkout_root().to_string_lossy(), &project,
                 &actor(), text(&r, "executionId")?)?;
             if bound.task != b.task || bound.session != b.session {
                 return refused("native_execution_binding_invalid");
@@ -271,7 +303,7 @@ impl Runtime {
         let p = project.clone();
         let q = r.clone();
         let (b,worker)=recv(self.host.executor.publication(move |s|s.read(|db|{
-            let b=control::binding(db,&s.key().root().to_string_lossy(),&p,&actor(),text(&q,"executionId")?)?;
+            let b=control::binding(db,&s.key().checkout_root().to_string_lossy(),&p,&actor(),text(&q,"executionId")?)?;
             let worker=if matches!(q["action"].as_str(),Some("worker_message"|"worker_stop")) {
                 let rows=db.prepare("SELECT p.idempotency_key FROM delegation_provisioning p JOIN runtime_nodes n ON n.task_id=p.task_id AND n.assignment_ref=p.idempotency_key
                     JOIN task_owners o ON o.task_id=p.task_id AND o.epoch=p.owner_epoch
@@ -979,6 +1011,30 @@ pub(super) fn edit_hunk(recorded: &str) -> Vec<String> {
         .map(|l| crate::machine::redact_display_text(&l.chars().take(2000).collect::<String>()))
         .collect()
 }
+/// Latest external snapshot per assignment attempt. Command output and intermediate polls stay in the store.
+fn external_job_displays(db: &rusqlite::Connection, task: &str) -> CoreResult<std::collections::HashMap<(String, String), Value>> {
+    let mut query = db.prepare("SELECT payload_json FROM runtime_events WHERE id IN (
+        SELECT max(id) FROM runtime_events WHERE task_id=? AND type='WORKER_WAIT_CHANGED'
+        AND json_extract(payload_json,'$.kind')='external_job'
+        GROUP BY json_extract(payload_json,'$.assignment_ref'),json_extract(payload_json,'$.attempt_id'))")?;
+    let mut rows = query.query([task])?;
+    let mut displays = std::collections::HashMap::new();
+    while let Some(row) = rows.next()? {
+        let wait: Value = serde_json::from_str(&row.get::<_, String>(0)?)?;
+        let (Some(assignment), Some(attempt), Some(run)) = (wait["assignment_ref"].as_str(), wait["attempt_id"].as_str(), wait["job"]["run_id"].as_str()) else { continue };
+        let open = wait["status"] == "open";
+        let observed = &wait["last_observation"];
+        let state = wait["external_job_outcome"]["state"].as_str().or(observed["state"].as_str());
+        displays.insert((assignment.to_owned(), attempt.to_owned()), json!({
+            "runId": run, "open": open, "state": state,
+            "observedAt": observed["observed_at_ms"].as_i64(),
+            "nextCheck": if open { wait["next_probe_ms"].as_i64() } else { None },
+            "deadline": wait["deadline_ms"].as_i64()
+        }));
+    }
+    Ok(displays)
+}
+
 /// The engine, model and effort a worker's engine session was configured with, from the
 /// record its session start wrote once the engine confirmed them, newest session of this
 /// worker first. Null while no session of it was configured (not started yet, an older
@@ -1205,10 +1261,16 @@ impl Runtime {
             }
         }
         let mut observing = Started(observing);
+        let registered = project.to_owned();
+        let root = self.host.root.clone();
         let (mut facts, completed, accepted_ordinals) = recv(self.host.executor.read(move |db| {
             let tasks=db.prepare("SELECT t.task_id,e.execution_id,e.runtime_task_id,r.state,r.synthesis FROM workspace_tasks t
-                JOIN workspace_executions e ON e.execution_id=t.execution_id JOIN runtime_tasks r ON r.task_id=e.runtime_task_id ORDER BY t.rowid DESC LIMIT 1001")?
-                .query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?)))?
+                JOIN workspace_projects p ON p.project_id=t.project_id
+                JOIN workspace_executions e ON e.execution_id=t.execution_id AND e.task_id=t.task_id
+                JOIN runtime_tasks r ON r.task_id=e.runtime_task_id JOIN tasks base ON base.id=r.task_id
+                WHERE t.project_id=? AND p.project_root=? AND base.project_root=p.project_root
+                ORDER BY t.rowid DESC LIMIT 1001")?
+                .query_map((&registered, root.to_str()),|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?)))?
                 .collect::<Result<Vec<_>,_>>()?;
             // A large project is never refused: the newest 1000 tasks are read and the rest is named in `partial`.
             let mut partial=serde_json::Map::new();
@@ -1281,10 +1343,10 @@ impl Runtime {
                     let unowned=present_worker_commands(&worker_command_rows(db,&task)?,None);
                     if !unowned.is_empty() {product["tasks"][&draft]["verificationCommands"]=json!(unowned);}
                 }
-                let nodes=db.prepare(&format!("SELECT n.assignment_ref,n.role,n.objective,n.status,p.status,n.scope_json,n.result_json,n.revision,p.attempt_id,n.node_id,{},{} FROM runtime_nodes n
+                let nodes=db.prepare(&format!("SELECT n.assignment_ref,n.role,n.objective,n.status,p.status,n.scope_json,n.result_json,n.revision,p.attempt_id,n.node_id,{},{},p.instruction_delivery FROM runtime_nodes n
                     JOIN delegation_provisioning p ON p.task_id=n.task_id AND p.idempotency_key=n.assignment_ref
                     WHERE n.task_id=? ORDER BY n.rowid DESC LIMIT 1001",ms("p.created_at"),ms("p.updated_at")))?
-                    .query_map([&task],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?,r.get::<_,i64>(7)?,r.get::<_,Option<String>>(8)?,r.get::<_,Option<String>>(9)?,r.get::<_,Option<i64>>(10)?,r.get::<_,Option<i64>>(11)?)))?
+                    .query_map([&task],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?,r.get::<_,i64>(7)?,r.get::<_,Option<String>>(8)?,r.get::<_,Option<String>>(9)?,r.get::<_,Option<i64>>(10)?,r.get::<_,Option<i64>>(11)?,r.get::<_,Option<String>>(12)?)))?
                     .collect::<Result<Vec<_>,_>>()?;
                 let mut nodes=nodes;
                 if nodes.len()>1000 {nodes.truncate(1000);partial.insert("workers".into(),json!(true));}
@@ -1300,8 +1362,16 @@ impl Runtime {
                     .collect::<Result<Vec<_>,_>>()?;
                 // A worker of an earlier version (the plan revision moved on, or the task was
                 // reopened after it) is history: its checks are not the current version's.
-                let (current_revision,reopened):(i64,Option<i64>)=db.query_row("SELECT revision,(SELECT max(json_extract(payload_json,'$.revision')) FROM runtime_events WHERE task_id=runtime_tasks.task_id AND type='TASK_REOPENED') FROM runtime_tasks WHERE task_id=?",
-                    [&task],|r|Ok((r.get(0)?,r.get(1)?)))?;
+                let (current_revision,reopened,plan):(i64,Option<i64>,Option<String>)=db.query_row("SELECT revision,(SELECT max(json_extract(payload_json,'$.revision')) FROM runtime_events WHERE task_id=runtime_tasks.task_id AND type='TASK_REOPENED'),plan_json FROM runtime_tasks WHERE task_id=?",
+                    [&task],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+                if !workers_only && reopened.is_none_or(|r| r < current_revision) && product["tasks"][&draft].is_object() {
+                    let assignments=nodes.iter().filter(|n|n.7==current_revision)
+                        .filter_map(|n|n.9.as_deref().map(|node|(node,n.0.as_str())))
+                        .collect::<std::collections::HashMap<_,_>>();
+                    let plan=plan.as_deref().and_then(|p|serde_json::from_str(p).ok()).unwrap_or(Value::Null);
+                    let preview=worker_plan(&plan,current_revision,&assignments);
+                    if !preview.is_null() {product["tasks"][&draft]["workerPlan"]=preview;}
+                }
                 // The task timeline's own retained tool rows, grouped by call: a worker's
                 // page shows its reads, searches, skill reads and other steps from them.
                 let session:Option<String>=db.query_row("SELECT acp_session_id FROM workspace_executions WHERE execution_id=?",[&execution],|r|r.get(0)).optional()?;
@@ -1339,7 +1409,8 @@ impl Runtime {
                 let mut receipts=std::collections::HashMap::<String,std::collections::HashMap<(String,String),Vec<i64>>>::new();
                 // The plan revisions the workers ran under: a superseded worker names the one that replaced it.
                 let revisions:std::collections::BTreeSet<i64>=nodes.iter().map(|n|n.7).collect();
-                for (id,role,goal,status,process,scope,node_result,revision,attempt,node,started,updated) in nodes {
+                let mut worker_waits = external_job_displays(db, &task)?;
+                for (id,role,goal,status,process,scope,node_result,revision,attempt,node,started,updated,delivery) in nodes {
                     if params["workerId"].as_str().is_some_and(|w|w!=id) {continue;}
                     let superseded=revision<current_revision || reopened.is_some_and(|r|revision<=r);
                     if command_rows.is_none() {
@@ -1554,6 +1625,13 @@ impl Runtime {
                         "context":null,"usage":tokens,"activity":activity,"result":worker_result,"review":review_info,"messages":[]}));
                     // Present only when they apply, so a current worker keeps its recorded shape.
                     let worker=workers.last_mut().expect("pushed above");
+                    if workspace_protocol::worker_labels::is_adaptive(&role) {
+                        let modules = worker_display_competencies(db, &task, &id, delivery.as_deref())?;
+                        worker["competencies"] = json!(modules);
+                        worker["roleLabel"] = json!(workspace_protocol::worker_labels::display_label(
+                            &role, modules.iter().map(String::as_str)));
+                    }
+                    if let Some(wait) = attempt.as_ref().and_then(|a| worker_waits.remove(&(id.clone(), a.clone()))) {worker["externalWait"] = wait;}
                     if superseded {worker["superseded"]=json!(true);}
                     if let Some(next)=&page_cursor {worker["activityPartial"]=json!(true);worker["activityCursor"]=json!(next);}
                     if !worker_messages.is_empty() {worker["messages"]=json!(worker_messages);}
@@ -1816,7 +1894,51 @@ fn present_worker_commands(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn projects_latest_external_job_snapshot_per_assignment_attempt() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE runtime_events(id INTEGER PRIMARY KEY, task_id TEXT, type TEXT, payload_json TEXT)").unwrap();
+        for (task, kind, attempt, status) in [("t", "external_job", "old", "open"), ("t", "external_job", "a", "open"),
+            ("t", "external_job", "a", "ready"), ("t", "command", "a", "open"), ("other", "external_job", "a", "open")] {
+            let payload = serde_json::json!({"kind":kind,"status":status,"assignment_ref":"w","attempt_id":attempt,
+                "job":{"run_id":"ci-42","path":"/private"},"last_observation":{"state":"running","observed_at_ms":123},
+                "external_job_outcome":if status=="ready" {serde_json::json!({"state":"success"})} else {serde_json::Value::Null},
+                "next_probe_ms":456,"deadline_ms":789});
+            db.execute("INSERT INTO runtime_events(task_id,type,payload_json) VALUES(?,'WORKER_WAIT_CHANGED',?)", (task,payload.to_string())).unwrap();
+        }
+        let rows = super::external_job_displays(&db,"t").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[&("w".into(),"old".into())]["nextCheck"],456);
+        assert_eq!(rows[&("w".into(),"a".into())],serde_json::json!({"runId":"ci-42","open":false,"state":"success","observedAt":123,"nextCheck":null,"deadline":789}));
+    }
+
     use super::*;
+
+    #[test]
+    fn worker_labels_use_recorded_plan_and_exact_delivery() {
+        let plan = json!({"tasks":[
+            {"id":"ui","role":"worker-general","objective":"Build the UI","competencies":["ux","frontend"]},
+            {"id":"scan","role":"explorer","objective":"Inspect","competencies":["security"]},
+            {"id":"base","role":"worker-general","objective":"Implement","competencies":[]}
+        ]});
+        let preview = worker_plan(&plan, 4, &std::collections::HashMap::from([("ui", "assigned-ui")]));
+        assert_eq!(preview["revision"], 4);
+        assert_eq!(preview["nodes"][0]["workerId"], "assigned-ui");
+        assert_eq!(preview["nodes"][0]["who"], "general");
+        assert_eq!(preview["nodes"][0]["roleLabel"], "Frontend / UX developer");
+        assert_eq!(preview["nodes"][1]["roleLabel"], "Security investigator");
+        assert!(preview["nodes"][1]["workerId"].is_null());
+        assert_eq!(preview["nodes"][2]["roleLabel"], "Developer");
+        assert!(worker_plan(&Value::Null, 0, &std::collections::HashMap::new()).is_null());
+
+        // No current plan tables are needed to label an already delivered historical attempt.
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        assert_eq!(
+            worker_display_competencies(&db, "task", "exact", Some(r#"{"competency_modules":[{"id":"mobile"}]}"#)).unwrap(),
+            ["mobile"],
+        );
+        assert!(worker_display_competencies(&db, "task", "exact", Some(r#"{"competency_modules":[]}"#)).unwrap().is_empty());
+    }
 
     #[test]
     fn worker_refusal_summary_includes_latest_after_display_cap() {

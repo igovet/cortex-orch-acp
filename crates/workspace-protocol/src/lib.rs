@@ -10,8 +10,10 @@ pub mod directories;
 pub mod events;
 mod generated;
 pub mod read;
+pub mod sidebar;
 pub mod terminal;
 pub mod voice;
+pub mod worker_labels;
 pub use generated::*;
 
 fn schema() -> &'static Value {

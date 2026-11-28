@@ -16,6 +16,8 @@ import { Action, Whole } from "./layout";
 import { createLocalInput, taskDraftScope } from "./local-drafts";
 import { createSuggest, SUGGEST_HINT, SuggestList, type SlashCommand, type SuggestOptions } from "./suggest";
 import { MarkdownMirror } from "./markdown-field";
+import { acceptBlocked, changesOffered, stale } from "./review-model";
+import type { ResultQuestions } from "./result-questions";
 import { duration, REWORK_LABEL, reworkBinding, resumeState, stopLabel, taskSettings, workingNow, type ComposerMode, type SessionModel } from "./session-model";
 import { PlanningPlace, usePlanningSprint, useTaskRoutes } from "./task-place";
 
@@ -521,23 +523,32 @@ function Delivery(props: { value: "send_now" | "queue"; onChange: (value: "send_
  * Stop, Resume and Start stay in the task's "…" menu too. While a question waits, it folds to one line so a general message is
  * never mistaken for an answer. The dock stands below the conversation in the panel's column, never over it.
  */
-export function Composer(props: { model: Accessor<SessionModel | null>; team?: JSX.Element; folded?: boolean; onUnsent?: (unsent: boolean) => void }) {
+export function Composer(props: { registerChanges?: (action?: () => void) => void; discussion?: ResultQuestions; model: Accessor<SessionModel | null>; team?: JSX.Element; folded?: boolean; onUnsent?: (unsent: boolean) => void }) {
   const ws = useWs();
   const planning = usePlanningSprint();
   // A sprint owns one draft and editor even before its planner exists or after it is replaced.
   const m = () => props.model()!;
   const id = () => m().view.id;
   const mode = () => props.model()?.mode;
+  const [rework, setRework] = createSignal(false);
+  const reviewResult = () => !rework() && !planning() && mode() === "review" && !!m().view.task.result && m().view.task.status !== "failed";
+  const questionLabel = () => `${ws.t("askAboutResult")} v${m().view.task.result?.version}`;
+  const questionOff = () => !ws.store.resultQa || !props.discussion?.target() ? ws.t("resultQuestionsUnavailable")
+    : acceptBlocked(m().view.task) ?? (m().view.task.reviewActions?.pending ? ws.t("resultQuestionsUnavailable") : undefined);
   // A route chosen while the task works applies from its next turn: said quietly beside the choice, never waited for.
   const [nextTurn, setNextTurn] = createSignal(false);
   createEffect(on(() => props.model()?.view.id, () => setNextTurn(false), { defer: true }));
-  const draftKey = () => { const s = planning(); return s ? `sprint:${s.id}` : id(); };
+  const draftKey = () => { const s = planning(); return s ? `sprint:${s.id}` : reviewResult() ? JSON.stringify(scope()) : id(); };
   // Before the first planner is linked the sprint itself owns the input. Bind that
   // one staged edit when the matching planner row arrives, in either read order.
   let waiting: { source: string; planner?: string } | undefined;
   const scope = createMemo(() => {
     const s = planning(), v = props.model()?.view;
-    if (!s) return v ? [...taskDraftScope(v.task, v.machine.id), "coordinator"] : undefined;
+    if (!s) {
+      if (!v) return undefined;
+      const base = taskDraftScope(v.task, v.machine.id), result = v.task.result;
+      return reviewResult() && result ? [...base, "result-question", result.sourceVersion ?? String(result.version), result.digest] : [...base, "coordinator"];
+    }
     const provisional = [ws.machine().id, s.projectId, null, null, null, null, null, "planner", s.id];
     const source = JSON.stringify(provisional);
     if (!s.planningTaskId) {
@@ -572,6 +583,7 @@ export function Composer(props: { model: Accessor<SessionModel | null>; team?: J
   });
   const local = createLocalInput(ws.localDrafts, scope);
   const [ephemeral, setText] = createSignal(ws.localDrafts ? "" : ws.drafts.get(draftKey()) ?? "");
+  createEffect(on(draftKey, key => { if (!ws.localDrafts) setText(ws.drafts.get(key) ?? ""); }));
   const text = () => local.enabled() ? local.text() : ephemeral();
   const write = (value: string) => {
     if (local.enabled()) local.set(value);
@@ -590,7 +602,6 @@ export function Composer(props: { model: Accessor<SessionModel | null>; team?: J
   // approval, and closes once its tasks are created.
   const changingRequest = useContext(PlanningPlace)?.changingRequest ?? (() => false);
   const binding = () => planning() ? null : reworkBinding(m().view);
-  const [rework, setRework] = createSignal(false);
   const [reworkPending, setReworkPending] = createSignal(false);
   const [reworkError, setReworkError] = createSignal("");
   const reworking = () => rework() && !!binding();
@@ -612,6 +623,18 @@ export function Composer(props: { model: Accessor<SessionModel | null>; team?: J
   const send = (value: string) => {
     if (!value.trim() || files.busy() || planning() && (planningOff() || planningPending() || mode() === "stopping")) return;
     const attachments = files.files();
+    if (reviewResult()) {
+      const discussion = props.discussion;
+      if (!discussion || questionOff() || discussion.pending() || attachments.length || [...value].length > 4000) return;
+      if (local.enabled() && text() !== value) local.set(value);
+      const draft = local.snapshot(), current = discussion.key();
+      void discussion.ask(value, draft?.version).then(confirmed => {
+        if (!confirmed) return;
+        if (draft) draft.confirm();
+        else if (discussion.key() === current && text() === value) write("");
+      });
+      return;
+    }
     const target = binding();
     if (target) {
       if (!reworking() || reworkPending() || ws.gate("rework_task") || [...value].length > 32_000) return;
@@ -660,6 +683,26 @@ export function Composer(props: { model: Accessor<SessionModel | null>; team?: J
     } else done();
     void ws.run(command);
   };
+  const changesAvailable = () => {
+    if (!reviewResult()) return false;
+    const task = m().view.task;
+    return changesOffered(task) && !stale(task) && task.reviewActions?.pending !== true;
+  };
+  const changeRequest = () => {
+    const result = m().view.task.result;
+    if (!result || !changesAvailable() || files.busy() || props.discussion?.pending() || ws.gate("request_changes")) return;
+    const value = text(), draft = local.snapshot(), current = id(), attachments = files.files(), clearSubmitted = files.clearSubmitted();
+    ws.open({ kind: "changes", taskId: current, text: value, attachments, result: { digest: result.digest, sourceVersion: result.sourceVersion },
+      sent: () => {
+        if (draft) draft.confirm();
+        else if (id() === current && text() === value) write("");
+        clearSubmitted();
+      } });
+  };
+  createEffect(() => {
+    props.registerChanges?.(changesAvailable() ? changeRequest : undefined);
+    onCleanup(() => props.registerChanges?.(undefined));
+  });
   const queuePlace = () => ({ kind: "queue" as const, taskId: id() });
   const queueSending = () => ws.store.sends.shown(queuePlace());
   // A message taken back from a send that did not arrive returns to this field, beside whatever is written there now.
@@ -674,6 +717,7 @@ export function Composer(props: { model: Accessor<SessionModel | null>; team?: J
   });
   const readOnly = () => planning() ? planningOff()
     : reworkPending() ? "Sending and reopening…"
+    : reviewResult() ? undefined
     : mode() === "archived" ? CLOSED_TEXT.archived
     : binding() ? reworking() ? undefined : `Use ${REWORK_LABEL} to reopen this task.`
     : rework() && mode() !== "live" ? "Rework is no longer available. Recheck the task before sending." : CLOSED_TEXT[m().mode];
@@ -709,8 +753,9 @@ export function Composer(props: { model: Accessor<SessionModel | null>; team?: J
       // A pause whose stop or process exit is not confirmed cannot be resumed yet: Resume stays off and says why.
       : { label: "Resume", icon: "play", why: resumeState(m().view)?.why || "This task cannot be resumed now", go: () => undefined, effect: resumeState(m().view)?.why || "This task cannot be resumed now" }
     : null;
-  const plane = (): { label: string; needs: WorkspaceCommand["type"] } => planning() ? { label: changingRequest() ? (classifiedPlanningFailure(planning()!) ? "Send amendment and retry" : "Send and resume planning") : props.model() ? "Send message now" : "Send to the planner", needs: "plan_message" }
+  const plane = (): { label: string; needs?: WorkspaceCommand["type"] } => planning() ? { label: changingRequest() ? (classifiedPlanningFailure(planning()!) ? "Send amendment and retry" : "Send and resume planning") : props.model() ? "Send message now" : "Send to the planner", needs: "plan_message" }
     : reworking() ? { label: "Send and reopen", needs: "rework_task" }
+    : reviewResult() ? { label: questionLabel() }
     : mode() === "review" ? { label: "Send and reopen", needs: "request_changes" }
     : mode() === "paused" ? { label: "Send and resume", needs: "send_message" }
     : delivery() === "queue" && mode() === "live" ? { label: "Queue message", needs: "send_message" }
@@ -720,13 +765,15 @@ export function Composer(props: { model: Accessor<SessionModel | null>; team?: J
     return s && !changingRequest() && (mode() === "draft" || (s.planning === "planning" && s.planningTaskId && !props.model()))
       ? mode() === "draft" ? "Planning is starting." : "Loading the planning conversation…" : undefined;
   };
-  const sendWhy = () => mode() === "stopping" ? STOPPING : planningPending() ?? (files.busy() ? "Attachments are still loading" : text().trim() ? reworking() && [...text()].length > 32_000 ? "Write no more than 32,000 characters" : undefined : "Write a message first");
+  const sendWhy = () => reviewResult() && (questionOff() || props.discussion?.pending() || files.files().length || [...text()].length > 4000)
+    ? questionOff() ?? (props.discussion?.pending() ? ws.t("sendingResultQuestion") : files.files().length ? ws.t("resultQuestionFiles") : ws.t("resultQuestionLimit"))
+    : mode() === "stopping" ? STOPPING : planningPending() ?? (files.busy() ? "Attachments are still loading" : text().trim() ? reworking() && [...text()].length > 32_000 ? "Write no more than 32,000 characters" : undefined : "Write a message first");
   const planningEffect = () => control()?.effect ?? (changingRequest() ? (classifiedPlanningFailure(planning()!) ? "Sending your amendment starts planning again." : "Sending your changes resumes planning.") : props.folded ? "To the planner, not an answer to the question."
     : planning()!.planning === "ready" ? "Sending asks for changes to the plan. Create tasks waits for the revised plan." : undefined);
-  const effect = () => planning() ? planningEffect() : reworking() ? "Sending reopens this task for rework" : control()?.effect ?? (mode() === "review" ? "Sending requests changes and reopens this task. Acceptance of this result is cleared."
+  const effect = () => reviewResult() ? ws.t("resultQuestionEffect") : planning() ? planningEffect() : reworking() ? "Sending reopens this task for rework" : control()?.effect ?? (mode() === "review" ? "Sending requests changes and reopens this task. Acceptance of this result is cleared."
     : mode() === "paused" ? "Sending resumes the task."
     : props.folded ? "To the coordinator, not an answer to the question." : undefined);
-  const placeholder = () => mode() === "stopping" ? "Sending returns once the stop is confirmed" : SUGGEST_HINT;
+  const placeholder = () => reviewResult() ? questionLabel() : mode() === "stopping" ? "Sending returns once the stop is confirmed" : SUGGEST_HINT;
   // `/` runs what this screen already offers: the title band's Stop or Resume, the delivery choice, the task's areas and New task.
   const commands = (): SlashCommand[] => {
     if (!props.model()) return [];
@@ -787,13 +834,15 @@ export function Composer(props: { model: Accessor<SessionModel | null>; team?: J
     <Show when={!folded()} fallback={<div class="mc-fold"><button type="button" class="btn btn-line" onClick={() => { setOpened(true); queueMicrotask(() => input?.focus()); }}><I n="message" />Send a separate message</button></div>}>
       <Show when={!planning() && mode() === "draft"}><RequestStatus text={ws.store.pendingTask("start_task", id()) ? REQUESTING.start_task : undefined} /></Show>
       <Show when={reworkError()}><div class="mc-effect st-bad" role="alert">{reworkError()}</div></Show>
-      <MessageComposer group="Task composer" label={planning() ? "Message the planner" : "Message"} inputId={planning() ? "ws-plan-input" : undefined} placeholder={placeholder()} text={text()} onText={write} files={files} mic={mic}
-        suggest={{ projectId: planning()?.projectId ?? m().view.project.id, taskId: props.model()?.view.id, commands: props.model() ? commands : undefined, skills: true }}
+      <Show when={reviewResult() && props.discussion?.error()}><div class="mc-effect st-bad" role="alert">{props.discussion?.error()} <button type="button" class="lnk" onClick={() => props.discussion?.retry()}>{ws.t("resultQuestionsRefresh")}</button></div></Show>
+      <MessageComposer group="Task composer" label={planning() ? "Message the planner" : reviewResult() ? questionLabel() : "Message"}
+        extra={<Show when={changesAvailable() && unsent()}><button type="button" class="btn btn-line btn-sm" {...ws.needs("request_changes")} disabled={files.busy() || props.discussion?.pending()} onClick={changeRequest}>{ws.t("resultRequestChanges")}…</button></Show>} inputId={planning() ? "ws-plan-input" : undefined} placeholder={placeholder()} text={text()} onText={write} files={files} mic={mic}
+        suggest={reviewResult() ? undefined : { projectId: planning()?.projectId ?? m().view.project.id, taskId: props.model()?.view.id, commands: props.model() ? commands : undefined, skills: true }}
         effect={effect()} off={readOnly()} attachOff={mode() === "stopping" ? STOPPING : undefined} voiceOff={mode() === "stopping" ? STOPPING : undefined}
         draft={{ shown: local.hasDraft(), warning: local.warning() ? ws.t("textDraftStorageUnavailable") : undefined, discard: () => local.set("") }}
         inputRef={el => { input = el; }}
-        route={<Show when={planning()} fallback={<RouteBar id="task" up needs="set_task_settings" settings={taskSettings(m())} hint={nextTurn() && mode() === "live" ? "Applies from the next turn" : undefined} disabled={readOnly() || mode() === "stopping" ? "Unavailable for this task now" : undefined}
-          onChange={settings => { setNextTurn(true); void ws.run({ type: "set_task_settings", taskId: id(), settings: { ...taskSettings(m()), ...settings } }); }} />}>{s =>
+        route={<Show when={planning()} fallback={<Show when={!reviewResult()}><RouteBar id="task" up needs="set_task_settings" settings={taskSettings(m())} hint={nextTurn() && mode() === "live" ? "Applies from the next turn" : undefined} disabled={readOnly() || mode() === "stopping" ? "Unavailable for this task now" : undefined}
+          onChange={settings => { setNextTurn(true); void ws.run({ type: "set_task_settings", taskId: id(), settings: { ...taskSettings(m()), ...settings } }); }} /></Show>}>{s =>
           // The planner's model is the sprint's, changed for the planning task and every later planning pass at once.
           <RouteBar id="task" up needs="set_sprint_settings" settings={props.model() ? taskSettings(m()) : { ...machineDefaults(ws.machine()).settings, ...s().settings }} disabled={(props.model() && readOnly()) || mode() === "stopping" ? "Unavailable for planning now" : undefined}
             onChange={settings => ws.run({ type: "set_sprint_settings", sprintId: s().id, settings })} />}</Show>}

@@ -269,7 +269,7 @@ pub(super) fn plan_at(
             e
         }
     })?;
-    if Path::new(&top) != root || !root.join(".git").is_dir() {
+    if Path::new(&top) != root {
         return refuse("worktree_git_required");
     }
     let base_sha = match base {
@@ -281,7 +281,9 @@ pub(super) fn plan_at(
         return refuse("worktree_git_failed");
     }
     let common = git_path(root, "--git-common-dir")?;
-    if common != root.join(".git")
+    let key = crate::ProjectKey::new(root, crate::StoreChannel::Release)
+        .map_err(|_| CoreError::Refused("worktree_git_metadata_unsafe"))?;
+    if common != key.root().join(".git")
         || identity(&common, true).is_err()
         || common.canonicalize().ok().as_ref() != Some(&common)
     {

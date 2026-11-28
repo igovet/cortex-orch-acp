@@ -193,7 +193,7 @@ The coordinator has two ways to settle it (`OWNER_DECISION_COORDINATOR_STARTED` 
 - **Retry with `owner_decision_retry`.** Offered only on this dedicated coordinator channel. When an earlier owner answer directly settles the question, the coordinator retries exactly that node with a refined brief. The tool checks that the obstacle is current and cites a real earlier answer. `ASSIGNMENT_RETRIED` records `decided_by: coordinator`; no `obstacle:<id>` question row is created or marked answered, write denials, scope and mode are unchanged, and no owner consent is recorded. The worker's added clarification is explicitly non-authorizing: earlier advice never grants an action that needs explicit consent, such as a production release.
 
   *Evidence rule.* The cited answer may be any real answered non-permission owner question of the task, of any age or length, but only if the coordinator received its complete question and answer on this decision turn. Two routes count. (1) The decision prompt carried both texts inline and whole (each at most 4,000 characters) and the runtime recorded that prompt as transmitted for the current context generation. (2) On the same decision channel and context generation, the coordinator listed the answer with `list_sources` (`answered_after`, starting at 0 and following `next_answered_after` until it is null; at most eight answered questions per page, each with its `<question_id>:question` and `<question_id>:answer` refs) and then read both refs to the last byte with direct `read_source` calls (pages of at most 2,048 bytes, contiguous from offset 0, with an unchanged content digest). A `read_source` inside `read_batch` does not count. Otherwise `owner_decision_prior_answer_incomplete` is returned with a hint to page both refs in full, and a missing or non-qualifying answer is refused as `owner_decision_prior_answer_required`. The capsule's list of earlier answers is a bounded preview (the eight newest, question clipped at 300 and answer at 400 characters): a clipped entry ends with an ellipsis, is marked `complete: false` and carries `question_chars` and `answer_chars`; it is never enough to cite. The check proves that the cited answer was delivered completely, not that the coordinator interpreted it correctly.
-- **Ask with `user_question_request`.** On this channel the tool requires one non-empty question with 2-8 non-empty option labels and a recommendation, and refuses a `questions` batch or a `skill_proposal`. Only this shape is validated. The coordinator is instructed, through the per-turn language directive and the tool's scoped description, to write in plain words in the task's language (`ru` or `en`, resolved by the runtime); the language itself is not checked. It is stored as the same `pending_questions` row (`dedup_key` `obstacle:<id>`, the failed assignment's reference), so the answer follows the ordinary node-question path: the answer must be to the current question, the answer source and any explicit `allow-write` are applied, `OWNER_DECISION_ANSWERED` is recorded, and only that node is retried. A stale or repeated answer is refused.
+- **Ask with `user_question_request`.** On this channel the tool requires one non-empty question with 2-8 non-empty option labels and a recommendation, and refuses a `questions` batch or a `skill_proposal`. The coordinator uses plain words in the current chat language. A clearly mismatched publication is refused before the question is shown. It is stored as the same `pending_questions` row (`dedup_key` `obstacle:<id>`, the failed assignment's reference), so the answer follows the ordinary node-question path: the answer must be to the current question, the answer source and any explicit `allow-write` are applied, `OWNER_DECISION_ANSWERED` is recorded, and only that node is retried. A stale or repeated answer is refused.
 
 If the coordinator turn cannot start, fails, times out or ends without either call, the runtime writes one deterministic fallback question with options into the same row. The runtime writes it in the task's language and quotes the worker's blocker text as received. A repeated blocker of the same subject on the same node and revision opens no second decision; both tools and the fallback race on the current trigger under one write transaction, so only one wins.
 
@@ -487,35 +487,25 @@ Natural language never creates or lifts a denial. Owner `deny-write:` rules keep
 their plan-scope enforcement (`owner_write_denials`); the capsule's
 `rule_file_protection` list is empty.
 
-Language follows the reader. Everything another worker or the coordinator reads
-is English: worker reports (headings included), summaries, briefs, worker
-messages and the coordinator's instructions to workers. Everything the owner reads
-directly is in the owner's language: the coordinator's messages and questions to
-the owner, the final result text and its not-verified list, a worker's question to
-the owner (question text and option labels), and runtime-authored recovery and
-verification questions. The explicit English or Russian choice wins. Automatic
-uses the language of the original request, not the most recent message.
-The runtime uses this same language for ACP consent prompts and their option
-names, and for service-authored access explanations. Commands, paths and quoted
-words are preserved. Workspace interface labels are independent of this
-setting; its permission buttons still use their existing English labels. Every turn's route instructions state it per role
-(`Owner-selected response language: <lang>.` with the coordinator's owner-facing
-scope, or with the worker's `user_question_language: <lang>.` and its English
-rule), and every worker brief carries `user_question_language`. For Claude and
-Codex the coordinator paragraph is also repeated in the text of every coordinator
-turn (after an answer, worker result, review, verification, recovery and live
-steering); OpenCode gets it once through its per-prompt instructions, and worker
-turns never get it. Texts the runtime itself writes in the coordinator chat (ACP
-slash-command replies, provider-limit, connection-slot and file-wait notices, and
-the verification retry question) use the task's recorded language, while command
-syntax, codes and identifiers stay unchanged. The coordinator
-composes the owner-facing result from English reports in the owner's language. The
-same question strings reach a form or text fallback verbatim. Only genuine user
-decisions belong in that question tool; missing project access goes to runtime
-`access_request` for a writing worker, a read-only role reports it, and unavailable
-evidence is reported as a limitation. Exact quotes and explicitly requested
-project-artifact languages are preserved. This is model instruction, not automatic translation or a claim
-that arbitrary model output can be deterministically language-validated.
+Workers write their own communication in English, including their questions
+and choices. The owner-facing wording of a worker question follows the task's
+chat language and preserves the original option order. The coordinator uses the
+current English or Russian selection for owner-facing progress, messages,
+questions, clarifications and final results, including unresolved verification
+descriptions. Each coordinator prompt reads the current task setting, including
+continuation in the same process after an answer. Automatic uses the language
+of the original request.
+
+For coordinator chat, Cortex checks complete prose segments before displaying
+them. Clearly mismatched prose is withheld and the conversation receives a
+notice in the selected language. Project evidence and quoted code retain their
+language. Worker narration stays in Work details; the owner conversation shows
+coordinator messages and the runtime's notices.
+
+The service uses the same selection for authored notices and consent prompts.
+Workspace's interface labels follow its interface language. Exact commands,
+arguments, paths, identifiers and source quotations are preserved. The
+coordinator keeps worker instructions and internal plans in English.
 
 ## Stopping from a question and acknowledging steering
 

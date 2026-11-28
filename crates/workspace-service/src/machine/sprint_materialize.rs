@@ -657,7 +657,7 @@ pub fn materialize_routed(
             "The project store is not ready. Open the project again, then create the tasks.",
         )
     })?;
-    let store_root = store.key().root().to_string_lossy().into_owned();
+    let store_root = store.key().checkout_root().to_string_lossy().into_owned();
     let actor = crate::actor();
     let token = format!("sprint-materialize-{}", settings::unique());
     let mut previous = serde_json::Map::new();

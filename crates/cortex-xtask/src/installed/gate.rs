@@ -13,6 +13,37 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// A timed-out Docker client does not say whether its daemon finished deletion.
+fn remove_gate_container(
+    id: &str,
+    mut docker: impl FnMut(&[&str], Duration) -> Res<Captured>,
+) -> Res<Option<String>> {
+    require(
+        id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')),
+        "invalid disposable gate container ID",
+    )?;
+    let error = match docker(&["docker", "rm", "--force", id], Duration::from_secs(120)) {
+        Ok(_) => return Ok(None),
+        Err(error) => error,
+    };
+    match docker(
+        &["docker", "inspect", "--type", "container", "--format", "{{.Id}}", id],
+        Duration::from_secs(30),
+    ) {
+        Err(observation)
+            if observation == format!("docker failed (exit 1): Error response from daemon: No such container: {id}") =>
+        {
+            Ok(Some(error))
+        }
+        Err(observation) => Err(format!(
+            "disposable container removal failed: {error}; absence not confirmed: {observation}"
+        )),
+        Ok(_) => Err(format!(
+            "disposable container removal failed: {error}; container is still listed"
+        )),
+    }
+}
+
 fn require_native_health(output: &str) -> Res<()> {
     // A disappeared window is not evidence of a clean exit. gio-launched children can abort
     // while the input driver and installed service still return success.
@@ -375,9 +406,11 @@ fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
                     require_native_journey(&output, backend)?;
                     config::require_evidence(&output, channel, backend, mode)
                 })();
-                let removed = run_ok(&["docker", "rm", "--force", &id]);
+                let removed = remove_gate_container(&id, super::util::run);
                 scenario?;
-                removed?;
+                if let Some(error) = removed? {
+                    println!("Disposable container {id} independently confirmed absent after Docker removal error: {error}");
+                }
             }
         }
         require(
@@ -413,6 +446,30 @@ fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removal_error_requires_exact_docker_confirmation_of_absence() {
+        let id = "a".repeat(64);
+        let absent = |other: &str| format!(
+            "docker failed (exit 1): Error response from daemon: No such container: {other}"
+        );
+        for (observed, expected) in [
+            (Ok(Captured { code: 0, stdout: id.clone(), stderr: String::new() }), false),
+            (Ok(Captured { code: 0, stdout: String::new(), stderr: String::new() }), false),
+            (Err("\"docker\" timed out".into()), false),
+            (Err(absent(&"b".repeat(64))), false),
+            (Err(absent(&id)), true),
+        ] {
+            let mut calls = [Err("\"docker\" timed out".into()), observed].into_iter();
+            let mut asked = Vec::new();
+            let result = remove_gate_container(&id, |argv, deadline| {
+                asked.push((argv[1].to_owned(), argv.last().unwrap().to_string(), deadline.as_secs()));
+                calls.next().unwrap()
+            });
+            assert_eq!(result.is_ok(), expected, "{result:?}");
+            assert_eq!(asked, [("rm".into(), id.clone(), 120), ("inspect".into(), id.clone(), 30)]);
+        }
+    }
 
     fn journey(backend: &str, task: &str, paused: bool, checks: i64) -> String {
         line(&obj(vec![

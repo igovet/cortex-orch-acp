@@ -35,7 +35,7 @@ fn new_and_replanned_nodes_keep_explicit_choices_visible_to_review() {
     proposed["tasks"][0]["base_sufficiency_reason"] = json!(reason);
     s.write(|db| plan::accept_tx(db, "t", "c", "base", &proposed)).unwrap();
     s.read(|db| {
-        let brief = cortex_core::assignment_brief::extras(db, "t", "n", "worker-explorer", "execution", "en")?;
+        let brief = cortex_core::assignment_brief::extras(db, "t", "n", "worker-explorer", "execution")?;
         assert_eq!(brief["competency_decision"], json!({"competencies":[],"base_sufficiency_reason":reason}));
         let packet = cortex_core::lifecycle::reconciliation::review_packet_tx(
             db, "t", "_review_1", None, None, &Default::default(),
@@ -58,7 +58,7 @@ fn new_and_replanned_nodes_keep_explicit_choices_visible_to_review() {
     proposed["tasks"][0]["competencies"] = json!(["database"]);
     s.write(|db| plan::accept_tx(db, "t", "c", "replan", &proposed)).unwrap();
     s.read(|db| {
-        let brief = cortex_core::assignment_brief::extras(db, "t", "n", "worker-explorer", "execution", "en")?;
+        let brief = cortex_core::assignment_brief::extras(db, "t", "n", "worker-explorer", "execution")?;
         assert_eq!(brief["competency_decision"], json!({"competencies":["database"]}));
         Ok(())
     }).unwrap();

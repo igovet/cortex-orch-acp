@@ -90,7 +90,7 @@ fn validate_result_with(
         .as_array()
         .ok_or(CoreError::Refused("invalid_native_result"))?;
     let mut runs = store.read(|db| worker_checks::load_runs(db, &i.task, &c.channel_id))?;
-    let logical = store.key().root();
+    let logical = store.key().checkout_root();
     if store.read(|db| Ok(crate::native_project::identity_root(db, i)? != logical))? {
         let checkout = crate::native_project::checkout_binding(store, i)?
             .ok_or(CoreError::Refused("worktree_binding_invalid"))?;
@@ -1453,7 +1453,7 @@ fn report_structure(store: &Store, i: &Identity, args: &Value) -> CoreResult<Opt
 /// `missing` names the exact missing sections for `report_sections_missing`.
 pub(super) fn refusal_reply_with(code: &str, missing: Option<Vec<String>>) -> Value {
     let hint = match code {
-        "command_not_settled" => "The listed commands have no final receipt. Inspect each with command_status before claiming success. If settling or repeating it would be unsafe or outside your authority, submit assignment_outcome failed with blocker.kind and a concrete blocker.detail.",
+        "command_not_settled" => "The listed commands have no final receipt. For a supervised command still running, use command_wait with its reference and end the turn. Inspect its terminal receipt before claiming success. If its outcome cannot be established safely within your authority, submit assignment_outcome failed with blocker.kind and a concrete blocker.detail.",
         "project_revision_unavailable" => "The listed checks lack an exact current checkout or work-set binding. Inspect their receipts and rerun only if authorized and safe. If no safe repair exists, submit assignment_outcome failed with the concrete blocker. For partial work, add objective_status partial and list the unfinished parts in remaining.",
         "draft_guidance_remaining" => "The report still contains a report template's guidance comment line (<!-- ... -->). Replace it with the content it asks for.",
         "report_sections_missing" => "The report lacks required sections of its template (listed in missing). Add each as a level-two heading with its exact English text, keep the rest, and submit again; the request_key may stay the same.",
@@ -2030,7 +2030,7 @@ fn submit_once(
     let review_root = if i.stage.as_deref() == Some("review") {
         let binding = crate::native_project::checkout_binding(store, &i)?;
         let root = binding.as_ref().and_then(|b| b["root"].as_str())
-            .map(std::path::PathBuf::from).unwrap_or_else(|| store.key().root().to_path_buf());
+            .map(std::path::PathBuf::from).unwrap_or_else(|| store.key().checkout_root().to_path_buf());
         store.read(|db| {
             crate::native_change_set::bind_task_files_tx(db, &root, &i.task, &mut evidence)
         })?;
@@ -2154,6 +2154,25 @@ fn submit_once(
         store.read(|db| {
             channels::authenticate(db, &credential.channel_id, credential.secret(), true)
         })?;
+        let profile = i.profile.as_deref().ok_or(CoreError::Refused("worker_required"))?;
+        let modules = if workspace_protocol::worker_labels::is_adaptive(profile) {
+            store.read(|db| {
+                use rusqlite::OptionalExtension;
+                let delivery: Option<String> = db.query_row(
+                    "SELECT instruction_delivery FROM delegation_provisioning WHERE task_id=? AND attempt_id=?",
+                    (&i.task, &i.attempt),
+                    |row| row.get::<_, Option<String>>(0),
+                ).optional()?.flatten();
+                crate::native_owner_controls::worker_display_competencies(
+                    db, &i.task, i.assignment.as_deref().unwrap_or_default(), delivery.as_deref(),
+                )
+            })?
+        } else {
+            Vec::new()
+        };
+        let author = workspace_protocol::worker_labels::display_label(
+            profile, modules.iter().map(String::as_str),
+        );
         let report = publisher.publish(
             &i.task,
             &i.principal,
@@ -2164,10 +2183,7 @@ fn submit_once(
                 // The full untruncated result summary is retained on the result, not
                 // squeezed into the catalogue's independent 320-character field.
                 summary: "Native worker result; see the immutable report and structured checks.",
-                author: i
-                    .profile
-                    .as_deref()
-                    .ok_or(CoreError::Refused("worker_required"))?,
+                author: &author,
                 source_revision,
                 artifacts: json!([]),
             },

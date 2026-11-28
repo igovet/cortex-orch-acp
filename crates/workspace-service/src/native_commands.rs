@@ -115,6 +115,9 @@ pub(super) fn settle_unrecorded_tx(
         // Why the payload never left preparation: a fixed reason code.
         object.insert("cause".to_owned(), json!(cause));
     }
+    if operation == "outside_command" && value["wait_supported"] == true {
+        value["reply"] = crate::native_sources::reply(value.clone());
+    }
     db.execute(
         "UPDATE runtime_requests SET result_json=? WHERE task_id=? AND actor=? AND request_key=? AND result_json=?",
         (value.to_string(), task, actor, key, &raw),
@@ -129,6 +132,7 @@ pub(super) fn settle_unrecorded_tx(
         if let Some(o) = observation.as_object_mut() {
             o.remove("output");
             o.remove("handle");
+            o.remove("reply");
             if timings.is_object() {
                 o.insert("timings".into(), timings.clone());
             }
@@ -423,6 +427,42 @@ fn seals_live_store(argv: &[String]) -> bool {
         && (argv.iter().any(|t| destructive(t) || t.contains(" rm ") || t.contains(">") || t.starts_with("rm "))
             || deletion(argv))
 }
+pub(super) struct OutsideWait {
+    pub started: watch::Sender<Option<String>>,
+    pub rule: String,
+    pub decider: String,
+}
+
+pub(super) fn suggest_wait(value: &mut Value, reference: &str) {
+    value["wait_supported"] = json!(true);
+    value["next_action"] = json!("command_wait");
+    value["message"] = json!(format!(
+        "Call command_wait once with tool_call_ref {reference} and end the turn. Cortex will resume this assignment with the observed outcome."
+    ));
+}
+
+/// Observe exit without reaping the group leader. While its PID is still
+/// owned, cleanup cannot accidentally address a recycled process group.
+async fn outside_group_exited(pid: u32) -> std::io::Result<()> {
+    fn exited(pid: u32) -> std::io::Result<bool> {
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        let result = unsafe { libc::waitid(libc::P_PID, pid, info.as_mut_ptr(),
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+        if result != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                return Ok(false);
+            }
+            return Err(error);
+        }
+        Ok(unsafe { info.assume_init().si_pid() } != 0)
+    }
+    while !exited(pid)? {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
 pub(super) async fn outside_capture(
     executor: Arc<StoreExecutor>,
     credential: Credential,
@@ -434,7 +474,9 @@ pub(super) async fn outside_capture(
     rerouted: Option<Value>,
     read_only: bool,
     administrative_confirmed: bool,
+    waiting: Option<OutsideWait>,
 ) -> CoreResult<Value> {
+    let wait_supported = waiting.is_some();
     let confirmed_mode_auto = confirmed_mode == "auto";
     let c = credential.clone();
     let (task, dir, project_root, worker, goal) = recv(executor.publication(move |store| {
@@ -455,7 +497,7 @@ pub(super) async fn outside_capture(
         let dir = store.key().directory().join(&i.task).join(".native-output");
         cortex_core::store::locks::private_directory(&store.key().directory().join(&i.task), true)?;
         cortex_core::store::locks::private_directory(&dir, true)?;
-        Ok((i.task, dir, store.key().root().to_path_buf(), worker, goal))
+        Ok((i.task, dir, store.key().checkout_root().to_path_buf(), worker, goal))
     })?)
     .await?;
     let argv: Vec<String> = serde_json::from_value(args["argv"].clone())?;
@@ -485,10 +527,10 @@ pub(super) async fn outside_capture(
     let _flight = Flight::new(&reference);
     recv(executor.write(move |db| {
         // A receipt the runtime already settled (its call was lost) never launches.
-        let bound = db.execute("UPDATE runtime_requests SET result_json=json_set(result_json,'$.tool_call_ref',?,'$.argv',json(?))
+        let bound = db.execute("UPDATE runtime_requests SET result_json=json_set(result_json,'$.tool_call_ref',?,'$.argv',json(?),'$.wait_supported',json(?))
             WHERE task_id=? AND actor=? AND request_key=? AND operation='outside_command' AND json_extract(result_json,'$.complete')=0
             AND json_extract(result_json,'$.settled') IS NOT 1",
-            (&r,serde_json::to_string(&a)?,&t,&actor,&key))?;
+            (&r,serde_json::to_string(&a)?,wait_supported.to_string(),&t,&actor,&key))?;
         if bound != 1 {
             return Err(CoreError::Refused("command_outcome_unknown"));
         }
@@ -599,30 +641,46 @@ pub(super) async fn outside_capture(
             crate::native_access::still_confirmed(db, &c, &mode)
         })?).await.is_ok();
         if !live || *cancel.borrow() {
-            return Ok((None, Some("authority_changed")));
+            return Ok((None, None, Some("authority_changed")));
         }
         if *stopped.borrow() {
-            return Ok((None, Some("owner_stopped")));
+            return Ok((None, None, Some("owner_stopped")));
         }
         launch.released();
         let mut child=cmd.spawn()?;let pid=child.id().unwrap();let mut group=Group(Some(pid));
         retain_process(&executor,&task,&reference,pid).await?;
+        if let Some(wait) = &waiting {
+            wait.started.send_replace(Some(reference.clone()));
+        }
         let mut out=tokio::spawn(drain(child.stdout.take().unwrap(),output.clone()));
         let mut err=tokio::spawn(drain(child.stderr.take().unwrap(),output.clone()));
         let mut failure=None;
-        let code=tokio::select!{
-            result=tokio::time::timeout(deadline,child.wait())=>match result{Ok(Ok(s))=>s.code(),_=>{failure=Some("interrupted_or_timeout");None}},
+        let wait = async {
+            if wait_supported {
+                outside_group_exited(pid).await?;
+                group.kill();
+            }
+            child.wait().await
+        };
+        let status=tokio::select!{
+            result=tokio::time::timeout(deadline,wait)=>match result{Ok(Ok(s))=>Some(s),_=>{failure=Some("interrupted_or_timeout");None}},
             _=cancel.changed()=>{failure=Some("authority_changed");None},
             _=stopped.changed()=>{failure=Some("owner_stopped");None},
         };
         group.kill();let _=child.wait().await;
         let drained=tokio::time::timeout(Duration::from_secs(2),async{(&mut out).await.map_err(|_|CoreError::Refused("output_lost"))??;(&mut err).await.map_err(|_|CoreError::Refused("output_lost"))??;Ok::<_,CoreError>(())}).await;
         if !matches!(drained,Ok(Ok(()))){out.abort();err.abort();failure=Some("output_incomplete");}
-        Ok::<_,CoreError>((code,failure))
+        use std::os::unix::process::ExitStatusExt;
+        let code = status.and_then(|s| s.code());
+        let signal = status.and_then(|s| s.signal());
+        if wait_supported && signal.is_some() && failure.is_none() {
+            failure=Some("process_signalled");
+        }
+        Ok::<_,CoreError>((code,signal,failure))
     }.await;
     let result=async{
         output.lock().await.sync_all()?;
-        let (code,failure)=result.unwrap_or((None,Some("spawn_or_capture_failed")));
+        let (code,signal,failure)=result.unwrap_or((None,None,Some("spawn_or_capture_failed")));
         let mut file=File::open(dir.join(&filename))?;let (hash,size)=fingerprint(&mut file)?;file.seek(SeekFrom::Start(0))?;
         let mut prefix=Vec::new();file.take(65536).read_to_end(&mut prefix)?;
         // The owner-confirmed host command may write anywhere: its change record
@@ -638,17 +696,39 @@ pub(super) async fn outside_capture(
         let revision_digest = if observed.digest == ended_digest { ended_digest } else { None };
         let mut value=json!({"revision_digest":revision_digest,"tool_call_ref":reference,"argv":argv,"cwd":root,"profile":"outside_confirmed","exit_code":code,"complete":failure.is_none()&&code.is_some(),
             "settled":true,"failure":failure,"output":String::from_utf8_lossy(&prefix),"output_truncated":size>65536,"byte_count":size,"large_output_id":id});
+        if wait_supported {value["signal"]=json!(signal);}
         // Why the runtime ran a command_run here, and how each sudo password prompt
         // ended (answered, cancelled, expired, refused): outcomes only, never an answer.
         if let Some(note)=&rerouted {value["rerouted"]=note.clone();}
         let prompts=askpass.as_ref().map(|c|c.outcomes()).unwrap_or_default();
         if !prompts.is_empty() {value["sudo_prompts"]=json!(prompts);}
+        if wait_supported {value["wait_supported"]=json!(true);}
+        let mut terminal = value.clone();
+        terminal.as_object_mut().unwrap().remove("output");
+        terminal["reply"] = crate::native_sources::reply(value.clone());
+        let key = args["request_key"].as_str().unwrap().to_owned();
+        let mode = confirmed_mode.to_owned();
         let c=credential.clone();let mut event=value.clone();event.as_object_mut().unwrap().remove("output");
         crate::native_change_set::add(&mut event,&changes);
         recv(executor.write(move|db|{
-            db.execute("INSERT INTO large_outputs VALUES (?,?,?,'terminal',?,?,?,?,?,NULL,?,?)",
-                rusqlite::params![id,task,c.channel_id,hash,filename,size as i64,0,code,failure,cortex_core::now()])?;
+            if waiting.is_some() {
+                let updated = db.execute(
+                    "UPDATE runtime_requests SET result_json=? WHERE task_id=? AND actor=? AND request_key=?
+                     AND operation='outside_command' AND json_extract(result_json,'$.tool_call_ref')=?
+                     AND json_extract(result_json,'$.settled') IS NOT 1",
+                    (terminal.to_string(), &task, &c.channel_id, &key, terminal["tool_call_ref"].as_str()),
+                )?;
+                if updated != 1 { return Err(CoreError::Refused("command_outcome_unknown")); }
+            }
+            db.execute("INSERT INTO large_outputs VALUES (?,?,?,'terminal',?,?,?,?,?,?,?,?)",
+                rusqlite::params![id,task,c.channel_id,hash,filename,size as i64,0,code,
+                    signal.filter(|_|wait_supported).map(|s| s.to_string()),failure,cortex_core::now()])?;
             lifecycle::event_tx(db,&task,"NATIVE_COMMAND_FINISHED",json!({"receipt":{"tool_call_ref":event["tool_call_ref"],"argv":event["argv"],"observation":event}}))?;
+            if let Some(wait) = &waiting {
+                lifecycle::event_tx(db,&task,"NATIVE_OUTSIDE_SETTLED",json!({"channel_id":c.channel_id,
+                    "operation":"outside_command","request_key":key,"mode":mode,
+                    "allowed":true,"rule":wait.rule,"decider":wait.decider}))?;
+            }
             if let Some(reference) = event["tool_call_ref"].as_str() {
                 crate::owner_command_output::coordinator_marker(db, &task, &c.channel_id, reference,
                     if event["complete"] == true && event["exit_code"] == 0 {"completed"} else {"failed"})?;
@@ -675,6 +755,28 @@ mod output_tests {
             result,
             Err(CoreError::Refused("command_output_create_failed"))
         ));
+    }
+
+    #[tokio::test]
+    async fn host_group_wait_preserves_the_exact_nonzero_exit() {
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "exit 7"])
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            super::outside_group_exited(pid),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        // The leader still belongs to this unreaped child, even though it
+        // already exited. Its final status comes from the actual child wait.
+        assert!(super::process_identity(pid).is_some());
+        assert_eq!(child.wait().await.unwrap().code(), Some(7));
     }
 }
 // PID alone is not an identity: boot ID and /proc start ticks fence reuse.
@@ -1118,9 +1220,12 @@ fn reroute_request(
     let key = args["request_key"]
         .as_str()
         .ok_or(CoreError::Refused("invalid_request"))?;
-    let outside = json!({"argv":argv,"cwd":cwd,
+    let mut outside = json!({"argv":argv,"cwd":cwd,
         "timeout_seconds":args["timeout_seconds"].as_u64().unwrap_or(1800),
         "request_key":format!("{key}.host")});
+    if args["allow_wait"] == true {
+        outside["allow_wait"] = json!(true);
+    }
     let note =
         json!({"from":"command_run","reason":reason,"request_key":key,"sandbox_receipt":first});
     Ok((outside, note))
@@ -1200,6 +1305,15 @@ pub(super) fn scoped_authority(
     i: &Identity,
     root: &std::path::Path,
 ) -> CoreResult<Vec<String>> {
+    scoped_command_authority(db, i, root, None)
+}
+
+pub(super) fn scoped_command_authority(
+    db: &rusqlite::Transaction<'_>,
+    i: &Identity,
+    root: &std::path::Path,
+    released: Option<&str>,
+) -> CoreResult<Vec<String>> {
     if crate::native_project::identity_root(db, i)? != root {
         return Err(CoreError::Refused("project_context_conflict"));
     }
@@ -1207,7 +1321,11 @@ pub(super) fn scoped_authority(
         .assignment
         .as_deref()
         .ok_or(CoreError::Refused("worker_required"))?;
-    waits::check_mutation_tx(db, &i.task, assignment)?;
+    if let Some(reference) = released {
+        waits::check_command_lease_tx(db, &i.task, assignment, reference)?;
+    } else {
+        waits::check_mutation_tx(db, &i.task, assignment)?;
+    }
     if crate::native_engine_policy::read_only(i) {
         Ok(Vec::new())
     } else {

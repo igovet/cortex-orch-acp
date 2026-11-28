@@ -18,6 +18,18 @@ const settle = async () => { for (let i = 0; i < 10; i++) await flush(); };
 const all = (selector: string) => [...document.querySelectorAll<HTMLElement>(selector)];
 const button = (text: string) => all("button").find(b => b.textContent?.trim() === text || b.getAttribute("aria-label") === text);
 const text = () => document.body.textContent ?? "";
+const applyBackdrop = () => {
+  button("Close sidebar backdrop")!.click();
+  return !document.querySelector(".ws-drawer");
+};
+function swipe(target: Element, from: number, to: number) {
+  for (const [type, x] of [["touchstart", from], ["touchend", to]] as const) {
+    const event = new Event(type, { bubbles: true, cancelable: true });
+    const points = [{ identifier: 1, clientX: x, clientY: 120 }];
+    Object.defineProperties(event, { touches: { value: type === "touchstart" ? points : [] }, changedTouches: { value: points } });
+    target.dispatchEvent(event);
+  }
+}
 const type = (label: string, value: string) => { const el = document.querySelector<HTMLInputElement>(`[aria-label="${label}"]`)!; el.value = value; el.dispatchEvent(new Event("input", { bubbles: true })); };
 const deferred = <T,>() => { let resolve!: (v: T) => void, reject!: (e: Error) => void; const promise = new Promise<T>((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
 
@@ -66,6 +78,29 @@ async function mount(shell: PhoneShell) {
   return app;
 }
 
+it("keeps the boot image centered while reading saved machines and hands it to workspace startup", async () => {
+  const desk = machine("m1", "Desk");
+  const f = fakeShell({ active: desk.id, machines: [desk] });
+  const saved = deferred<PhoneState>();
+  f.shell.state = () => saved.promise;
+  const pending = deferred<never>();
+  f.transports.set(desk.id, scriptedTransport({ "service.capabilities": () => pending.promise }));
+  const root = document.createElement("div");
+  const boot = document.createElement("div");
+  const logo = document.createElement("img");
+  document.body.append(boot, root);
+  boot.append(logo);
+  const app = mountPhone(root, f.shell, { logo });
+  disposers.push(app.dispose);
+  boot.remove();
+  const centered = () => root.querySelector(".l-startup > .l-startup-logo > img");
+  expect(centered()).toBe(logo);
+  saved.resolve(f.state);
+  await settle();
+  expect(root.querySelector(".l-startup-band")).not.toBeNull();
+  expect(centered()).toBe(logo);
+});
+
 it("restores a phone conversation after WebView remount and isolates machines and renewed pairings", async () => {
   const desk = machine("m1", "Desk", {pairedAt: 100});
   const laptop = machine("m2", "Laptop", {pairedAt: 200});
@@ -108,6 +143,15 @@ it("restores a phone conversation after WebView remount and isolates machines an
   expect((await openTask()).value).toBe("");
   await f.shell.select(desk.id); await settle();
   expect((await openTask()).value).toBe("Only on the phone");
+  for (const tail of ["", "/workers"]) {
+    history.pushState(null, "", `/m/local/t/task-1${tail}`);
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    await settle();
+    expect(button("Menu")).toBeTruthy();
+    button("Menu")!.click();
+    expect(document.querySelector(".ws-drawer")).toBeTruthy();
+    expect(applyBackdrop()).toBe(true);
+  }
   f.publish({active: desk.id, machines:[{...desk, pairedAt: 101}, laptop]}); await settle();
   expect(location.pathname).not.toContain("/t/");
   expect((await openTask()).value).toBe("");
@@ -140,6 +184,25 @@ it("opens the machine Board from the phone drawer and keeps the drawer available
   expect(document.querySelector(".ws-drawer")).toBeNull();
   button("Menu")!.click();
   expect(all(".ws-drawer a.nav").find(a => a.textContent?.trim() === "Board")?.getAttribute("aria-current")).toBe("page");
+});
+
+it("keeps the phone menu on Settings, Board, Inbox and Archive and opens from page content", async () => {
+  await mount(fakeShell({ active: "m1", machines: [machine("m1", "Desk")] }).shell);
+  for (const [path, title] of [["/settings/app/appearance", "Settings"], ["/m/local/board", "Board"],
+    ["/m/local/inbox", "Inbox"], ["/m/local/archive", "Archive"]]) {
+    history.pushState(null, "", path);
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    await settle();
+    expect(document.querySelector(".ws-phonebar-t")?.textContent).toContain(title);
+    expect(button("Menu")?.getAttribute("aria-expanded")).toBe("false");
+    swipe(document.querySelector("main")!, 120, 230);
+    await settle();
+    expect(button("Menu")?.getAttribute("aria-expanded")).toBe("true");
+    const drawer = document.querySelector(".ws-drawer")!;
+    expect(drawer.textContent, path).toContain(title === "Settings" ? "Back to workspace" : "Search");
+    swipe(drawer, 230, 120);
+    expect(document.querySelector(".ws-drawer")).toBeNull();
+  }
 });
 
 describe("first run on a phone", () => {
@@ -432,6 +495,32 @@ describe("the phone shell of the shared interface", () => {
     expect(app.back()).toBe(true); await settle();
     expect(location.pathname).not.toMatch(/archive$/);
   });
+});
+
+it("uses the narrow desktop control and backdrop without changing the saved wide sidebar preference", async () => {
+  const narrower = Object.assign(new EventTarget(), { matches: true });
+  vi.stubGlobal("matchMedia", (query: string) => query.includes("819.98") ? narrower : Object.assign(new EventTarget(), { matches: false }));
+  try {
+    localStorage.setItem("cw.ws.sidebarHidden", "true");
+    const root = document.createElement("div"); document.body.append(root);
+    disposers.push(render(() => <Workspace port={scriptedPort().port} />, root));
+    await settle();
+    expect(button("Sidebar")?.getAttribute("aria-expanded")).toBe("false");
+    button("Sidebar")!.click();
+    expect(document.querySelector(".ws-drawer")).toBeTruthy();
+    expect(applyBackdrop()).toBe(true);
+    swipe(document.querySelector("main")!, 120, 230);
+    expect(document.querySelector(".ws-drawer")).toBeTruthy();
+    narrower.matches = false;
+    narrower.dispatchEvent(new Event("change"));
+    expect(document.querySelector(".ws-drawer")).toBeNull();
+    swipe(document.querySelector("main")!, 120, 230);
+    expect(document.querySelector(".ws-drawer")).toBeNull();
+    expect(button("Sidebar")?.getAttribute("aria-pressed")).toBe("false");
+    expect(localStorage.getItem("cw.ws.sidebarHidden")).toBe("true");
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 describe("the desktop shell is unchanged by default", () => {

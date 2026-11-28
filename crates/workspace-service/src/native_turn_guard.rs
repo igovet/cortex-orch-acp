@@ -74,6 +74,7 @@ pub(crate) enum Outcome<'a> {
 }
 
 struct State {
+    generation: u64,
     calls: usize,
     in_flight: usize,
     last_activity: Instant,
@@ -85,8 +86,9 @@ struct State {
 }
 
 impl State {
-    fn fresh() -> Self {
+    fn fresh(generation: u64) -> Self {
         Self {
+            generation,
             calls: 0,
             in_flight: 0,
             last_activity: Instant::now(),
@@ -129,23 +131,34 @@ fn still_running(value: &Value) -> bool {
 }
 
 /// Marks a call in flight until dropped, also when the call's future is cancelled.
-pub(crate) struct InFlight<'a>(&'a TurnGuard);
+pub(crate) struct InFlight<'a> {
+    guard: &'a TurnGuard,
+    generation: u64,
+}
+impl InFlight<'_> {
+    pub(crate) fn finish(&self, name: &str, key: u64, outcome: Outcome<'_>) {
+        self.guard.finish_at(Some(self.generation), name, key, outcome);
+    }
+}
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap();
-        state.in_flight = state.in_flight.saturating_sub(1);
-        state.last_activity = Instant::now();
+        let mut state = self.guard.state.lock().unwrap();
+        if state.generation == self.generation {
+            state.in_flight = state.in_flight.saturating_sub(1);
+            state.last_activity = Instant::now();
+        }
     }
 }
 
 impl TurnGuard {
     pub(crate) fn new(limits: TurnLimits, worker: bool) -> Self {
-        Self { limits, worker, state: Mutex::new(State::fresh()), tripped: Notify::new() }
+        Self { limits, worker, state: Mutex::new(State::fresh(0)), tripped: Notify::new() }
     }
 
     /// A new prompt of the session starts a new turn: every count starts again.
     pub(crate) fn begin_turn(&self) {
-        *self.state.lock().unwrap() = State::fresh();
+        let mut state = self.state.lock().unwrap();
+        *state = State::fresh(state.generation.wrapping_add(1));
     }
 
     /// An engine update arrived: the turn is not silent.
@@ -183,12 +196,19 @@ impl TurnGuard {
         }
         state.in_flight += 1;
         state.last_activity = Instant::now();
-        Ok(InFlight(self))
+        Ok(InFlight { guard: self, generation: state.generation })
     }
 
     /// Record how a call ended; trips the turn on a repeated refusal or result.
     pub(crate) fn finish(&self, name: &str, key: u64, outcome: Outcome<'_>) {
+        self.finish_at(None, name, key, outcome);
+    }
+
+    fn finish_at(&self, generation: Option<u64>, name: &str, key: u64, outcome: Outcome<'_>) {
         let mut state = self.state.lock().unwrap();
+        if generation.is_some_and(|generation| generation != state.generation) {
+            return;
+        }
         let new = state.seen.insert(key);
         match outcome {
             Outcome::Refused(code) => {
@@ -271,6 +291,21 @@ mod tests {
 
     fn guard(worker: bool) -> TurnGuard {
         TurnGuard::new(TurnLimits::default(), worker)
+    }
+    #[test]
+    fn an_old_read_cannot_settle_or_trip_the_next_turn() {
+        let g = guard(true);
+        let old = g.enter("project_read").unwrap();
+        g.begin_turn();
+        let current = g.enter("project_read").unwrap();
+        for _ in 0..REPEATED_REFUSAL_LIMIT {
+            old.finish("project_read", 1, Outcome::Refused("stale_result"));
+        }
+        drop(old);
+        assert!(g.take_trip().is_none());
+        assert_eq!(g.state.lock().unwrap().in_flight, 1);
+        drop(current);
+        assert_eq!(g.state.lock().unwrap().in_flight, 0);
     }
     fn refuse(g: &TurnGuard, name: &str, args: &Value, code: &str) {
         let _call = g.enter(name).unwrap();

@@ -124,7 +124,7 @@ export function gitItems(f: GitFacts): GitItem[] {
   ];
   // A repository without a remote is local-only: it is offered no network action at all, rather than dead ones.
   if (remote) items.push(
-    { id: "fetch", label: "Fetch", icon: "refresh", why: busy ?? (boundMissing ? unknown : undefined) ?? f.gate("git_fetch") },
+    { id: "fetch", label: "Fetch", icon: "cloud", why: busy ?? (boundMissing ? unknown : undefined) ?? f.gate("git_fetch") },
     { id: "pull", label: diverged ? "Pull…" : "Pull", icon: "download", why: busy ?? unknown ?? held ?? (!up ? NO_UPSTREAM : !c!.behind ? NOTHING_TO_PULL : diverged ? reconcile() : detached ?? f.gate("git_pull")) },
     { id: "push", label: "Push", icon: "upload", why: busy ?? unknown ?? held ?? (up && !c!.ahead ? NOTHING_TO_PUSH : diverged ? `${PULL_FIRST} ${DIVERGED}` : f.gate("git_push")) },
     { id: "pull_push", label: "Pull and push", icon: "refresh", why: busy ?? unknown ?? held ?? (!up ? NO_UPSTREAM : !c!.behind ? NOTHING_TO_PULL : !c!.ahead ? NOTHING_TO_PUSH : diverged ? DIVERGED : f.gate("git_pull") ?? f.gate("git_push")) },

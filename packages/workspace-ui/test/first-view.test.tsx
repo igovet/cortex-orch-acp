@@ -20,12 +20,12 @@ const position = (n: number) => String(9007199254740992n + BigInt(n));
  * A native machine with `count` running tasks. Each conversation holds an owner message, an answered question and the
  * coordinator's reply. Its three first reads (transcript, questions, the facts with its workers) can each be held.
  */
-function machine(count = 1, options: { open?: boolean } = {}) {
+function machine(count = 1, options: { open?: boolean; beforeQuestion?: string } = {}) {
   const tasks = Array.from({ length: count }, (_, i) => wireTask({ taskId: `task-${i + 1}`, description: `Task ${i + 1}`, version: "1", executionId: `exec-${i + 1}`,
     phase: "execution", executionState: "running", runtimeState: "EXECUTING" }));
   const row = (task: string, n: number, kind: string, text: string) => ({ historyId: `${task}-h${n}`, sequence: position(n), revision: "1", kind, text, toolStatus: null, recordedAt: at(9 - n), availability: "available" });
   const rows = (task: string) => [row(task, 0, "user", `Owner words for ${task}`),
-    row(task, 1, "assistant", `Before the question for ${task}.`), row(task, 2, "assistant", `Coordinator reply for ${task}.`)];
+    row(task, 1, "assistant", options.beforeQuestion ?? `Before the question for ${task}.`), row(task, 2, "assistant", `Coordinator reply for ${task}.`)];
   const question = (exec: string) => options.open
     ? wireDecision({ decisionId: `d-${exec}`, executionId: exec, prompt: `Which branch for ${exec}?`, createdAt: at(2), conversationSequence: position(1), conversationTieBreaker: "01" } as Partial<WireDecision>)
     : wireDecision({ decisionId: `d-${exec}`, executionId: exec, prompt: `Which branch for ${exec}?`, status: "answered", answerText: "main",
@@ -87,6 +87,16 @@ function open(svc: ReturnType<typeof machine>, task = "task-1", boardStorage?: S
   dispose = render(() => <Workspace port={port} />, root);
   return { root, seen, stop: () => watch.disconnect() };
 }
+
+it.each([true, false])("keeps the actual question without the duplicate waiting marker (open=%s)", async pending => {
+  const marker = "[Ended turn: waiting for the owner's answer]";
+  const { root, stop } = open(machine(1, { open: pending, beforeQuestion: marker }));
+  try {
+    await vi.waitFor(() => expect(feed()?.textContent).toContain("Coordinator reply for task-1."));
+    expect(root.textContent).toContain("Which branch for exec-1?");
+    expect(root.textContent).not.toContain(marker);
+  } finally { stop(); }
+});
 
 it("shows the saved machine name on the task screen before the board finishes and without opening Settings", async () => {
   const svc = machine();

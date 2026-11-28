@@ -354,6 +354,52 @@ create one (a nested sandbox) asserts explicit fail-closed preparation instead; 
 run the positive journeys. A nested run is not containment qualification. Do not
 change host AppArmor or sysctl policy to make lifecycle tests pass.
 
+## Discovering project release checks
+
+In a registered Workspace project, Project Settings can propose a CI policy
+from the tracked files on the current Git branch. The proposal lists
+release-related references in project documentation and static job and
+artifact declarations in GitHub Actions workflows. Each source has a
+path and a SHA-256. Expressions, matrix expansion, reusable jobs and unsupported
+CI providers block approval when the configuration cannot be observed completely.
+Discovered documentation references require a separate explicit acknowledgement
+to approve a CI-only policy that leaves those conditions outside Cortex's check.
+
+Approve the displayed revision once. Reuse the approved policy for a release
+task by selecting the project CI option in New task with Project folder as
+the checkout. A change in the branch, origin, tracked rule or workflow sources,
+or observed GitHub repository and workflow identities requires a fresh approval.
+Existing release tasks keep their approved identity and are blocked when it
+becomes stale. Returning to previously approved rules requires a fresh
+confirmation against the current approval. That confirmation does not
+reactivate older task bindings. Ordinary tasks and the Cortex desktop package
+checks keep their existing verification paths.
+
+Observe CI from the task's Conversation after the release commit is available on
+the approved GitHub branch. Cortex compares the raw checkout contents and index
+with the exact commit and looks up completed GitHub Actions push runs, their
+attempts, named jobs and any required Actions archive metadata. An Actions
+archive digest identifies the whole archive. Pending, failed, stale, ambiguous,
+incomplete or unavailable checks block qualification.
+
+The same owner controls are available through the channel's local
+`workspace-service` binary. Use `project-release show` for the approved policy
+and whether its local sources changed. Project and task IDs are Workspace IDs.
+
+```bash
+workspace-service project-release propose "$project"
+workspace-service project-release show "$project"
+workspace-service project-release approve "$project" "$revision"
+workspace-service project-release run "$project" "$task"
+workspace-service project-release status "$project" "$task"
+```
+
+Pass `--acknowledge-unmapped-rules` to `approve` only after reviewing and
+explicitly accepting a CI-only policy with those documentation references still
+unmapped. These controls use the channel's same-user local socket and query
+GitHub through the installed `gh` authentication. Observation sends no model
+requests and performs no GitHub mutations.
+
 ## Release-grade run
 
 For a release-grade run, verify in a throwaway clone rather than the working
@@ -366,6 +412,56 @@ git clone --no-hardlinks
 then overlay the working diff, stamp there, and run the no-paid suite above.
 The stamp must reproduce byte-identically in the real checkout.
 
+
+## In-app desktop package qualification
+
+On a machine that offers release verification, choose **Workspace Dev package**
+or **Workspace release package** under **Release verification** when creating
+work. The designation is explicit. The supported profile is the Cortex
+Workspace desktop Debian package configuration (`cortex_desktop_deb_v1`).
+Ordinary work keeps its normal completion rules. The designation is retained
+from the owner’s draft at Start.
+
+When the designated execution reaches reconciliation, the local owner invokes
+`releaseQualification.run` for that execution, with its current source digest
+and channel. The invocation pins the trusted runner, fake engine and previous
+archive by path and SHA-256. The runtime verifies and uses private copies of
+those inputs.
+
+The shipped service executable also provides the local owner client. Supply the
+socket for the intended channel and the project and work identifiers from
+the sidebar. Use `status` to read the current digest and `run` to authorize
+the checks for that source. The input file names the trusted runner, fake
+peer and previous archive, each with its absolute path and SHA-256.
+
+```bash
+workspace-service release-qualification status "$socket" "$project" "$task"
+workspace-service release-qualification run "$socket" "$project" "$task" "$request_id" inputs.json
+workspace-service release-qualification artifact "$socket" "$project" "$task"
+```
+
+Run `workspace-service release-qualification --help` for the input fields.
+After a connection loss, check status before authorizing a new run. For the
+current source and owner binding, status retains each observed failed command’s
+exit code and any bounded, structured `test-fast` stage failure records. Full
+command output is not returned.
+
+The runtime runs `package check`, `check-generated`, `check-pins` and
+`test-fast` sequentially. A host-configured runner uses a private build root
+to build a fresh archive from the observed source checkout, then runs the
+[installed desktop real-input gate](#installed-desktop-real-input-gate) for that
+archive. The installed result must bind the same channel, candidate, previous
+archive, pinned test harness and no-paid fake engine. Clean-install and upgrade
+checks must pass on both X11 and Wayland. The runtime rechecks the source
+observation between stages and before completion.
+
+Conversation shows the source digest, package SHA-256 and each check’s
+outcome, including the fresh archive build. Missing, failed, incomplete, stale
+or ambiguous evidence blocks qualification and certified completion. A changed
+source, plan revision or owner binding invalidates the earlier observation. A result summary or a copied log cannot supply release
+evidence. The in-app Release selection tests a local production-channel
+`.local` build, without publishing a GitHub release. This scope covers neither
+an arbitrary imported archive nor Android or paid model qualification.
 
 ## Package stamping
 

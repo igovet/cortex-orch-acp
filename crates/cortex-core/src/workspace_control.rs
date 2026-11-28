@@ -562,7 +562,7 @@ pub fn close_unconfirmed(
     execution: &str,
     version: workspace_protocol::core::Version,
 ) -> CoreResult<()> {
-    let root = store.key().root().to_string_lossy();
+    let root = store.key().checkout_root().to_string_lossy();
     store.write(|db| {
         let owns_project: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM workspace_projects
@@ -652,7 +652,7 @@ pub fn close_paused_external(
     request: &Value,
     fence_queue: impl FnOnce() -> CoreResult<()>,
 ) -> CoreResult<Value> {
-    let root = store.key().root().to_string_lossy();
+    let root = store.key().checkout_root().to_string_lossy();
     let execution = request["executionId"]
         .as_str()
         .ok_or(CoreError::Refused("invalid_execution"))?;
@@ -730,7 +730,7 @@ pub fn settle_unknown(
     store.write(|db| {
         let b = binding(
             db,
-            &store.key().root().to_string_lossy(),
+            &store.key().checkout_root().to_string_lossy(),
             project,
             actor,
             request["executionId"]
@@ -802,7 +802,7 @@ pub fn replay(
     store.read(|db| {
         let b = binding(
             db,
-            &store.key().root().to_string_lossy(),
+            &store.key().checkout_root().to_string_lossy(),
             project,
             actor,
             request["executionId"]
@@ -934,6 +934,27 @@ pub fn replay_rework(db: &Connection, b: &Binding, request: &Value) -> CoreResul
 /// Reopen, bind the working base, keep the owner's new input, and record the
 /// planning state and receipt together. The host starts the ordinary driver
 /// only after this commits. A repeated request has no Git or message effects.
+/// An explicit request from a result card can reopen just that completed result.
+pub fn rework_result_current(db: &Connection, task: &str, request: &Value) -> CoreResult<bool> {
+    if request.get("resultVersion").is_none() && request.get("resultDigest").is_none() {
+        return Ok(false);
+    }
+    let version = request["resultVersion"].as_str().and_then(|s| s.parse::<i64>().ok())
+        .ok_or(CoreError::Refused("stale_result"))?;
+    if !request["resultDigest"].as_str().is_some_and(|s| !s.is_empty() && s.len() <= 512) {
+        return refuse("stale_result");
+    }
+    let current: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_tasks r WHERE r.task_id=?1 AND r.state='COMPLETED'
+         AND r.synthesis IS NOT NULL AND coalesce((SELECT max(id) FROM runtime_events WHERE task_id=r.task_id),1)=?2)",
+        (task, version), |row| row.get(0),
+    )?;
+    if !current {
+        return refuse("stale_result");
+    }
+    Ok(true)
+}
+
 pub fn rework(
     store: &Store,
     project: &str,
@@ -946,7 +967,7 @@ pub fn rework(
     if request.get("capture") != capture.map(|c| c.fingerprint()).as_ref() {
         return refuse("invalid_input_capture");
     }
-    let root = store.key().root().to_string_lossy();
+    let root = store.key().checkout_root().to_string_lossy();
     let mut replacement = None;
     let mut task = None;
     let result = store.write(|db| {
@@ -956,12 +977,13 @@ pub fn rework(
             if disposition.archived {
                 return refuse("task_archived");
             }
+            let result_bound = rework_result_current(db, &b.task, request)?;
             if request["expectedVersion"] != b.version.to_string() {
                 return refuse("stale_version");
             }
             let closed = disposition.closed
                 || unconfirmed_close_current(db, project, &root, &b.draft, request["executionId"].as_str().unwrap())?;
-            rework_allowed(db, &b.task, closed, false)?;
+            rework_allowed(db, &b.task, closed || result_bound, false)?;
             checked_owner_text(request)?;
             let generation = format!("{}:rework:{}", b.task, key(request)?);
             let base = super::worktrees::rework_checkout(
@@ -1071,7 +1093,7 @@ pub fn admit_input(
         return refuse("invalid_input_capture");
     }
     store.write(|db| {
-        let b = binding(db,&store.key().root().to_string_lossy(),project,actor,
+        let b = binding(db,&store.key().checkout_root().to_string_lossy(),project,actor,
             request["executionId"].as_str().ok_or(CoreError::Refused("invalid_execution"))?)?;
         if prior(db,&b,request)?.is_some() { return refuse("native_control_already_recorded"); }
         let action = request["action"].as_str().ok_or(CoreError::Refused("invalid_action"))?;
@@ -1168,7 +1190,7 @@ pub fn finish(
     restart: bool,
 ) -> CoreResult<Value> {
     store.write(|db| {
-        let b=binding(db,&store.key().root().to_string_lossy(),project,actor,request["executionId"].as_str().unwrap())?;
+        let b=binding(db,&store.key().checkout_root().to_string_lossy(),project,actor,request["executionId"].as_str().unwrap())?;
         lifecycle::request_tx(db,&b.task,"native-desktop-finish",key(request)?,"native_desktop_finished",request,|| {
             let unsettled: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM delegation_provisioning WHERE task_id=? AND status!='terminated')
@@ -1669,7 +1691,7 @@ pub(crate) fn history_decision_revision(
 }
 
 pub fn decisions(store: &Store, project: &str, actor: &str, request: &Value) -> CoreResult<Value> {
-    let root = store.key().root().to_string_lossy();
+    let root = store.key().checkout_root().to_string_lossy();
     store.read_transaction(|db|{
         let target=request["target"].as_str().ok_or(CoreError::Refused("invalid_target"))?;
         let execution=if request["operation"]=="decisions.get" {
@@ -1729,7 +1751,7 @@ pub fn answer_with_input(
                 .ok_or(CoreError::Refused("invalid_execution"))?;
             let b = binding(
                 db,
-                &store.key().root().to_string_lossy(),
+                &store.key().checkout_root().to_string_lossy(),
                 project,
                 actor,
                 execution,
@@ -1754,7 +1776,7 @@ fn answer_in_transaction(
             .ok_or(CoreError::Refused("invalid_execution"))?;
         let b = binding(
             db,
-            &store.key().root().to_string_lossy(),
+            &store.key().checkout_root().to_string_lossy(),
             project,
             actor,
             execution,
@@ -1834,18 +1856,19 @@ fn answer_in_transaction(
                     let typed = a["text"].as_str().unwrap_or("");
                     // A chosen option's text is its label, optionally followed by a blank
                     // line and the owner's own words; the answer recorded is exactly that.
-                    let (text, comment) = if a["optionId"].is_null() {
-                        (typed.to_owned(), false)
+                    let (text, comment, selected) = if a["optionId"].is_null() {
+                        (typed.to_owned(), false, None)
                     } else {
-                        let label = d["options"]
+                        let (selected, label) = d["options"]
                             .as_array()
                             .unwrap()
                             .iter()
-                            .find(|o| o["optionId"] == a["optionId"])
-                            .and_then(|o| o["label"].as_str())
+                            .enumerate()
+                            .find(|(_, o)| o["optionId"] == a["optionId"])
+                            .and_then(|(i, o)| Some((i, o["label"].as_str()?)))
                             .ok_or(CoreError::Refused("invalid_request"))?;
                         if typed.is_empty() || typed == label {
-                            (label.to_owned(), false)
+                            (label.to_owned(), false, Some(selected))
                         } else {
                             let words = typed
                                 .strip_prefix(label)
@@ -1853,7 +1876,7 @@ fn answer_in_transaction(
                                 .map(str::trim)
                                 .filter(|words| !words.is_empty())
                                 .ok_or(CoreError::Refused("invalid_request"))?;
-                            (format!("{label}\n\n{words}"), true)
+                            (format!("{label}\n\n{words}"), true, Some(selected))
                         }
                     };
                     if text.trim().is_empty() {
@@ -1878,11 +1901,12 @@ fn answer_in_transaction(
                         d["questionId"].as_str().unwrap().to_owned(),
                         text,
                         permission,
+                        selected,
                     ));
                 }
                 let answered_text = converted
                     .iter()
-                    .map(|(_, t, _)| t.as_str())
+                    .map(|(_, t, _, _)| t.as_str())
                     .collect::<Vec<_>>()
                     .join("\n");
                 // Which answered question each captured file came with, when the
@@ -1893,13 +1917,13 @@ fn answer_in_transaction(
                         if ids.len() == c.blocks.len()
                             && ids
                                 .iter()
-                                .all(|q| converted.iter().any(|(id, _, _)| q == id)) =>
+                                .all(|q| converted.iter().any(|(id, _, _, _)| q == id)) =>
                     {
                         Some(ids.clone())
                     }
                     _ => return refuse("invalid_input_capture"),
                 };
-                for (q, text, permission) in converted {
+                for (q, text, permission, selected) in converted {
                     if permission {
                         if !crate::permission_decisions::answer_tx(
                             db,
@@ -1911,13 +1935,14 @@ fn answer_in_transaction(
                         }
                         continue;
                     }
-                    if !waits::answer_tx(
+                    if !waits::answer_selected_tx(
                         db,
                         &b.task,
                         &q,
                         &text,
                         "text",
                         Some(session.unwrap_or(&b.session)),
+                        selected,
                     )? {
                         return refuse("superseded");
                     }

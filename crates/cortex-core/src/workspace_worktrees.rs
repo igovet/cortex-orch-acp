@@ -42,14 +42,14 @@ pub struct ExecutionCheckout {
 impl ExecutionCheckout {
     pub fn evidence(&self, epoch: i64) -> Option<Value> {
         self.worktree.as_ref().map(|w| json!({
-            "checkout":receipt_binding(w, self.logical.root(), epoch), "cwd":w.path
+            "checkout":receipt_binding(w, self.logical.checkout_root(), epoch), "cwd":w.path
         }))
     }
 
     pub fn path(&self) -> &Path {
         self.worktree
             .as_ref()
-            .map_or(self.logical.root(), |w| &w.path)
+            .map_or(self.logical.checkout_root(), |w| &w.path)
     }
 }
 
@@ -86,7 +86,7 @@ pub(crate) fn reserve(
     store.write(|db| {
         let actor_ok: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM workspace_projects WHERE project_id=? AND activated_by=? AND project_root=?)",
-            (project, actor, store.key().root().to_str()), |r| r.get(0),
+            (project, actor, store.key().checkout_root().to_str()), |r| r.get(0),
         )?;
         if !actor_ok { return refuse("unauthorized"); }
         let prior: Option<(String, String)> = db.query_row(
@@ -308,7 +308,7 @@ pub(super) fn rework_checkout(
     integrated: bool,
     replacement: &mut Option<(Worktree, Witness)>,
 ) -> CoreResult<Option<String>> {
-    let root = key.root();
+    let root = key.checkout_root();
     let old = rows(db, &binding.task)?;
     let mut retained = None;
     if !integrated {
@@ -393,7 +393,7 @@ pub(super) fn abandon_unbound_rework(
         // bound. Never remove a checkout after an ambiguous database outcome.
         let unbound = store.read(|db| Ok(rows(db, task)?.is_none_or(|(w, _)| w.id != worktree.id)));
         if matches!(unbound, Ok(true)) {
-            let _ = worktree.abandon_initial(store.key().root(), &witness);
+            let _ = worktree.abandon_initial(store.key().checkout_root(), &witness);
         }
     }
 }
@@ -583,7 +583,7 @@ pub fn cleanup_preflight(store: &Store, project: &str, draft: &str) -> CoreResul
         if shared_in_use(db, project, draft, &plan.path)? {
             return refuse("worktree_shared");
         }
-        plan.check_remove(store.key().root(), &witness)
+        plan.check_remove(store.key().checkout_root(), &witness)
     })
 }
 
@@ -605,7 +605,7 @@ pub fn close_cleanup_retry_ready_on(
     let Some((plan, witness)) = rows(db, &task)? else { return Ok(Some(false)); };
     Ok(Some(crate::store::require_quiet_workspace_task(db, &task).is_ok()
         && crate::lifecycle::automatic::require_settled_execution(db, &task).is_ok()
-        && plan.check_remove(key.root(), &witness).is_ok()))
+        && plan.check_remove(key.checkout_root(), &witness).is_ok()))
 }
 
 /// Called within the same owner action that persists close, before any Git.
@@ -720,7 +720,7 @@ pub fn finish_cleanup(
     let removed = if settled {
         if shared { refuse("worktree_shared") } else {
         plan.remove_with_head(
-            store.key().root(), &witness, matches!(kind, Cleanup::Close),
+            store.key().checkout_root(), &witness, matches!(kind, Cleanup::Close),
         )
         }
     } else {
@@ -772,7 +772,7 @@ pub fn resolve_on(
     task: &str,
     owner: &OwnerEpoch,
 ) -> CoreResult<ExecutionCheckout> {
-    let root = key.root();
+    let root = key.checkout_root();
     let data = {
         let valid: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM tasks t JOIN task_owners o ON o.task_id=t.id

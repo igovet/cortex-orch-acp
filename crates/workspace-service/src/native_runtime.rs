@@ -277,6 +277,7 @@ pub(crate) fn start_coordinator(
     }
 }
 mod admission;
+pub(crate) mod release_qualification;
 mod routes;
 mod turns;
 pub use routes::{NativeRoutes, UnqualifiedRoutes};
@@ -321,6 +322,7 @@ pub(crate) struct Runtime {
     pub(super) host: Arc<NativeHost>,
     pub(super) routes: Arc<dyn NativeRoutes>,
     pub(super) controls: Mutex<()>,
+    release_runs: Mutex<()>,
     pub(super) command_controls: Mutex<()>,
     pub(super) settings_controls: Arc<Mutex<()>>,
     pub(super) settings_slots: Arc<tokio::sync::Semaphore>,
@@ -384,6 +386,9 @@ impl Runtime {
     ) -> CoreResult<(Self, String)> {
         use rusqlite::OptionalExtension;
 
+        if key.checkout_root() != root {
+            return Err(CoreError::Refused("project_context_conflict"));
+        }
         let host = match (shared, workspace_state) {
             (true, None) => NativeHost::open_shared_for_recovery(key, routes.mcp_registry_for(root)?)?,
             (false, Some(state)) => NativeHost::open_workspace(key, routes.mcp_registry_for(root)?, state)?,
@@ -421,6 +426,7 @@ impl Runtime {
                 host: Arc::new(host),
                 routes,
                 controls: Mutex::new(()),
+                release_runs: Mutex::new(()),
                 command_controls: Mutex::new(()),
                 settings_controls: Arc::new(Mutex::new(())),
                 settings_slots: Arc::new(tokio::sync::Semaphore::new(8)),
@@ -479,6 +485,15 @@ impl Runtime {
             return Err(failure("service_stopping"));
         }
         use cortex_core::workspace;
+        if let Some(designation) = request["payload"].get("projectReleaseQualification") {
+            let designation = serde_json::from_value(designation.clone())
+                .map_err(|_| failure("invalid_project_release_designation"))?;
+            if request["payload"]["checkout"]["kind"] == "worktree" || planning_sprint.is_some() {
+                return Err(failure("project_release_requires_project_checkout"));
+            }
+            crate::project_release_owner::validate_designation(&self.host.root, &project, &designation)
+                .await.map_err(err)?;
+        }
         let executor = &self.host.executor;
         match planning_sprint {
             Some(sprint) => executor.publication_wait(move |store| {
@@ -983,6 +998,15 @@ impl Runtime {
                     return Ok(());
                 }
                 if step["recheck"] == true {
+                    continue;
+                }
+                if step["releaseQualificationWait"] == true {
+                    let mut cancelled = cancelled.clone();
+                    tokio::select! {
+                        _ = self.wake.notified() => {},
+                        _ = cancelled.changed() => {},
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {},
+                    }
                     continue;
                 }
                 if step["obstacleWait"] == true {
@@ -1848,7 +1872,7 @@ impl Runtime {
                 s.read(|db| {
                     cortex_core::workspace::control::binding(
                         db,
-                        &s.key().root().to_string_lossy(),
+                        &s.key().checkout_root().to_string_lossy(),
                         &binding_project,
                         &actor(),
                         &execution_id,
@@ -2009,10 +2033,9 @@ impl NativeHost {
                     (&task, &trigger.node, &trigger.assignment),
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
-                let language = cortex_core::lifecycle::domain::task_language_tx(db, &task)?;
-                (crate::native_driver::assignment_brief_at_language(
+                (crate::native_driver::assignment_brief(
                     db, &task, &trigger.assignment, &trigger.node, &role, &trigger.objective,
-                    &scope, "execution", language,
+                    &scope, "execution",
                 )?, "reconstructed_from_current_records")
             };
             let prompt = format!(

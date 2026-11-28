@@ -126,6 +126,16 @@ fn detail(update: &Value) -> Value {
     if let Some(s) = field(update, "status") {
         d["status"] = json!(s);
     }
+    let mcp = &update["_meta"]["cortexMcpServerStatus"];
+    if let (Some(server), Some(status @ ("failed" | "needs-auth"))) =
+        (field(mcp, "server"), field(mcp, "status"))
+    {
+        if !server.is_empty() && server.len() <= 128
+            && server.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+        {
+            d["mcpServerStatus"] = json!({"server":server,"status":status});
+        }
+    }
     if let (Some(attempt), Some(reference)) = (
         field(&update["commandOutputRef"], "attemptId"),
         field(&update["commandOutputRef"], "toolCallRef"),

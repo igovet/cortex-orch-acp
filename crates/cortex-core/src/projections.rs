@@ -880,7 +880,7 @@ impl ProjectionReader {
         if request.generation.as_ref().is_some_and(|expected| expected != &generation) {
             return refuse("history_reset");
         }
-        let root = self.store.key().root().to_string_lossy();
+        let root = self.store.key().checkout_root().to_string_lossy();
         self.store.read_transaction(|db| {
             project_row(db, &self.project, &self.actor, &root)?;
             let (through, floor) = position(db, &self.project)?;
@@ -926,7 +926,7 @@ impl ProjectionReader {
                 db,
                 &project,
                 &actor,
-                store.key().root().to_str().unwrap_or(""),
+                store.key().checkout_root().to_str().unwrap_or(""),
             )?;
             let (high, _) = position(db, &project)?;
             let versions = db
@@ -967,7 +967,7 @@ impl ProjectionReader {
         self.poll_model(&mut model)?;
         let generation = model.stream.generation().to_owned();
         self.store.read_transaction(|db| {
-            let p=project_row(db,&self.project,&self.actor,self.store.key().root().to_str().unwrap_or(""))?;
+            let p=project_row(db,&self.project,&self.actor,self.store.key().checkout_root().to_str().unwrap_or(""))?;
             let (high,_)=position(db,&self.project)?;
             if high!=model.stream.high_watermark() {return refuse("snapshot_expired");}
             let version=ver(number(&p,"version"))?;
@@ -977,7 +977,7 @@ impl ProjectionReader {
                     let ids=db.prepare("SELECT task_id FROM workspace_tasks WHERE project_id=? ORDER BY sequence LIMIT 1001")?
                         .query_map([&self.project],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
                     if ids.len()>1000 {return refuse("board_too_large");}
-                    let items=ids.iter().map(|id|task(db,&self.project,self.store.key().root().to_str().unwrap_or(""),id)?
+                    let items=ids.iter().map(|id|task(db,&self.project,self.store.key().checkout_root().to_str().unwrap_or(""),id)?
                         .ok_or(CoreError::Refused("snapshot_expired"))).collect::<CoreResult<Vec<_>>>()?;
                     QueryReply::Board(ReadPage {items,next_cursor:None,high_watermark:high,tail_cursor:None,prev_cursor:None,decision_revision:None})
                 },
@@ -990,7 +990,7 @@ impl ProjectionReader {
                         .collect::<Result<Vec<_>,_>>()?;
                     let mut items=Vec::new(); let mut consumed=after; let mut bytes=0;
                     for (seq,id) in rows.iter().take(page.limit as usize) {
-                        let t=task(db,&self.project,self.store.key().root().to_str().unwrap_or(""),id)?.ok_or(CoreError::Refused("snapshot_expired"))?;
+                        let t=task(db,&self.project,self.store.key().checkout_root().to_str().unwrap_or(""),id)?.ok_or(CoreError::Refused("snapshot_expired"))?;
                         let size=serde_json::to_vec(&t)?.len()+1;
                         if !items.is_empty() && bytes+size>58_000 {break;}
                         bytes+=size;
@@ -1000,10 +1000,10 @@ impl ProjectionReader {
                     QueryReply::Tasks(ReadPage {items,next_cursor,high_watermark:high,tail_cursor:None,prev_cursor:None,decision_revision:None})
                 },
                 CoreQuery::TaskGet(t)=>{
-                    let value=task(db,&self.project,self.store.key().root().to_str().unwrap_or(""),&t.id)?.ok_or(CoreError::Refused("not_found"))?;
+                    let value=task(db,&self.project,self.store.key().checkout_root().to_str().unwrap_or(""),&t.id)?.ok_or(CoreError::Refused("not_found"))?;
                     QueryReply::Task(value)
                 },
-                CoreQuery::TaskState(t)=>QueryReply::State(task(db,&self.project,self.store.key().root().to_str().unwrap_or(""),&t.id)?.ok_or(CoreError::Refused("not_found"))?),
+                CoreQuery::TaskState(t)=>QueryReply::State(task(db,&self.project,self.store.key().checkout_root().to_str().unwrap_or(""),&t.id)?.ok_or(CoreError::Refused("not_found"))?),
                 op @ (CoreQuery::History(_) | CoreQuery::HistoryEarlier(_)) => {
                     let (mut page, target) = match op {
                         CoreQuery::History(p) => (history::page(db, &self.project, &p)?, p.target),
@@ -1011,7 +1011,7 @@ impl ProjectionReader {
                         _ => unreachable!(),
                     };
                     page.decision_revision = crate::workspace::control::history_decision_revision(
-                        db, &self.store.key().root().to_string_lossy(), &self.project, &self.actor, &target,
+                        db, &self.store.key().checkout_root().to_string_lossy(), &self.project, &self.actor, &target,
                     )?;
                     QueryReply::History(page)
                 },
@@ -1049,10 +1049,10 @@ impl ProjectionReader {
     fn poll_model(&self, model: &mut Model) -> CoreResult<()> {
         let after = model.stream.high_watermark();
         #[cfg(feature = "test-observations")]
-        let mut timings = crate::test_observations::observing(Some(self.store.key().root()))
+        let mut timings = crate::test_observations::observing(Some(self.store.key().checkout_root()))
             .then(Vec::new);
         let (high,changes,history_heads)=self.store.read(|db| {
-            project_row(db,&self.project,&self.actor,self.store.key().root().to_str().unwrap_or(""))?;
+            project_row(db,&self.project,&self.actor,self.store.key().checkout_root().to_str().unwrap_or(""))?;
             let (high,floor)=position(db,&self.project)?;
             if after<floor || after>high {return refuse("resync_required");}
             if high==after {return Ok((high,Vec::new(),Vec::new()));}
@@ -1066,7 +1066,7 @@ impl ProjectionReader {
                 #[cfg(feature = "test-observations")]
                 let started = timings.as_ref().map(|_| std::time::Instant::now());
                 let base_version=model.versions.get(&id).copied().unwrap_or(ver(0)?);
-                let current=task(db,&self.project,self.store.key().root().to_str().unwrap_or(""),&id)?;
+                let current=task(db,&self.project,self.store.key().checkout_root().to_str().unwrap_or(""),&id)?;
                 let (new_version,operation)=match current {
                     Some(t) if t.version>base_version=>(t.version,DeltaOperation::Upsert(PublicEntity::TaskProjection(t))),
                     Some(_)=>continue,
@@ -1094,7 +1094,7 @@ impl ProjectionReader {
             }).take(workspace_protocol::read::HISTORY_HEAD_LIMIT + 1).collect::<Vec<_>>();
             // A missing optimization hint never prevents the durable delta
             // or changes what it authorizes.
-            let history_heads = history::heads(db, &self.project, self.store.key().root().to_str().unwrap_or(""), &head_ids)
+            let history_heads = history::heads(db, &self.project, self.store.key().checkout_root().to_str().unwrap_or(""), &head_ids)
                 .unwrap_or_default();
             Ok((high,changes,history_heads))
         })?;

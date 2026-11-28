@@ -1,3 +1,4 @@
+import { CopyButton } from "./message-copy";
 import { LoadingStrip } from "./skeleton";
 import { createEffect, createSignal, For, onCleanup, Show, useContext } from "solid-js";
 import { FEATURES, type RemoteOperation, type RemoteRequests, type RemoteStatus } from "@cortex/workspace-domain";
@@ -53,7 +54,6 @@ export function RemoteAccessBody() {
   const [now, setNow] = createSignal(Date.now());
   const [relayText, setRelayText] = createSignal<string | null>(null);
   const [relayIssue, setRelayIssue] = createSignal<string | null>(null);
-  const [copied, setCopied] = createSignal(false);
   const offered = () => ws.can(FEATURES.remoteAccess);
   const connected = () => ws.store.connection().state === "connected";
   const message = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -89,7 +89,6 @@ export function RemoteAccessBody() {
     ws.open({ kind: "confirm", title: "Turn off remote access?", note: "Every device is disconnected now. Paired devices stay paired and can connect again once you turn it back on.", action: "Turn off", danger: true, go: () => act("remote.enable", { enabled: false }) });
   };
   const revoke = (deviceId: string, name: string) => ws.open({ kind: "confirm", title: `Revoke ${name}?`, note: "Revoking disconnects it immediately. It has to be paired again to connect.", action: "Revoke", danger: true, go: () => act("remote.devices.revoke", { deviceId }) });
-  const copy = (link: string) => void navigator.clipboard?.writeText(link).then(() => { setCopied(true); setTimeout(() => setCopied(false), 2000); }, () => setProblem("The link could not be copied."));
   const saveRelay = () => {
     const text = relayText() ?? "";
     const why = relayProblem(text);
@@ -123,7 +122,7 @@ export function RemoteAccessBody() {
                       <span class="cap faint tnum" role="timer">Works once · expires in {left(p().expiresAt - now())}</span>
                       <div class="row ra-row">
                         <button class="btn btn-line" onClick={() => void act("remote.pairing.start", {})}>New link</button>
-                        <button class="btn" onClick={() => copy(p().link)}><I n={copied() ? "check" : "copy"} s={14} />{copied() ? "Copied" : "Copy link"}</button>
+                        <Show when={p().link} keyed>{link => <CopyButton class="btn" iconSize={14} label="Copy link" text={() => link} sensitive />}</Show>
                         <button class="btn" onClick={() => void act("remote.pairing.cancel", {})}>Stop pairing</button>
                       </div>
                     </div>

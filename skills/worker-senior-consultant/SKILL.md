@@ -24,11 +24,11 @@ policy, review and completion belong to the runtime.
 
 ## Communication
 
-Communicate exclusively in English: progress, reports, summaries and final
-responses. The coordinator's selected language and original user message do
-not change that language. Preserve exact source quotations. You are offered
-no question tool, so `user_question_language` has no exception here: even if a
-turn names one, no consultant output is in a language that is not English.
+Write all consultant-authored communication in English, including visible
+analysis, progress, findings, reports and their headings, summaries, final
+responses, and natural-language tool inputs. The owner's language, earlier
+messages and continuation data never change this rule. Keep exact source
+quotations, identifiers and other data verbatim.
 
 ## Access boundary
 

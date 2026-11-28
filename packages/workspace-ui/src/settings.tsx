@@ -1,3 +1,4 @@
+import { CopyButton } from "./message-copy";
 import { createEffect, createMemo, createSignal, For, Match, onCleanup, Show, Switch, useContext } from "solid-js";
 import { CONNECTION_ENGINE, DEFAULT_WORKTREE_ROOT, engineLabel, ENGINES, LANGUAGES, type Machine } from "@cortex/workspace-domain";
 import type { ThemePref } from "./theme";
@@ -250,7 +251,7 @@ function Diagnostics() {
       <OverviewShown><>
       <For each={items()}>{item => <Srow t={item.name} d={`${item.detail || (item.ok ? "Available" : "Needs attention")}${recovery(item) ? `. ${recovery(item)}` : ""}`}><span class={item.ok ? "st st-ok" : "st st-warn"}>{item.ok ? "OK" : "Needs attention"}</span></Srow>}</For>
       <Show when={run() && !items().length}><Srow t="Details unavailable" d="This older diagnostic did not retain details. Run diagnostics again to see which checks need attention and what to do." /></Show>
-      <Srow t="Report" d="Copies a report with no secrets in it."><button class="btn btn-line btn-sm" onClick={() => { void navigator.clipboard?.writeText(report()); }}><I n="copy" s={12} />Copy report</button></Srow>
+      <Srow t="Report" d="Copies a report with no secrets in it."><CopyButton class="btn btn-line btn-sm" iconSize={12} label="Copy report" text={report} /></Srow>
       <Show when={m().version}><Srow t="Build" d="The exact package on this machine."><span class="mono cap">{m().version}</span></Srow></Show>
       </></OverviewShown>
       <For each={m().connections}>{c => <Srow t={`${c.label} connection`} d="Identifier for support."><span class="mono cap">{c.detail.connectionId}</span></Srow>}</For>

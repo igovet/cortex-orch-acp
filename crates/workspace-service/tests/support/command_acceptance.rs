@@ -601,7 +601,7 @@ async fn consent_in(mode: &str) {
     ] {
         let args = json!({
             "argv":["/bin/sh","-ec","printf 'run\\n' >> count"],
-            "cwd":outside.0,"request_key":key
+            "cwd":outside.0,"request_key":key,"allow_wait":true
         });
         let expect = if choice == "allow" {
             json!({"/result/isError":false,

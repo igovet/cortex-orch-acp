@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         Arc,
     },
     time::Duration,
@@ -19,7 +19,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, BufReader},
     process::{ChildStdin, ChildStdout, Command},
-    sync::{watch, Mutex},
+    sync::{oneshot, watch, Mutex, RwLock},
     task::JoinHandle,
 };
 
@@ -154,15 +154,96 @@ impl ExternalLaunch {
 pub trait Containment: Send + Sync {
     unsafe fn enter(&self) -> std::io::Result<()>;
 }
-struct Transport {
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
+struct Pending {
+    caller: Value,
+    response: oneshot::Sender<Result<Value>>,
+}
+type PendingCalls = Arc<std::sync::Mutex<BTreeMap<u64, Pending>>>;
+
+const STARTING: u8 = 0;
+const INITIALIZED: u8 = 1;
+const READY: u8 = 2;
+
+// Registry identity and exact tool names are trusted here; annotations from
+// tools/list are never evidence that another tool or server is independent.
+fn known_read(name: &str) -> bool {
+    matches!(name, "search_graph" | "search_code" | "get_code_snippet" | "trace_path")
+}
+
+fn independent_arguments(name: &str, arguments: &Value) -> bool {
+    let named = |field: &str| arguments[field].as_str().is_some_and(|text| !text.trim().is_empty());
+    arguments.is_object() && named("project") && match name {
+        "search_graph" => true,
+        "search_code" => named("pattern"),
+        "get_code_snippet" => named("qualified_name"),
+        "trace_path" => named("function_name") && arguments["cursor"].is_null(),
+        _ => false,
+    }
+}
+
+async fn receive_replies(
+    mut stdout: BufReader<ChildStdout>,
+    input: Arc<Mutex<ChildStdin>>,
+    pending: PendingCalls,
+    stop: watch::Sender<bool>,
+    closed: Arc<AtomicBool>,
+) {
+    let mut stopping = stop.subscribe();
+    let result: Result<()> = async {
+        if *stopping.borrow() {
+            return Err(Error::Closed);
+        }
+        loop {
+            let reply = tokio::select! {
+                _ = stopping.changed() => return Err(Error::Closed),
+                frame = wire::read_frame(&mut stdout) => frame?.ok_or(Error::Closed)?,
+            };
+            if reply["jsonrpc"] != "2.0" {
+                return Err(Error::Protocol);
+            }
+            if reply.get("method").is_some() {
+                // Refuse requests for sampling, roots, elicitation or other methods.
+                if let Some(id) = reply.get("id") {
+                    let mut input = input.lock().await;
+                    wire::write_frame(&mut *input,&json!({"jsonrpc":"2.0","id":id,
+                        "error":{"code":-32601,"message":"Runtime gateway does not grant this method"}})).await?;
+                }
+                continue;
+            }
+            if reply.get("result").is_some() == reply.get("error").is_some() {
+                return Err(Error::Protocol);
+            }
+            let id = reply["id"].as_u64().ok_or(Error::Protocol)?;
+            let call = pending.lock().map_err(|_| Error::Io)?.remove(&id).ok_or(Error::Protocol)?;
+            let mut reply = reply;
+            reply["id"] = call.caller;
+            let _ = call.response.send(Ok(reply));
+        }
+    }.await;
+    closed.store(true, Ordering::SeqCst);
+    let _ = stop.send(true);
+    if let Ok(mut pending) = pending.lock() {
+        let error = result.unwrap_err();
+        for (_, call) in std::mem::take(&mut *pending) {
+            let _ = call.response.send(Err(match error {
+                Error::Protocol => Error::Protocol,
+                _ => Error::Closed,
+            }));
+        }
+    }
 }
 pub struct ExternalProxy {
     credentials: Arc<Credentials>,
     core: Arc<dyn ExternalCore>,
     grants: Grants,
-    io: Mutex<Transport>,
+    input: Arc<Mutex<ChildStdin>>,
+    pending: PendingCalls,
+    next: AtomicU64,
+    admission: RwLock<()>,
+    known_server: bool,
+    readiness: AtomicU8,
+    listed_reads: std::sync::RwLock<BTreeSet<String>>,
+    reader: Option<JoinHandle<()>>,
     stop: watch::Sender<bool>,
     closed: Arc<AtomicBool>,
     process: Option<JoinHandle<Result<()>>>,
@@ -206,6 +287,12 @@ impl ExternalProxy {
         let channel = core.authorize(&credentials, &grants.name).await?;
         grants.narrow(&channel)?;
         spec.validate()?;
+        let known_server = grants.name == "codebase-memory-mcp"
+            && spec.executable.canonicalize().ok().as_deref()
+                .and_then(std::path::Path::file_name)
+                .is_some_and(|name| name == "codebase-memory-mcp")
+            && (spec.args.is_empty() || matches!(spec.args.as_slice(),
+                [profile] if matches!(profile.as_str(), "--tool-profile=analysis" | "--tool-profile=scout")));
         let mut command = Command::new(&spec.executable);
         if let Some(containment) = containment {
             unsafe {
@@ -283,11 +370,21 @@ impl ExternalProxy {
                 }
             }
         });
+        let input = Arc::new(Mutex::new(input));
+        let pending = PendingCalls::default();
+        let reader = tokio::spawn(receive_replies(output, input.clone(), pending.clone(), stop.clone(), closed.clone()));
         Ok(Self {
             credentials,
             core,
             grants,
-            io: Mutex::new(Transport { input, output }),
+            input,
+            pending,
+            next: AtomicU64::new(1),
+            admission: RwLock::with_max_readers((), 4),
+            known_server,
+            readiness: AtomicU8::new(STARTING),
+            listed_reads: Default::default(),
+            reader: Some(reader),
             stop,
             closed,
             process: Some(process),
@@ -329,43 +426,70 @@ impl ExternalProxy {
     pub fn exited(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
     }
-    async fn exchange(&self, request: &Value) -> Result<Option<Value>> {
+    fn independent_read(&self, request: &Value) -> bool {
+        self.known_server && !self.exited() && self.readiness.load(Ordering::Acquire) == READY
+            && request["jsonrpc"] == "2.0" && request["method"] == "tools/call"
+            && (request["id"].is_string() || request["id"].as_i64().is_some())
+            && request["params"].is_object() && request["params"]["arguments"].is_object()
+            && request["params"]["name"].as_str().is_some_and(|name| {
+                independent_arguments(name, &request["params"]["arguments"]) && self.grants.allowed_tools.contains(name)
+                    && self.grants.read_only_tools.contains(name)
+                    && self.listed_reads.read().is_ok_and(|reads| reads.contains(name))
+            })
+    }
+
+    async fn exchange(&self, mut request: Value) -> Result<Option<Value>> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(Error::Closed);
         }
-        let mut io = self.io.lock().await;
-        wire::write_frame(&mut io.input, request).await?;
-        let Some(id) = request.get("id") else {
-            return Ok(None);
-        };
-        loop {
-            let reply = wire::read_frame(&mut io.output)
-                .await?
-                .ok_or(Error::Closed)?;
-            if reply["jsonrpc"] != "2.0" {
-                return Err(Error::Protocol);
-            }
-            if reply.get("method").is_some() {
-                // No server-initiated sampling, elicitation, roots or hidden tools.
-                if let Some(id) = reply.get("id") {
-                    wire::write_frame(&mut io.input,&json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Runtime gateway does not grant this method"}})).await?;
-                }
-                continue;
-            }
-            if reply.get("id") != Some(id)
-                || reply.get("result").is_some() == reply.get("error").is_some()
+        let rx = if let Some(caller) = request.get("id").cloned() {
+            let id = self.next.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .map_err(|_| Error::Closed)?;
+            let (response, receiver) = oneshot::channel();
             {
-                return Err(Error::Protocol);
+                let mut pending = self.pending.lock().map_err(|_| Error::Io)?;
+                if self.closed.load(Ordering::SeqCst) {
+                    return Err(Error::Closed);
+                }
+                pending.insert(id, Pending { caller, response });
             }
-            return Ok(Some(reply));
+            request["id"] = json!(id);
+            Some(receiver)
+        } else if request["method"] == "notifications/cancelled" {
+            // Upstream ids are private. A completed or unknown call has nothing
+            // to cancel, and a client-supplied id must never cancel another call.
+            let id = self.pending.lock().map_err(|_| Error::Io)?.iter()
+                .find(|(_, call)| call.caller == request["params"]["requestId"]).map(|(id, _)| *id);
+            let Some(id) = id else { return Ok(None) };
+            request["params"]["requestId"] = json!(id);
+            None
+        } else {
+            None
+        };
+        {
+            let mut input = self.input.lock().await;
+            wire::write_frame(&mut *input, &request).await?;
+        }
+        match rx {
+            Some(rx) => rx.await.map_err(|_| Error::Closed)?.map(Some),
+            None => Ok(None),
         }
     }
     async fn dispatch(&self, request: Value) -> Result<Option<Value>> {
-        let channel = self
-            .core
-            .authorize(&self.credentials, &self.grants.name)
-            .await?;
-        let method = request["method"].as_str().ok_or(Error::Invalid)?;
+        let mut read_lane = if self.independent_read(&request) {
+            Some(self.admission.read().await)
+        } else {
+            None
+        };
+        let _exclusive = if read_lane.is_none() || !self.independent_read(&request) {
+            // Initialization or discovery may have changed while waiting in the queue.
+            drop(read_lane.take());
+            Some(self.admission.write().await)
+        } else {
+            None
+        };
+        let channel = self.core.authorize(&self.credentials, &self.grants.name).await?;
+        let method = request["method"].as_str().ok_or(Error::Invalid)?.to_owned();
         let id = request.get("id").cloned();
         if request["jsonrpc"] != "2.0"
             || id
@@ -374,7 +498,7 @@ impl ExternalProxy {
         {
             return Err(Error::Invalid);
         }
-        let empty = match method {
+        let empty = match method.as_str() {
             "resources/list" => Some("resources"),
             "resources/templates/list" => Some("resourceTemplates"),
             "prompts/list" => Some("prompts"),
@@ -384,7 +508,7 @@ impl ExternalProxy {
             return Ok(id.map(|id| json!({"jsonrpc":"2.0","id":id,"result":{key:[]}})));
         }
         if !matches!(
-            method,
+            method.as_str(),
             "initialize"
                 | "notifications/initialized"
                 | "ping"
@@ -396,7 +520,7 @@ impl ExternalProxy {
         }
         if id.is_none()
             && !matches!(
-                method,
+                method.as_str(),
                 "notifications/initialized" | "notifications/cancelled"
             )
         {
@@ -424,7 +548,10 @@ impl ExternalProxy {
                 )
                 .await?
             {
-                Reservation::Replay(reply) => return Ok(Some(reply)),
+                Reservation::Replay(reply) => {
+                    self.core.authorize(&self.credentials, &self.grants.name).await?;
+                    return Ok(Some(reply));
+                }
                 Reservation::Unknown => return Err(Error::Unknown),
                 Reservation::Dispatch => {}
             }
@@ -435,12 +562,24 @@ impl ExternalProxy {
             closed: &self.closed,
             armed: true,
         };
-        let mut reply = tokio::time::timeout(Duration::from_secs(300), self.exchange(&request))
+        if method == "initialize" {
+            self.readiness.store(STARTING, Ordering::Release);
+            self.listed_reads.write().map_err(|_| Error::Io)?.clear();
+        }
+        let mut reply = tokio::time::timeout(Duration::from_secs(300), self.exchange(request))
             .await
             .map_err(|_| Error::Unknown)??;
         self.core
             .authorize(&self.credentials, &self.grants.name)
             .await?;
+        if method == "initialize" && reply.as_ref().is_some_and(|reply| reply["result"]["protocolVersion"].is_string()
+            && reply["result"]["serverInfo"]["name"] == "codebase-memory-mcp"
+            && reply["result"]["serverInfo"]["version"] == "0.10.8") {
+            self.readiness.store(INITIALIZED, Ordering::Release);
+        }
+        if method == "notifications/initialized" && self.readiness.load(Ordering::Acquire) == INITIALIZED {
+            self.readiness.store(READY, Ordering::Release);
+        }
         if method == "tools/list" {
             let tools = reply
                 .as_mut()
@@ -464,6 +603,7 @@ impl ExternalProxy {
                     t["_meta"]["anthropic/alwaysLoad"] = json!(true);
                 }
             }
+            *self.listed_reads.write().map_err(|_| Error::Io)? = names.into_iter().filter(|name| known_read(name)).collect();
         }
         if method == "tools/call" {
             self.core
@@ -485,6 +625,10 @@ impl ExternalProxy {
             m.abort();
             let _ = m.await;
         }
+        if let Some(reader) = self.reader.take() {
+            reader.abort();
+            let _ = reader.await;
+        }
         if let Some(p) = self.process.take() {
             p.await.map_err(|_| Error::Io)??
         }
@@ -505,6 +649,17 @@ impl Drop for ExchangeGuard<'_> {
     }
 }
 impl Handler for ExternalProxy {
+    fn independent(&self, request: &Value) -> bool {
+        self.independent_read(request)
+    }
+
+    fn authorize_independent_reply<'a>(&'a self, _request: &'a Value) -> FutureResult<'a, ()> {
+        Box::pin(async move {
+            self.core.authorize(&self.credentials, &self.grants.name).await?;
+            Ok(())
+        })
+    }
+
     fn handle<'a>(&'a self, request: Value) -> FutureResult<'a, Option<Value>> {
         Box::pin(async move {
             let id = request.get("id").cloned();
@@ -518,6 +673,9 @@ impl Handler for ExternalProxy {
 impl Drop for ExternalProxy {
     fn drop(&mut self) {
         let _ = self.stop.send(true);
+        if let Some(reader) = self.reader.take() {
+            reader.abort();
+        }
         if let Some(m) = self.monitor.take() {
             m.abort()
         }

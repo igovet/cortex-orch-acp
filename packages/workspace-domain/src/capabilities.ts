@@ -21,7 +21,7 @@ export const MACHINE_COMMANDS: readonly WorkspaceCommand["type"][] = [
 ];
 
 /** Surfaces that are not one command. */
-export const FEATURES = { pickFolder: "workspace.pick_folder", searchFolders: "workspace.search_folders", terminal: "workspace.terminal", voice: "workspace.voice", attachments: "workspace.attachments", workerMessages: "workspace.worker_messages", workerAttachments: "workspace.worker_attachments", taskWorktrees: "workspace.task_worktrees", taskRoute: "workspace.task_route", editFiles: "workspace.edit_files", remoteAccess: "workspace.remote_access" } as const;
+export const FEATURES = { projectRelease: "workspace.project_release", releaseQualification: "workspace.release_qualification", pickFolder: "workspace.pick_folder", searchFolders: "workspace.search_folders", terminal: "workspace.terminal", voice: "workspace.voice", attachments: "workspace.attachments", resultQa: "workspace.result_qa", workerMessages: "workspace.worker_messages", workerAttachments: "workspace.worker_attachments", taskWorktrees: "workspace.task_worktrees", taskRoute: "workspace.task_route", editFiles: "workspace.edit_files", remoteAccess: "workspace.remote_access" } as const;
 
 export const noCapabilities = (): PortCapabilities => ({ everything: false, operations: [] });
 export const hasCapability = (capabilities: PortCapabilities, capability: string) => capabilities.everything || capabilities.operations.includes(capability);

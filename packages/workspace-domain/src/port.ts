@@ -17,7 +17,7 @@ export type ProjectSlice = { project: Project; tasks: Task[]; sessions: TaskSess
  * no task yet is at version "0" too, so the version alone never tells the two apart. */
 export type ProjectionUpdate = { kind: "projection"; version: string; standIn?: true } & ({ scope: "workspace"; state: WorkspaceState } | { scope: "project"; slice: ProjectSlice });
 /** What the owner decided about a task. The runtime knows nothing of these, so they come from the machine and sit over its facts. */
-export type TaskOverlay = Partial<Pick<Task, "title" | "titleState" | "acceptance" | "reviewActions" | "integrationFacts" | "closedAs" | "doneAt" | "archive" | "archiveHold" | "targetBranch" | "sprintId" | "dependencies" | "integration" | "notVerifiedByCortex" | "purgeBlocker" | "work" | "checkout" | "settings" | "result" | "conflict" | "merge" | "resolvedBy" | "writeDenials" | "spend" | "reworkAvailable" | "reworkUnavailableReason" | "reworkWarnings" | "reworkVersion" | "reworkOwnerEpoch" | "reworkExecutionId" | "sprintRoute">> & {
+export type TaskOverlay = Partial<Pick<Task, "title" | "titleState" | "projectReleaseQualification" | "releaseQualification" | "acceptance" | "reviewActions" | "integrationFacts" | "closedAs" | "doneAt" | "archive" | "archiveHold" | "targetBranch" | "sprintId" | "dependencies" | "integration" | "notVerifiedByCortex" | "purgeBlocker" | "work" | "checkout" | "settings" | "result" | "conflict" | "merge" | "resolvedBy" | "writeDenials" | "spend" | "reworkAvailable" | "resultReworkAvailable" | "reworkUnavailableReason" | "reworkWarnings" | "reworkVersion" | "reworkOwnerEpoch" | "reworkExecutionId" | "sprintRoute" | "workerPlan">> & {
   status?: "ready_to_merge" | "done"; automaticReady?: boolean; planning?: boolean; purged?: boolean; retiredPlanner?: boolean;
   /** Latest coordinator attempt clock and reported usage, read with task facts. */
   coordinatorMetrics?: Pick<TaskSession["coordinator"], "elapsedMs" | "runningSince" | "usage">;
@@ -205,11 +205,19 @@ export interface WorkspacePort {
    * `ask` answers the entry it started or the refusal; `poll` reads one entry again, null when it could not be read.
    */
   sideChat?: SideChatPort;
+  resultQa?: ResultQaPort;
+  projectRelease?: import("./project-release").ProjectReleasePort;
 }
 
 export type SideChatEntry = {
   id: string; question: string; at: number; state: "running" | "done" | "failed" | "interrupted"; answer?: string; reason?: string;
   route?: { engine?: string; model?: string; effort?: string | null; fileAccess?: "read_tools" | "context_only" };
+};
+export type ResultBinding = { taskId: string; sourceVersion: string; digest: string };
+export type ResultQaPort = {
+  history(binding: ResultBinding): Promise<SideChatEntry[]>;
+  ask(request: ResultBinding & { question: string; requestId: string }): ReturnType<SideChatPort["ask"]>;
+  poll(binding: ResultBinding, entryId: string): Promise<SideChatEntry | null>;
 };
 export type SideChatAsk = { taskId: string; question: string; model?: string; effort?: string };
 export type SideChatPort = {

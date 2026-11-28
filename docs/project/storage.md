@@ -3,7 +3,15 @@
 ## Where the database lives and how it moves
 
 Each logical project has one live SQLite database per channel. Linked worktrees
-resolve to the same main project root. By default release uses
+resolve to the same main project root for storage only. In Workspace, a
+registration still identifies its exact canonical checkout. Drafts, execution
+bindings and review actions are scoped to that registration; sharing history
+storage does not let a sibling checkout open or change its tasks. New tasks in a
+linked checkout retain its exact path and a verified store binding in an
+additive format-12 table. An unavailable checkout does not invalidate the main
+checkout's history or move the linked tasks. Older builds that only understand
+main-root task records refuse such a populated store rather than retargeting
+its tasks. By default release uses
 `$XDG_STATE_HOME/cortex/projects/<key>/.cortex/cortex.sqlite3`, with
 `~/.local/state` as the default XDG state root. Workspace Dev uses
 `$XDG_STATE_HOME/cortex-workspace-dev/state/cortex/projects/<key>/.cortex-dev/cortex.sqlite3`
@@ -20,6 +28,11 @@ task history. The same project directories can also hold channel ownership
 files. Published Markdown, drafts, and the newest-first `pipeline.md` live in
 the home store beside its live index. Back up the channel's projects directory
 as well as the checkout. A checkout archive alone does not preserve task history.
+
+The Workspace service keeps sidebar read status in its own private,
+channel-local machine state under `sidebar/seen.sqlite3`. This database is
+separate from the project stores; it does not change their storage format or
+install locks. Back up this machine state separately to preserve read marks.
 
 | Open mode | Existing layout | Writes on open |
 | --- | --- | --- |

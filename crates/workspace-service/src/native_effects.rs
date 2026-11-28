@@ -48,6 +48,11 @@ pub(super) struct Output {
     pub stderr: Vec<u8>,
     test_fast_failures: String,
 }
+impl Output {
+    pub(super) fn test_fast_failure_lines(&self) -> impl Iterator<Item = &str> {
+        self.test_fast_failures.lines()
+    }
+}
 /// How long a finished command's output may take to reach its end.
 const DRAIN: Duration = Duration::from_secs(30);
 async fn drain(
@@ -124,7 +129,7 @@ async fn capture(
 }
 /// `capture` keeping at most `limit` bytes of each stream (the rest is drained and
 /// the output marked truncated, so incomplete).
-async fn capture_limited(
+pub(super) async fn capture_limited(
     mut cmd: Command,
     deadline: Duration,
     mut cancel: tokio::sync::watch::Receiver<bool>,
@@ -820,6 +825,27 @@ pub(super) async fn observe_digest(root: PathBuf) -> CoreResult<String> {
         .await?
         .digest)
 }
+/// A fresh, complete digest for a result-bound owner action.
+pub(super) async fn observe_result_checkout(root: PathBuf) -> CoreResult<(String, Option<String>)> {
+    let observed = observe_checkout(root, 0, ManifestMode::None, false).await?;
+    if observed.flags.incomplete || observed.flags.cap_reached || observed.flags.metadata_only {
+        return Err(CoreError::Refused("stale_result"));
+    }
+    Ok((observed.digest, observed.head))
+}
+
+/// Source file bytes from the same complete observation as the release digest.
+/// Ignored files and credentials outside the checkout are not build inputs.
+pub(super) async fn observe_release_inputs(
+    root: PathBuf,
+) -> CoreResult<(String, std::collections::BTreeMap<String, String>)> {
+    let observed = observe_checkout(root, 0, ManifestMode::Review, false).await?;
+    if observed.flags.incomplete || observed.flags.cap_reached || observed.flags.metadata_only {
+        return Err(CoreError::Refused("release_source_unavailable"));
+    }
+    Ok((observed.digest, observed.raw_manifest))
+}
+
 /// Observation plus the per-file manifest of the same pass, for change attribution.
 /// The manifest is `None` when the observation is incomplete or stands in by metadata
 /// only anywhere: a changed-file list built from it could not be trusted.

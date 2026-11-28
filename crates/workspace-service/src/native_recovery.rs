@@ -1264,6 +1264,13 @@ fn recover_task_tx(
         {
             w["continuation_required"] = json!(true);
             w["reason"] = json!("native_session_lost");
+            if w["kind"] == "external_job" {
+                // The producer may still be running, but the exact worker that
+                // asked to be resumed is gone. Preserve its observation for
+                // recovery and retire this delivery without signalling the job.
+                w["status"] = json!("orphaned");
+                w["next_probe_ms"] = Value::Null;
+            }
             waits::change_tx(db, &mut w)?;
         }
     }
@@ -1621,6 +1628,7 @@ impl Runtime {
             .await
             .map_err(|_| CoreError::Refused("native_host_closed"))??;
         let workspace_state = self.host.workspace_state.clone();
+        let checkout_root = self.host.root.clone();
         let (tasks, failures) = self
             .host
             .executor
@@ -1637,10 +1645,11 @@ impl Runtime {
                     AND e.type IN ('TASK_CREATED','NATIVE_TASK_ADOPTED')
                     AND json_extract(e.payload_json,'$.execution_host')='rust')
                 FROM runtime_tasks t JOIN task_owners o USING(task_id)
-                WHERE t.state NOT IN ('COMPLETED','CANCELLED','FAILED')
+                JOIN tasks base ON base.id=t.task_id
+                WHERE t.state NOT IN ('COMPLETED','CANCELLED','FAILED') AND base.project_root=?
                 ORDER BY t.rowid",
                     )?
-                    .query_map([], |r| {
+                    .query_map([checkout_root.to_str()], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,

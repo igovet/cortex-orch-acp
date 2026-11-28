@@ -21,6 +21,9 @@
 //! `side-chat.lock`), kept across restarts and never shown in the task
 //! conversation. Side-chat runs have their own limit, separate from title and
 //! draft jobs.
+mod result_qa;
+pub(crate) use result_qa::{ResultWitness, snapshot as result_snapshot, verify_promotion};
+
 use super::{context, git::Git, native::*, settings, short_text};
 use cortex_core::OpenMode;
 use rusqlite::OptionalExtension;
@@ -58,7 +61,7 @@ pub(super) const MAX_CONTEXT: usize = 40_000;
 
 /// Whether `p` is one of this module's `product.task` actions.
 pub(super) fn handles(p: &Value) -> bool {
-    matches!(
+    result_qa::handles(p) || matches!(
         p["action"].as_str(),
         Some("side_question" | "side_chat_poll" | "side_chat_history" | "side_chat_clear")
     )
@@ -146,10 +149,14 @@ fn choose(
     config: &crate::Config,
     root: &Path,
     settings: &Value,
+    result_only: bool,
 ) -> std::result::Result<Chosen, &'static str> {
     #[cfg(test)]
     if let Some(chosen) = tests::injected(root, settings) {
-        return chosen;
+        return chosen.map(|mut chosen| {
+            if result_only { chosen.route["fileAccess"] = json!("context_only"); }
+            chosen
+        });
     }
     let environment = super::config_read::environment(config).map_err(|_| "no_settings")?;
     let directory = context::directory(root).map_err(|_| "no_project_store")?;
@@ -159,7 +166,7 @@ fn choose(
     let launch = selected
         .session_launch(root)
         .map_err(|_| "engine_unavailable")?;
-    let files = crate::short_text_engine::side_chat_reads_files(launch.engine);
+    let files = !result_only && crate::short_text_engine::side_chat_reads_files(launch.engine);
     let (model, parameters) = (selected.model().to_owned(), selected.parameters.clone());
     Ok(Chosen {
         route: json!({"engine":selected.engine(),"model":model,
@@ -170,6 +177,11 @@ fn choose(
                 .enable_all()
                 .build()
                 .map_err(|_| "engine_unavailable")?;
+            if result_only {
+                return runtime.block_on(crate::short_text_engine::result_answer(
+                    launch, &model, &parameters, system, prompt, budget,
+                ));
+            }
             runtime.block_on(crate::short_text_engine::side_answer(
                 launch,
                 &model,
@@ -597,6 +609,9 @@ pub(super) async fn run(
 ) -> Result<Value> {
     object_params(p)?;
     let task = short_text::task_id(p)?.to_owned();
+    if result_qa::handles(p) {
+        return result_qa::run(root, project, state, &task, p, config).await;
+    }
     match p["action"].as_str().unwrap_or("") {
         "side_chat_history" => Ok(json!({"entries":history(state, project, &task)?})),
         "side_chat_poll" => {
@@ -635,7 +650,7 @@ pub(super) async fn run(
             if let Some(effort) = effort {
                 route_settings["effort"] = json!(effort);
             }
-            let chosen = choose(config, root, &route_settings).map_err(|reason| {
+            let chosen = choose(config, root, &route_settings, false).map_err(|reason| {
                 short_text::log(state, "side_chat_refused", json!({"outcome":reason}));
                 refuse(
                     "side_chat_no_route",

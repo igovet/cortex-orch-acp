@@ -4,6 +4,12 @@ use std::collections::BTreeSet;
 pub const APPLICATION_ID: i64 = 1129467218;
 pub const FORMAT: i64 = 12;
 pub const SQL: &str = include_str!("schema.sql");
+// A native task may have a verified linked checkout as its project_root.
+// This is store membership, not Workspace registration or actor authority.
+const CHECKOUT_ROOTS: &str = "CREATE TABLE IF NOT EXISTS workspace_checkout_roots (
+ checkout_root TEXT PRIMARY KEY NOT NULL,
+ logical_root TEXT NOT NULL CHECK(checkout_root <> logical_root)
+);";
 /// Read-path indexes of format 12, created by `install` after every column they cover exists (a
 /// format-11 `host_transcript` gains `message_id` only there). They are additive: each initializing
 /// open creates a missing one inside its install transaction, so an existing store gains it on its next
@@ -146,7 +152,8 @@ pub fn validate_project(db: &Connection, root: &str) -> CoreResult<()> {
 
 /// Validate path binding and tell the opener if the project already has tasks.
 pub(super) fn validate_project_has_tasks(db: &Connection, root: &str) -> CoreResult<bool> {
-    if !tables(db)?.contains("tasks") {
+    let tables = tables(db)?;
+    if !tables.contains("tasks") {
         return Ok(false);
     }
     let bounds: (Option<String>, Option<String>) = db.query_row(
@@ -155,7 +162,22 @@ pub(super) fn validate_project_has_tasks(db: &Connection, root: &str) -> CoreRes
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     if bounds.0.iter().chain(bounds.1.iter()).any(|s| s != root) {
-        return refuse("project_storage_mismatch");
+        if !tables.contains("workspace_checkout_roots") {
+            return refuse("project_storage_mismatch");
+        }
+        // Validate every distinct non-main root, not only the min/max. Retained
+        // roots need not still exist: opening another checkout must not move or
+        // erase work from a checkout that is temporarily unavailable.
+        let foreign: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM (SELECT DISTINCT project_root FROM tasks) t
+             LEFT JOIN workspace_checkout_roots c ON c.checkout_root=t.project_root
+             WHERE t.project_root<>?1 AND c.logical_root IS NOT ?1)",
+            [root],
+            |r| r.get(0),
+        )?;
+        if foreign {
+            return refuse("project_storage_mismatch");
+        }
     }
     Ok(bounds.0.is_some())
 }
@@ -183,6 +205,7 @@ pub fn install(db: &Connection) -> CoreResult<()> {
     }
     db.execute_batch(SQL)?;
     super::open_commands::install(db)?;
+    db.execute_batch(CHECKOUT_ROOTS)?;
     db.execute_batch(crate::workspace::worktrees::SCHEMA)?;
     db.execute_batch(crate::workspace::worktrees::assignments::SCHEMA)?;
     db.execute_batch(super::owner_file_leases::SCHEMA)?;

@@ -60,7 +60,7 @@ fn files(
     scoped: bool,
     missing: &[String],
 ) -> Vec<Value> {
-    let binding = if scoped && root != store.key().root() {
+    let binding = if scoped && root != store.key().checkout_root() {
         match crate::native_project::checkout_binding(store, i) {
             Ok(Some(b)) => Some(b),
             _ => return Vec::new(),

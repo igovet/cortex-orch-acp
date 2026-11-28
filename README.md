@@ -24,13 +24,25 @@ In Workspace, open [Board](docs/cortex-workspace/SCREENS.md#conversation-adoptio
 
 In Workspace, use **⋯** on a task to open its [task actions](docs/cortex-workspace/SCREENS.md#task-actions). On desktop, right-click a sidebar row, list row, board card or dashboard task row to open the same menu.
 
+Workspace copies IDs, paths, Markdown messages and fenced code as plain text.
+If the clipboard cannot accept the value, Workspace shows the exact text for
+manual copying.
+
 Use **⋯** beside a sprint in either sidebar view to close or delete it. The confirmation names the project and sprint.
 
+On Android and narrow Workspace windows, use the menu button or [swipe right to open the sidebar](docs/cortex-workspace/local-task-execution.md#opening-the-sidebar-on-narrow-screens). Scrollable tables and panning surfaces such as the sprint graph take priority.
+
 The Workspace sidebar shows completed sprint members out of the saved total.
+[Sidebar read status](docs/cortex-workspace/local-task-execution.md#sidebar-read-status) follows the Workspace machine: opening an update on desktop clears it on a connected phone, and vice versa.
 The row's tooltip and accessible name give the breakdown by status.
 
 Workspace applies confirmed streaming conversation updates to the matching
 execution as their history arrives. See [Workspace performance](docs/cortex-workspace/performance.md#board-update-latency-fake-transport-baseline).
+
+In Workspace Conversation, you can ask a text question about an eligible
+current result without reopening the work. Use **Request changes…** to send
+work back to the coordinator. Questions and answers stay with the result
+version they discuss. [Questions about results](docs/cortex-workspace/local-task-execution.md#questions-about-results).
 
 In a Workspace task, **Side chat** (or Ctrl+Shift+J) opens a floating window for your own questions about the task. It knows the task (description, state, reports, recent messages, its diff and its files through read-only tools) but never enters the task's conversation, never reaches its coordinator and never changes the task. Drag it by its header, resize it from its corner, collapse it with Esc to a pill or close it; on a phone it is a bottom sheet. It starts on the task's model and effort, and you can pick another for the chat only. Its history is kept per task in the machine's private state. See [task side chat](docs/features/side-chat/index.md).
 
@@ -58,11 +70,11 @@ decisions do not carry over. Restore archived tasks first. See
 
 In Workspace, you can add a comment to a route choice without changing the selected route. Explicit refusals still apply. See [routing and consent](docs/project/native-incoming-acp.md#native-routing-and-retained-consent).
 
-Choose English, Russian, or Automatic for coordinator responses. Internal work stays in English; the coordinator is guided to keep replies, questions and final results in your language even when tool output is English.
+Choose English, Russian, or Automatic for coordinator chat. The next turn uses the current selection for replies, questions, result clarifications and final results. Automatic follows the original request. Workers write their own communication in English. Exact commands, paths, identifiers and quotations are preserved.
 
 Coordinator and worker questions mark one suggested answer without selecting it for you. Workspace shows “Recommended” (or “Рекомендую” in a Russian UI); questions the runtime itself asks with fixed answers mark the safe default the same way, and plain ACP clients see “ (Recommended)” or “ (рекомендую)” after that option’s label; you can still choose another option or write your own answer for normal questions. See [questions and answers](docs/features/steering-and-questions/index.md).
 
-Workspace result checks list recorded skips with their reasons, including checks that required authorization and did not run.
+Workspace result checks list recorded skips with their reasons, including checks that required authorization and did not run. For Git projects, the read-only source check used by **Accept** uses private scratch under `TMPDIR` when set, so it does not require write access to `/tmp` itself.
 
 For MCP result submissions, unknown fields such as `artifacts` are rejected with the offending field path. Copy `tool_call_ref` exactly from the completed command response. See [Markdown reports](docs/features/markdown-reports/index.md#result-submission-arguments).
 
@@ -121,6 +133,7 @@ External MCP servers can be machine-wide or per project: Settings > MCP servers 
 Cortex tool discovery lists only Cortex tools. For external MCP, use the exact
 tool name and description advertised by the engine for the current session;
 if a code index is not offered, use the available project reads instead.
+Independent graph and code searches, symbol snippets and fresh path traces can overlap on a configured codebase-memory server after discovery.
 For file changes that require read coverage, use direct reads or inline batch
 pages; [deferred batch reads](docs/features/tool-discovery-and-read-batch/index.md#bounds-and-delivery)
 do not count toward coverage. A line longer than 2000 characters is read in
@@ -547,7 +560,7 @@ Workspace can also be reached from an Android phone. Remote access is off by def
 it on in Settings, Remote access, the desktop service pairs a phone with a single-use link (QR code, 5
 minutes, explicit Allow on the computer) and then serves it only through a closed allowlist of requests.
 The Android app (`apps/cortex-workspace-android`) is the same interface in a phone shell: it has no local
-machine, shows Code read-only and has no terminal. `./scripts/build-local.sh [desktop|apk|all]` builds the
+machine, shows Code read-only and has no terminal. Its startup logo stays centered while the phone reads its saved machines and connects to the selected workspace. `./scripts/build-local.sh [desktop|apk|all]` builds the
 desktop package and the APK (`scripts/build-android-apk.sh`, which needs the Android SDK, an NDK and JDK
 17); a self-hosted relay stack is in `deploy/relay/`. This is built and checked by no-paid automated tests
 only: nothing is verified on a physical Android device, through a relay or with a real phone paired to a
@@ -674,7 +687,7 @@ unchanged exact target and source; neither an absent source nor a recorded succe
 Standalone worker history now reads attempt identities, status, selected tool/edit/command activity,
 guidance delivery and confirmed route chains in Rust, including bounded two-position continuation.
 Coordinator detail history also reads retained messages, plans and
-selected tool activity natively, with session-bound high-watermark cursors, original byte budgets and confirmed route labels. Current source-bound verification now also reads natively in plain folders and Git checkouts using the exact legacy manifest/digest format, including drift and unavailable-source refusals. Git file selection uses a fixed sandboxed read-only command, with the legacy whole-tree fallback when unavailable; listed-walk fixtures are separate from positive sandbox qualification. Receipt-derived failed/passed rerun targets, potentially authorized pass receipts, claimed failed-check withdrawals, alternate timestamp forms, unsupported coordinator display shapes, large or malformed evidence and unmaterialized legacy worktree options still use the retained Python provider. This remains a partial migration; native reads do not accept unverified work.
+selected tool activity natively, with session-bound high-watermark cursors, original byte budgets and confirmed route labels. Current source-bound verification now also reads natively in plain folders and Git checkouts using the exact legacy manifest/digest format, including drift and unavailable-source refusals. Git file selection uses a fixed read-only Landlock command in ordinary checkouts and linked worktrees. It includes tracked files and non-ignored untracked files, so ignored build output does not consume the bounded fallback scan's entry budget. See [local source verification](docs/cortex-workspace/local-task-execution.md). Receipt-derived failed/passed rerun targets, potentially authorized pass receipts, claimed failed-check withdrawals, alternate timestamp forms, unsupported coordinator display shapes, large or malformed evidence and unmaterialized legacy worktree options still use the retained Python provider. This remains a partial migration; native reads do not accept unverified work.
 
 Workspace checks native updates separately for each open project. Local commits wake that project's reader, and Linux home stores can also wake it on WAL activity from another process, including a separate ACP agent. Bursts share a trailing read, and each reader keeps its 250 ms fallback. See [native desktop reads](docs/cortex-workspace/consistency-and-recovery.md#native-desktop-reads).
 
@@ -717,10 +730,15 @@ for merge confirmation keeps its owner-action highlight. Result cards separate h
 paragraphs, quotes and code, and omit empty outcome counters. On the local desktop,
 video and subtitle file links offer **Open in default app** without leaving the result.
 A relative link can wait for the task’s checkout in the popup and offers **Retry** if the path cannot be confirmed. If the handoff fails, the popup shows why and lets you copy the path or try opening it again.
+Drag from a link label or path to select it and copy it as plain text. On touch screens, press and hold the link to select it; when the browser cannot start selection on a link, Workspace offers **Copy link text**.
 See [Result links](docs/cortex-workspace/local-task-execution.md#result-links).
 Plain project folders support tasks and result acceptance without Git: a folder in no repository is observed by walking it (same hashing, exclusions and bounds as a repository; nothing is ignored), so baseline, review change lists, verification and completion work there, while a repository Git cannot read still stops the task with a stop question naming that cause. Opening plain folders and reading files or snapshots does not require an installed Git executable. Git initialization is explicit and requires Git;
-local Commit, squash merge and task closure need no remote. Local-only repositories omit network controls and push/PR wording; generated commit messages are English independently of conversation language. Task actions open the actual checkout in the detected editor, with a visible reason when unavailable. Worktree settings allow writable external `.cortex/worktrees` folders, retain refused drafts with a persistent reason, and never move existing checkouts. Diagnostics list each failing check and its recovery steps, including in Copy report. Accept binds the reviewed runtime-evidence version while displaying its result number; late progress/transcript updates do not invalidate unchanged work. Refused or unconfirmed acceptance stays beside the result with a Refresh action, even after its toast closes;
-withdrawn probes do not count as failed worker checks. The first result refusal for unmet checks names their receipts, open reasons and available next steps. If a rerun is unsafe, a worker can submit a recorded failure with a concrete blocker and identify unfinished work; the original check evidence stays visible. Check programs are probed in the real verification
+local Commit, squash merge and task closure need no remote. Local-only repositories omit network controls and push/PR wording; generated commit messages are English independently of conversation language. Task actions open the actual checkout in the detected editor, with a visible reason when unavailable. Worktree settings allow writable external `.cortex/worktrees` folders, retain refused drafts with a persistent reason, and never move existing checkouts. Diagnostics list each failing check and its recovery steps, including in Copy report. Accept binds the reviewed runtime-evidence version while displaying its result number; late progress/transcript updates do not invalidate unchanged work. Refused or unconfirmed acceptance stays beside the result with a **Refresh result** action, even after its toast closes. Refresh result rereads that project's review state and keeps the confirmed sidebar on screen.
+Independent reviewers can check which files from their review packet still need
+reading, including files that changed after the packet was prepared. The
+review submission binds its own fresh evidence.
+
+Withdrawn probes do not count as failed worker checks. The first result refusal for unmet checks names their receipts, open reasons and available next steps. If a rerun is unsafe, a worker can submit a recorded failure with a concrete blocker and identify unfinished work; the original check evidence stays visible. Check programs are probed in the real verification
 environment before accepting a plan, a bare name on the same search path worker commands use (project tool
 folders, then the owner's tool search path: the `PATH` read once from the owner's login shell plus folders
 added under Diagnostics, Tool search path, then the existing usual per-user tool folders it lacks such as
@@ -1195,7 +1213,7 @@ legacy project-local store. To remove a home store, list it with
 
 ## Cortex Workspace desktop (in development)
 
-**Active work** filters the sidebar’s project and sprint tree to ongoing tasks and outstanding actions. Both views share the project sort order, expansion controls and action menus. See [Sidebar views](docs/cortex-workspace/SCREENS.md#sidebar-views).
+**Active work** filters the sidebar’s project and sprint tree to ongoing tasks and outstanding actions, including every task counted by the project’s **Needs you** badge. Both views share the project sort order, expansion controls and action menus. See [Sidebar views](docs/cortex-workspace/SCREENS.md#sidebar-views).
 
 Local desktop [Code](docs/cortex-workspace/ide-and-git.md#code-editing-and-write-leases)
 opens read-only until you select **Edit**. Saves require a file lease and a
@@ -1388,11 +1406,17 @@ read project files see these project skills listed and read them with Cortex MCP
 
 ## Development
 
+Workspace offers **Release verification** on machines configured to run the
+desktop package checks. The result shows gate outcomes bound to the source
+digest and the exact archive. The owner CLI also reports recorded failed stages
+and exit codes. See
+[desktop package qualification](docs/project/verification.md#in-app-desktop-package-qualification).
+
 Contributing to Cortex itself — running the test suite, the isolated dev
 Paseo environment, and live qualification — is covered separately from this
 end-user install guide:
 
-- [Verification](docs/project/verification.md) — release-readiness checks
+- [Verification](docs/project/verification.md) — release-readiness checks and [project release discovery](docs/project/verification.md#discovering-project-release-checks)
 - [Automated test matrix](docs/project/test-matrix.md) — commands and CI
 - [Isolated dev Paseo environment](docs/project/dev-environment.md) — a
   separate `~/.paseo-dev` daemon and disposable project for plugin
@@ -1454,7 +1478,7 @@ card](docs/cortex-workspace/SCREENS.md#owner-action-card).
 
 [MIT](LICENSE)
 
-Codex and Claude discover Cortex tools through `tools_discover`. Long supervised commands return a reference for `command_status`, allowing independent reads while the command runs. See [tool discovery and command status](docs/features/tool-discovery-and-read-batch/index.md).
+Codex and Claude discover Cortex tools through `tools_discover`. Engines can issue separate independent read calls in the same turn or group eligible Cortex reads in `read_batch`. Workers can hand a long foreground command back to the runtime and resume with its terminal receipt. Its reference also supports a status read while other work continues. With project read access, workers can also wait for an existing external job's status file in their checkout. Cortex observes the producer's status and resumes the worker when the wait ends. See [tool discovery and waits](docs/features/tool-discovery-and-read-batch/index.md).
 
 Workspace restores unsent conversation text on the same device when the same
 conversation reopens. A confirmed send clears the submitted version. During a

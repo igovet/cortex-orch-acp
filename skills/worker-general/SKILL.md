@@ -22,13 +22,13 @@ the assigned scope and tools.
 
 ## Communication
 
-Write everything another worker or the coordinator reads in English: reports and
-their headings, tool arguments, summaries and final responses. Progress, findings
-and reasoning belong in those reports and tool arguments, not in interim prose. The owner's language
-(the runtime's per-turn directive) and the original user message do not change
-that. The one exception is a question to the owner: its question text and option
-labels use the turn's `user_question_language`. Preserve exact source quotations
-and the language requested for project artifacts.
+Write all worker-authored communication in English, including visible analysis,
+progress, findings, review comments, reports and their headings, summaries, final
+responses, and natural-language tool inputs. Write question text, topics, option
+labels and details in English. The owner's language, earlier messages and
+continuation data never change this rule. Keep exact source quotations, identifiers,
+paths, commands and other data verbatim. Use the required language for project artifacts.
+Progress, findings and reasoning belong in reports and tool arguments.
 Host-injected inactivity nudges are an accepted exception: they are host messages,
 not worker-authored progress, and do not count as worker text between tool calls.
 Do not reply to one, acknowledge it, or imitate its phrasing; continue the next
@@ -97,6 +97,12 @@ Outside Auto a confined command can see a private /var/tmp. Check the live chann
 for an authorized host reader before reporting a missing host file.
 Follow live schemas; a writing role's path reservation covers project paths, not arbitrary external access.
 Never remount, relocate evidence or rerun a permission refusal by another route.
+Run builds, package checks and other long jobs in the foreground of the runtime's
+command tool. Select supervised waiting when the route offers it. If the tool
+returns a running command, wait on that exact command through the runtime.
+Use its terminal receipt for the result. Avoid backgrounding the job and starting
+new shell commands to poll a log, PID or completion file. When the assignment
+is to monitor a previously started external job, keep its original identity.
 
 For host history, distinguish a host session UUID from a local Cortex report.
 Discover actual installed help, storage or export mechanisms read-only before

@@ -1,3 +1,4 @@
+import { CopyButton } from "./message-copy";
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { matchesProfile, missingSections, PROFILE_SECTION_LABELS, PROFILE_SECTIONS, projectsWithRouting, routingSource, sessionsOf, type Profile } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
@@ -67,19 +68,18 @@ export function Files() {
     { t: "connections.json", d: "Registered engine accounts.", rev: null }, { t: "routing-profiles.json", d: "Saved profiles.", rev: null },
   ]), []);
   const envs = createMemo<[string, string, string][]>(prev => share(prev, [["Engine updates", "CORTEX_ENGINE_UPDATE", f().env.engineUpdate ?? "on"], ["Engine version following", "CORTEX_ENGINE_FOLLOW", f().env.engineFollow ?? "on"], ["OpenCode executable", "CORTEX_OPENCODE_BINARY", f().env.opencodeBinary]].filter(([, , v]) => v) as [string, string, string][]), []);
-  const copy = (value: string) => { void navigator.clipboard?.writeText(value).catch(() => undefined); };
   const preserved = () => [...f().preservedRouting, ...f().preservedDefaults, ...c().surfaces.user_defaults.preserved];
   return <Shell section="routing" wide back={{ to: orchTo(m().id, "routing"), label: "Routing" }} title="Files and sources" lead={ws.t("filesLead")}>
     <SetH title="Routing sources"><span class="cap faint ws-w400">First existing file wins. Files never merge.</span></SetH>
     <div class="surface"><div class="gt">
       <div class="gr oyrow th"><span>Source</span><span>Path</span><span>Exists</span><span>Valid</span><span>Revision</span><span></span></div>
-      <For each={sources()}>{s => <div class="gr oyrow"><span class="trunc"><span class="w500">{s.t}</span><Show when={s.sub}><span class="sub trunc">{s.sub}</span></Show></span><span class="cap trunc">{s.label}<Show when={s.path}>{p => <button type="button" class="lnk ws-ml4" aria-label={`Copy file location: ${s.t}`} onClick={() => copy(p())}>Copy file location</button>}</Show></span><span class="cap">{s.exists ? "Yes" : "No"}</span><span class="cap">{s.exists ? (s.on && f().invalidRouting ? <span class="st-bad">Invalid</span> : "Yes") : ""}</span><span class="cap tnum muted">{s.rev === null ? "" : `rev ${s.rev}`}</span><span class="cap st-ok">{s.on ? "In use" : ""}</span></div>}</For>
+      <For each={sources()}>{s => <div class="gr oyrow"><span class="trunc"><span class="w500">{s.t}</span><Show when={s.sub}><span class="sub trunc">{s.sub}</span></Show></span><span class="cap trunc">{s.label}<Show when={s.path}>{p => <CopyButton class="lnk ws-ml4" ariaLabel={`Copy file location: ${s.t}`} label="Copy file location" text={p} />}</Show></span><span class="cap">{s.exists ? "Yes" : "No"}</span><span class="cap">{s.exists ? (s.on && f().invalidRouting ? <span class="st-bad">Invalid</span> : "Yes") : ""}</span><span class="cap tnum muted">{s.rev === null ? "" : `rev ${s.rev}`}</span><span class="cap st-ok">{s.on ? "In use" : ""}</span></div>}</For>
     </div></div>
     <SetH title="Other files" />
     <div class="surface"><For each={others()}>{o => <Srow t={<span class="mono">{o.t}</span>} d={o.d}><Show when={o.rev !== null}><span class="cap tnum muted">rev {o.rev}</span></Show></Srow>}</For>
       <Srow t={<span class="mono">ssh-askpass.json</span>} d="Written by hand, off by default."><span class="cap">{f().askpass ? "On" : "Off"}</span><Lock text="Read-only" /></Srow></div>
     <Show when={preserved().length > 0}><SetH title="Preserved keys" /><div class="surface"><Srow t={<span class="mono">{preserved().join(", ")}</span>} d="Keys this app does not manage. They are kept on save."><Lock text="Read-only" /></Srow></div></Show>
-    <Show when={envs().length > 0}><SetH title="Environment overrides" /><div class="surface"><For each={envs()}>{([label, name, v]) => <Srow t={label}><span class="cap mono">{v}</span><button type="button" class="lnk" aria-label={`Copy variable name: ${label}`} onClick={() => copy(name)}>Copy variable name</button><Lock text="Read-only" /></Srow>}</For></div></Show>
+    <Show when={envs().length > 0}><SetH title="Environment overrides" /><div class="surface"><For each={envs()}>{([label, name, v]) => <Srow t={label}><span class="cap mono">{v}</span><CopyButton class="lnk" ariaLabel={`Copy variable name: ${label}`} label="Copy variable name" text={() => name} /><Lock text="Read-only" /></Srow>}</For></div></Show>
     <div class="note-box plain"><I n="pencil" s={14} /><span>The default preset is applied or reset under <A class="lnk" to={orchTo(m().id, "defaults")}>Defaults</A>.</span></div>
     <SetH title="Model policy migration" />
     <div class="surface">

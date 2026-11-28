@@ -182,7 +182,7 @@ pub(super) fn load(
         return Err(over_budget());
     }
 
-    let root = store.key().root().to_string_lossy();
+    let root = store.key().checkout_root().to_string_lossy();
     let actor = crate::actor();
     let mut projected = json!({"tasks":{}, "sprints":[saved]});
     if product.get("sprintRunModeVersion").is_none() && saved["runMode"] == "automatic" {

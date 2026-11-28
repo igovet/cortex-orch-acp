@@ -1,6 +1,7 @@
 import { createEffect, createSignal, onCleanup, untrack, type Accessor } from "solid-js";
 import { automaticQueueOf, isOpen, type Project, type Sprint, type TaskStatus, type WorkspaceState } from "@cortex/workspace-domain";
 import type { Route } from "./router";
+import { markId, SIDEBAR_LIMIT, type SidebarMark, type SidebarPort, type SidebarSnapshot } from "./sidebar-seen";
 import { awaitsOwner, onView, planningFailureDetails, planningNeedsOwner, planningWaits, type SideKeep, type TaskView, type WorkspaceIndex } from "./selectors";
 
 /** Where this app keeps what the owner has already seen of each sidebar row, so a relaunch does not show it as new again. */
@@ -166,7 +167,29 @@ const known = (project: Project, read: ReadonlySet<string>) => read.has(project.
  * codes only. A task or sprint gone from a project whose read confirmed it, even an empty one, takes its record along; an
  * unreadable or unread project keeps them.
  */
-export function createUnseen(opts: { index: Accessor<WorkspaceIndex>; ready: Accessor<boolean>; read: Accessor<ReadonlySet<string>>; route: Accessor<Route> }): Unseen {
+type UnseenOptions = { index: Accessor<WorkspaceIndex>; ready: Accessor<boolean>; read: Accessor<ReadonlySet<string>>; route: Accessor<Route> };
+
+export function createUnseen(opts: UnseenOptions & { shared?: SidebarPort; settled?: (project: Project) => boolean }): Unseen {
+  if (!opts.shared) return createLocalUnseen(opts);
+  const shared = opts.shared;
+  const active = () => shared.availability() === "shared";
+  const local = createLocalUnseen({ ...opts, ready: () => shared.availability() === "legacy" && opts.ready() });
+  const synced = createSharedUnseen({ ...opts, ready: () => active() && opts.ready(), read: () => {
+    const read = opts.read();
+    return opts.settled ? new Set(opts.index().state.projects.filter(p => read.has(p.id) && opts.settled!(p)).map(p => p.id)) : read;
+  } }, shared);
+  return {
+    task: view => (active() ? synced : local).task(view),
+    sprint: sprint => (active() ? synced : local).sprint(sprint),
+    member: (view, sprint) => (active() ? synced : local).member(view, sprint),
+    keep: {
+      task: view => (active() ? synced : local).keep.task(view),
+      sprint: sprint => (active() ? synced : local).keep.sprint(sprint),
+    },
+  };
+}
+
+function createLocalUnseen(opts: UnseenOptions): Unseen {
   const { seen, projects } = readSaved();
   // Projects whose rows this run has taken in. A row first met in one of them is new.
   const taken = new Set<string>();
@@ -264,6 +287,180 @@ export function createUnseen(opts: { index: Accessor<WorkspaceIndex>; ready: Acc
     keep: {
       task: view => FINISHED.has(view.column) && (taskChanged(view) || (version(), opened.has(`t:${view.id}`))),
       sprint: sprint => sprint.queueState === "complete" && (sprintChanged(sprint) || (version(), opened.has(`s:${sprint.id}`))),
+    },
+  };
+}
+
+/** Synchronize only display identities, never board data or task actions. A project is taken
+ * in once on the machine, not once per window: a newly paired client cannot clear its unread rows. */
+function createSharedUnseen(opts: UnseenOptions, port: SidebarPort): Unseen {
+  type Held = {
+    project: string; initialized?: boolean; saved: Set<string>; pending: Map<string, SidebarMark>;
+    baseline?: SidebarMark[]; migration?: SidebarMark[]; migrated: boolean;
+    live: boolean; dirty: boolean; busy: boolean; retry?: ReturnType<typeof setTimeout>;
+  };
+  const states = new Map<string, Held>();
+  const opened = new Set<string>();
+  const [version, publish] = createSignal(0);
+  const visible = () => typeof document === "undefined" || !document.hidden;
+  const [shown, setShown] = createSignal(visible());
+  const onVisibility = () => setShown(visible());
+  if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility);
+  let legacy: ReturnType<typeof readSaved> | undefined;
+  let active = true, inFlight = 0;
+  const migrationKey = (project: string) => `${SEEN_CHANGES_KEY}.imported.${project}`;
+  const imported = (project: string) => { try { return storage()?.getItem(migrationKey(project)) === "1"; } catch { return false; } };
+  const ackMigration = (h: Held) => {
+    h.migrated = true;
+    h.migration = undefined;
+    try { storage()?.setItem(migrationKey(h.project), "1"); } catch { /* imports are idempotent */ }
+  };
+  const install = (h: Held, snapshot: SidebarSnapshot) => {
+    if (!active) return;
+    h.initialized = snapshot.initialized;
+    h.saved = new Set(snapshot.marks.map(markId));
+    publish(n => n + 1);
+  };
+  const saved = (h: Held, m: SidebarMark) => h.saved.has(markId(m)) || h.pending.has(markId(m));
+  function pump() {
+    if (!active || !opts.ready()) return;
+    for (const h of states.values()) {
+      if (inFlight >= 4) break;
+      if (!h.live || h.busy || h.retry || (!h.dirty && !h.baseline && !h.migration && !h.pending.size)) continue;
+      h.busy = true;
+      inFlight++;
+      void (async () => {
+        if (h.dirty) {
+          h.dirty = false;
+          install(h, await port.read(h.project));
+          return;
+        }
+        const baseline = h.initialized === false ? h.baseline : undefined;
+        const pending = [...h.pending];
+        const migration = h.migration;
+        const outgoing = new Map((migration ?? []).map(m => [markId(m), m]));
+        for (const [id, mark] of pending) outgoing.set(id, mark);
+        const marks = [...outgoing.values()].filter(m => !h.saved.has(markId(m)));
+        const sent = marks.slice(0, SIDEBAR_LIMIT);
+        const byId = new Set(sent.map(markId));
+        const fresh = baseline?.filter(m => !byId.has(markId(m))).slice(0, SIDEBAR_LIMIT - sent.length);
+        const result = sent.length || fresh ? await port.mark(h.project, sent, fresh) : undefined;
+        h.baseline = undefined;
+        if (!active) return;
+        for (const [id] of pending) if (byId.has(id) || h.saved.has(id)) h.pending.delete(id);
+        if (migration && migration.every(m => byId.has(markId(m)) || h.saved.has(markId(m)))) ackMigration(h);
+        if (result) install(h, result);
+      })().catch(() => {
+        if (!active) return;
+        h.dirty = true; // a lost write reply is recovered with a confirmed read before retry
+        h.retry = setTimeout(() => { h.retry = undefined; pump(); }, 3000);
+      }).finally(() => {
+        h.busy = false;
+        inFlight--;
+        pump();
+      });
+    }
+  }
+  const stop = port.watch(project => {
+    for (const [id, h] of states) if (!project || id === project) h.dirty = true;
+    pump();
+  });
+  onCleanup(() => {
+    active = false;
+    stop();
+    if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility);
+    for (const h of states.values()) clearTimeout(h.retry);
+  });
+  function reconcile(index: WorkspaceIndex, route: Route, onScreen: boolean, read: ReadonlySet<string>) {
+    legacy ??= readSaved();
+    const live = new Set(index.state.projects.filter(p => known(p, read)).map(p => p.id));
+    for (const h of states.values()) {
+      if (!h.live && live.has(h.project)) h.dirty = true;
+      h.live = live.has(h.project);
+    }
+    for (const project of live) if (!states.has(project)) states.set(project, {
+      project, saved: new Set(), pending: new Map(), live: true, busy: false, dirty: true, migrated: imported(project),
+    });
+    const baselines = new Map<string, SidebarMark[]>(), migrations = new Map<string, SidebarMark[]>();
+    const opening = new Set<string>();
+    let moved = false;
+    const note = (h: Held, mark: SidebarMark, onView: boolean) => {
+      const old = legacy!.seen.get(mark.row);
+      const valid = old?.project === h.project;
+      const legacyMatch = mark.row.startsWith("m:")
+        ? legacy!.seen.get(`t:${mark.row.slice(2)}`) : old;
+      if (!h.migrated && legacyMatch?.project === h.project &&
+        (mark.row.startsWith("m:") ? legacyMatch.summary : legacyMatch.key) === mark.code) {
+        const found = migrations.get(h.project) ?? [];
+        found.push(mark); migrations.set(h.project, found);
+      }
+      if (h.initialized === false && !mark.row.startsWith("m:")) {
+        const p = legacy!.projects.get(h.project);
+        if (valid ? old.key === mark.code : !p || p.lossy || p.dropped.has(rowCode(mark.row))) {
+          const found = baselines.get(h.project) ?? [];
+          found.push(mark); baselines.set(h.project, found);
+        }
+      }
+      if (!onView) return;
+      opening.add(mark.row);
+      if (saved(h, mark)) return;
+      h.pending.set(markId(mark), mark);
+      if (h.initialized && !opened.has(mark.row) && !mark.row.startsWith("m:")) {
+        opened.add(mark.row);
+      }
+      moved = true;
+    };
+    for (const v of index.views) {
+      if (v.unknown || !live.has(v.project.id)) continue;
+      const key = taskChange(v, index.state);
+      if (!key) continue;
+      const h = states.get(v.project.id)!;
+      note(h, { row: `t:${v.id}`, code: key }, onScreen && taskOpen(route, v.id));
+      if (v.sprint) note(h, { row: `m:${v.id}`, code: stateCode([v.sprint.id, key]) },
+        onScreen && route.name === "project" && route.view === "board" && sprintOpen(route, v.sprint));
+    }
+    for (const s of index.state.sprints.filter(onView)) {
+      if (!live.has(s.projectId)) continue;
+      const h = states.get(s.projectId)!;
+      const key = sprintChange(index.state, s);
+      if (!key) continue;
+      const membersRead = h.initialized && key === COMPLETE && s.taskIds.length > 0 && s.taskIds.every(id => {
+        const v = index.byId.get(id);
+        if (!v || v.unknown || v.project.id !== s.projectId) return false;
+        const code = taskChange(v, index.state);
+        return !code || saved(h, { row: `t:${id}`, code });
+      });
+      note(h, { row: `s:${s.id}`, code: key }, onScreen && (sprintOpen(route, s) || !!membersRead));
+    }
+    for (const h of states.values()) {
+      if (!h.live) continue;
+      if (h.initialized === false) h.baseline = baselines.get(h.project) ?? [];
+      if (h.initialized !== undefined && !h.migrated && migrations.has(h.project)) h.migration ??= migrations.get(h.project);
+    }
+    for (const id of opened) if (!opening.has(id)) { opened.delete(id); moved = true; }
+    if (moved) publish(n => n + 1);
+    pump();
+  }
+  createEffect(() => {
+    const index = opts.index(), route = opts.route(), onScreen = shown(), read = opts.read();
+    version();
+    if (opts.ready()) untrack(() => reconcile(index, route, onScreen, read));
+  });
+  const changed = (project: string, row: string, code: string | null) => {
+    version();
+    const h = states.get(project);
+    return !!code && !!h?.initialized && !saved(h, { row, code });
+  };
+  const taskChanged = (v: TaskView) => !v.unknown && changed(v.project.id, `t:${v.id}`, taskChange(v, opts.index().state));
+  const sprintChanged = (s: Sprint) => changed(s.projectId, `s:${s.id}`, sprintChange(opts.index().state, s));
+  return {
+    task: v => taskChanged(v) && !(shown() && taskOpen(opts.route(), v.id)),
+    sprint: s => sprintChanged(s) && !(shown() && sprintOpen(opts.route(), s)),
+    member: (v, s) => taskChanged(v) && !saved(states.get(v.project.id)!,
+      { row: `m:${v.id}`, code: stateCode([s.id, taskChange(v, opts.index().state)]) }),
+    keep: {
+      task: v => FINISHED.has(v.column) && (taskChanged(v) || (version(), opened.has(`t:${v.id}`))),
+      sprint: s => s.queueState === "complete" && (sprintChanged(s) || (version(), opened.has(`s:${s.id}`))),
     },
   };
 }

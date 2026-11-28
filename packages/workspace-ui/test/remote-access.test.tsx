@@ -163,3 +163,20 @@ describe("remote access of this computer", () => {
     expect(relayProblem("")).toMatch(/Enter/);
   });
 });
+
+it("reveals a refused pairing link only on request and removes it when replaced", async () => {
+  let link = "cortex-pair:fixture-one";
+  const s = machine(() => base({ pairing: { link, qr: QR, expiresAt: Date.now() + 300_000 } }));
+  await mount(s);
+  button("Copy link")!.click(); await settle();
+  expect(page().textContent).toContain("Not copied");
+  expect(page().querySelector("textarea")).toBeNull();
+  button("Select link manually")!.click(); await settle();
+  const field = page().querySelector("textarea")!;
+  expect(field.value).toBe(link);
+  expect(document.activeElement).toBe(field);
+  link = "cortex-pair:fixture-two";
+  button("New link")!.click(); await settle();
+  expect(page().querySelector("textarea")).toBeNull();
+  expect(button("Select link manually")).toBeUndefined();
+});

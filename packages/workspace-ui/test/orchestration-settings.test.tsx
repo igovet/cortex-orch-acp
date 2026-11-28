@@ -430,3 +430,16 @@ describe("orchestration settings, for assistive technology", () => {
     expect(all(".set-in h3")).toEqual([]);
   });
 });
+
+it("copies a routing location and an environment variable name without including its value", async () => {
+  const written: string[] = [];
+  const state = world(c => { c.files.env.opencodeBinary = "/fixture/tool"; });
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (s: string) => { written.push(s); } } });
+  try {
+    await open(`${M}/orchestration/files`, state);
+    button("Copy file location: User routing file")!.click();
+    button("Copy variable name: OpenCode executable")!.click();
+    await settled();
+    expect(written).toEqual(["~/.config/cortex/routing.json", "CORTEX_OPENCODE_BINARY"]);
+  } finally { Reflect.deleteProperty(navigator, "clipboard"); }
+});

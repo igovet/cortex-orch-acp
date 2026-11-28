@@ -6,13 +6,19 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::OnceLock};
 
-/// Used both in the session instructions and, where those are not sent with
-/// each request, in the text of the coordinator's turn.
+pub(crate) const WORKER_LANGUAGE_DIRECTIVE: &str =
+    "Worker communication language: English. Write all worker-authored text in English, including visible analysis, \
+progress, reports, review findings, questions and options, summaries and final responses. This applies after every \
+continuation. Preserve exact source quotations and data, and follow the required language for project artifacts.";
+
+/// A fresh runtime directive included in every coordinator prompt.
 pub(crate) fn coordinator_language_directive(language: &str) -> String {
-    format!("Owner-selected response language: {language}. Write in it everything the owner reads directly: \
-your messages and questions to the owner (question text and option labels), the final result text and its not_verified entries. \
-Write plans, objectives and every instruction to workers in English; worker reports stay English, so compose the owner-facing text \
-from them in {language}.")
+    let selected = if language == "ru" { "Russian" } else { "English" };
+    format!("Owner-selected response language: {language}. Use {selected} for all coordinator-authored prose the owner reads directly: \
+chat replies and progress, result clarifications, owner questions and all option labels and descriptions, \
+and the final result and any unresolved verification descriptions. Use the current selection even when earlier conversation, \
+owner input, tool output or worker evidence is in another language. Write internal plans, objectives and instructions to workers \
+in English. Preserve exact commands and arguments, paths, identifiers, source quotations, and the requested artifact language.")
 }
 
 #[derive(Deserialize)]
@@ -81,7 +87,9 @@ pub(crate) fn supports(stage: Option<&str>, name: &str) -> bool {
         | "escalation_request"
         | "sprint_plan_submit"
         | "sprint_revision_submit" => true,
-        "result_submit" => matches!(stage, Some("execution" | "review")),
+        "result_submit" | "command_wait" | "external_job_wait" => {
+            matches!(stage, Some("execution" | "review"))
+        }
         _ => {
             crate::native_documents::supports(name)
                 || crate::native_access::supports(name)
@@ -196,6 +204,9 @@ pub(crate) fn compose(name: &str, stage: Option<&str>, engine: EngineKind) -> Co
     if tools.iter().any(|tool| tool["name"] == "outside_command") {
         text.push_str("\nFor an in-scope host operation that needs outside_command, request it through this channel. In Workspace Auto this includes writing probes and installing dependencies in a linked checkout for any role. Use the tool directly without asking the owner to authorize ordinary writes. The runtime evaluates each request under the current access mode. Report an access blocker with the actual refusal and respect a denial.\n");
     }
+    if tools.iter().any(|tool| tool["name"] == "external_job_wait") {
+        text.push_str("\nFor a supported status file of an existing external job, use external_job_wait to hand the observation back to Cortex. End the turn when Cortex confirms the wait so unrelated work can continue. Treat the producer's status as an observation when you verify the result.\n");
+    }
     let discovery = if engine == EngineKind::Claude {
         "`mcp__cortex__tools_discover`"
     } else {
@@ -213,6 +224,7 @@ pub(crate) fn compose(name: &str, stage: Option<&str>, engine: EngineKind) -> Co
             "result_submit",
             "command_run",
             "command_status",
+            "external_job_wait",
             "project_read",
             "project_edit",
             "plan_submit",
@@ -337,6 +349,10 @@ mod tests {
             let text = compose(name, Some("execution"), EngineKind::Codex).unwrap();
             assert!(text.starts_with(p.body.trim()));
             assert!(!text.contains("END OF COMPLETE CORTEX"));
+            if name.starts_with("worker-") {
+                assert!(text.contains("authored communication in English, including visible"), "{name}");
+                assert!(!text.contains("user_question_language"), "{name}");
+            }
             for skill in &p.skills {
                 assert!(!read_skill(name, skill).unwrap().trim().is_empty());
             }
@@ -363,9 +379,8 @@ mod tests {
     }
     #[test]
     fn owner_language_reminder_is_only_in_coordinator_instructions() {
-        let reminder = "After submitting a plan or reading English tool output, do not recap the plan to the owner.\n\
-                        Keep owner-facing messages, questions and option labels, final text and owner-facing report prose\n\
-                        in the selected owner language, even when tools, objectives and worker reports are in English.";
+        let reminder = "Use the current selection for all prose you write to the owner, including after\n\
+                        resume or replan, when clarifying a result, when asking a question with choices,";
         for engine in [EngineKind::Claude, EngineKind::Codex, EngineKind::OpenCode] {
             for (name, stage, expected) in [
                 ("orchestrator", None, true),
@@ -489,6 +504,7 @@ mod tests {
             "read_capsule",
             "project_skill_link",
             "check_preflight",
+            "external_job_wait",
             "read_batch",
         ] {
             assert!(served.contains(name), "{name}");
@@ -515,6 +531,11 @@ mod tests {
         assert!(!live.contains("- command_run:") && !live.contains("- answer_submit:"));
         let worker = compose("worker-general", Some("execution"), EngineKind::Codex).unwrap();
         assert!(worker.contains("- result_submit:"));
+        assert!(worker.contains("- external_job_wait:"));
+        assert!(!coordinator.contains("external_job_wait"));
+        let consultant = compose("worker-senior-consultant", Some("execution"), EngineKind::Codex)
+            .unwrap();
+        assert!(!consultant.contains("external_job_wait"));
         assert!(!compose("worker-general", None, EngineKind::Claude)
             .unwrap()
             .contains("# Cortex tool cheat sheet"));

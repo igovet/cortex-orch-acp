@@ -78,6 +78,7 @@ export type PhoneWorkspace = {
 export type Shell = { kind: "desktop" } | PhoneFrame;
 
 export type Ws = {
+  copyText: (text: string) => void;
   /** The local host's explicit handoff for links in rendered text. */
   openResultTarget?: (target: import("./result-links").ResultTarget) => Promise<void>;
   /** The shell around the interface. A phone has no tab strip, terminal, editor or shortcut hints. */

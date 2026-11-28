@@ -1229,7 +1229,7 @@ fn close_sprint(
         if let Some(store) = context::open(root, cortex_core::OpenMode::LiveReadOnly)? {
             super::task_rework::project(&store, project, &mut current, false)?;
             context::owner_closed(&store, project, &mut current)?;
-            let root = store.key().root().to_string_lossy();
+            let root = store.key().checkout_root().to_string_lossy();
             store.read(|db| {
                 let registered: Option<String> = db.query_row(
                     "SELECT project_root FROM workspace_projects WHERE project_id=?",
@@ -1253,7 +1253,7 @@ fn close_sprint(
                         let mut completion = None;
                         if let Some(binding) = &fact.draft_binding {
                             let runtime = &binding.runtime_task_id;
-                            settled = match super::task_lifecycle::settled(db, store.key().root(), project, task)
+                            settled = match super::task_lifecycle::settled(db, store.key().checkout_root(), project, task)
                                 .and_then(|()| cortex_core::lifecycle::automatic::require_settled_execution(db, runtime))
                             {
                                 Ok(()) => true,

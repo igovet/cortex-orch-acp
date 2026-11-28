@@ -2,7 +2,7 @@
 //! Same-user/ancestry checks are not hostile-code isolation.
 use crate::{wire, Error, FutureResult, Result};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::{
@@ -17,17 +17,171 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
-    sync::watch,
-    task::JoinHandle,
+    sync::{watch, OwnedSemaphorePermit, Semaphore},
+    task::{JoinHandle, JoinSet},
 };
 
 pub trait Handler: Send + Sync + 'static {
     fn handle<'a>(&'a self, request: Value) -> FutureResult<'a, Option<Value>>;
+    /// Only an explicitly identified, independent read can share a lane.
+    fn independent(&self, _request: &Value) -> bool {
+        false
+    }
+    fn authorize_independent_reply<'a>(&'a self, _request: &'a Value) -> FutureResult<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
 }
 impl Handler for crate::gateway::Gateway {
     fn handle<'a>(&'a self, request: Value) -> FutureResult<'a, Option<Value>> {
         Box::pin(async move { Ok(self.handle(request).await) })
     }
+    fn independent(&self, request: &Value) -> bool {
+        self.independent_read(request)
+    }
+    fn authorize_independent_reply<'a>(&'a self, request: &'a Value) -> FutureResult<'a, ()> {
+        Box::pin(self.authorize_read_reply(request))
+    }
+}
+
+const READ_SLOTS: usize = 4;
+const WRITE_DEADLINE: Duration = Duration::from_secs(30);
+
+pub(crate) fn request_lane() -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(READ_SLOTS))
+}
+
+type ReadResult = (String, Value, Result<Option<Value>>, OwnedSemaphorePermit);
+
+async fn send<W: tokio::io::AsyncWrite + Unpin>(write: &mut W, reply: &Value) -> Result<()> {
+    // A peer that stops draining its end must eventually release the shared
+    // permits. A timed-out partial frame closes the connection.
+    tokio::time::timeout(WRITE_DEADLINE, wire::write_frame(write, reply))
+        .await
+        .map_err(|_| Error::Closed)?
+}
+
+/// A single wire writer preserves whole replies. Each read retains its request
+/// identity until it has been reauthorized and written. A barrier drains all
+/// earlier calls from this stream and takes every slot shared by the broker.
+pub(crate) async fn serve_requests<R, W>(
+    read: R,
+    mut write: W,
+    handler: Arc<dyn Handler>,
+    lane: Arc<Semaphore>,
+    check: impl Fn() -> Result<()>,
+    observe_list: impl Fn(&Value),
+) -> Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    async fn publish<W: tokio::io::AsyncWrite + Unpin>(
+        write: &mut W,
+        handler: &dyn Handler,
+        check: &impl Fn() -> Result<()>,
+        ids: &mut BTreeSet<String>,
+        completed: Option<std::result::Result<ReadResult, tokio::task::JoinError>>,
+    ) -> Result<()> {
+        let (key, request, result, _slot) = completed.ok_or(Error::Closed)?.map_err(|_| Error::Closed)?;
+        if let Some(mut reply) = result? {
+            if reply.get("id") != request.get("id") {
+                return Err(Error::Protocol);
+            }
+            if reply.get("result").is_some()
+                && handler.authorize_independent_reply(&request).await.is_err()
+            {
+                reply = json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32001,
+                    "message":"authority_refused: channel_authority_refused",
+                    "data":{"code":"channel_authority_refused","retryable":false}}});
+            }
+            check()?;
+            send(write, &reply).await?;
+        }
+        ids.remove(&key);
+        Ok(())
+    }
+
+    let mut read = tokio::io::BufReader::new(read);
+    let mut pending = JoinSet::new();
+    let mut ids = BTreeSet::new();
+    let terminal = loop {
+        if pending.len() == READ_SLOTS {
+            publish(&mut write, handler.as_ref(), &check, &mut ids, pending.join_next().await).await?;
+        }
+        // read_frame consumes partial input. Keep its future alive while
+        // publishing a result, so a split NDJSON frame cannot lose bytes.
+        let frame = wire::read_frame(&mut read);
+        tokio::pin!(frame);
+        let next = loop {
+            tokio::select! {
+                next = &mut frame => break next,
+                completed = pending.join_next(), if !pending.is_empty() => {
+                    publish(&mut write, handler.as_ref(), &check, &mut ids, completed).await?;
+                }
+            }
+        };
+        let request = match next {
+            Ok(Some(request)) => request,
+            Ok(None) => break Ok(()),
+            Err(error) => break Err(error),
+        };
+        check()?;
+        let id = request.get("id").map(Value::to_string);
+        if id.as_ref().is_some_and(|id| ids.contains(id)) {
+            // An ambiguous in-flight id cannot be safely answered twice.
+            return Err(Error::Protocol);
+        }
+        let args = &request["params"];
+        let independent = request["jsonrpc"] == "2.0"
+            && request["method"] == "tools/call"
+            && request.get("id").is_some_and(|id| id.as_i64().is_some()
+                || id.as_str().is_some_and(|s| s.len() <= 256))
+            && args.as_object().is_some_and(|p| p.keys().all(|key| matches!(key.as_str(), "name" | "arguments" | "_meta")))
+            && args["name"].is_string()
+            && args.get("arguments").is_none_or(Value::is_object)
+            && handler.independent(&request);
+        if independent {
+            let key = id.unwrap();
+            let acquire = lane.clone().acquire_owned();
+            tokio::pin!(acquire);
+            let slot = loop {
+                tokio::select! {
+                    permit = &mut acquire => break permit.map_err(|_| Error::Closed)?,
+                    completed = pending.join_next(), if !pending.is_empty() => {
+                        publish(&mut write, handler.as_ref(), &check, &mut ids, completed).await?;
+                    }
+                }
+            };
+            check()?;
+            ids.insert(key.clone());
+            let handler = handler.clone();
+            // The authorization refresh needs only the request's identity and
+            // tool, never retains a duplicate copy of model arguments.
+            let identity = json!({"jsonrpc":"2.0","id":request["id"],"method":"tools/call",
+                "params":{"name":args["name"]}});
+            pending.spawn(async move {
+                (key, identity, handler.handle(request).await, slot)
+            });
+        } else {
+            while !pending.is_empty() {
+                publish(&mut write, handler.as_ref(), &check, &mut ids, pending.join_next().await).await?;
+            }
+            let _barrier = lane.clone().acquire_many_owned(READ_SLOTS as u32).await.map_err(|_| Error::Closed)?;
+            check()?;
+            let listing = request["method"] == "tools/list";
+            if let Some(reply) = handler.handle(request).await? {
+                check()?;
+                send(&mut write, &reply).await?;
+                if listing {
+                    observe_list(&reply);
+                }
+            }
+        }
+    };
+    while !pending.is_empty() {
+        publish(&mut write, handler.as_ref(), &check, &mut ids, pending.join_next().await).await?;
+    }
+    terminal
 }
 /// Only brokers construct ACP entries. No channel secret or relay token is serialized.
 #[derive(Clone, Serialize)]
@@ -248,6 +402,7 @@ impl Broker {
         let roots = root.clone();
         let receipt = Arc::new(Mutex::new(ToolsReceipt::default()));
         let observation = receipt.clone();
+        let lane = request_lane();
         let task = tokio::spawn(async move {
             let mut clients = tokio::task::JoinSet::new();
             loop {
@@ -258,6 +413,7 @@ impl Broker {
                         let Ok((mut stream,_))=accepted else{break};
                         if clients.len()>=16{continue}
                         let handler=handler.clone();let roots=roots.clone();let token=token.clone();let observation=observation.clone();
+                        let lane=lane.clone();
                         clients.spawn(async move{
                             let peer=stream.peer_cred().map_err(|_|Error::Forbidden)?;
                             let root=(*roots.lock().unwrap()).ok_or(Error::Forbidden)?;
@@ -271,16 +427,16 @@ impl Broker {
                             tokio::time::timeout(Duration::from_secs(5),auth).await.map_err(|_|Error::Unknown)??;
                             let generation={let mut r=observation.lock().unwrap();let g=r.generation+1;*r=ToolsReceipt{generation:g,..ToolsReceipt::default()};g};
                             let _guard=ConnectionGuard{receipt:observation.clone(),generation};
-                            let (r,mut w)=stream.into_split();let mut r=tokio::io::BufReader::new(r);
-                            while let Some(request)=wire::read_frame(&mut r).await?{
-                                if !identity(root.0).is_ok_and(|(_,s)|s==root.1){return Err(Error::Forbidden)}
-                                let listing=request["method"]=="tools/list";
-                                if let Some(reply)=handler.handle(request).await?{
-                                    wire::write_frame(&mut w,&reply).await?;
-                                    if listing{let mut r=observation.lock().unwrap();if r.generation==generation&&(r.state=="not_observed"||reply.get("error").is_some()){*r=ToolsReceipt::observe(generation,&reply);}}
+                            let (r,w)=stream.into_split();
+                            serve_requests(r,w,handler,lane,
+                                || if identity(root.0).is_ok_and(|(_,s)|s==root.1) {Ok(())} else {Err(Error::Forbidden)},
+                                |reply| {
+                                    let mut receipt=observation.lock().unwrap();
+                                    if receipt.generation==generation && (receipt.state=="not_observed" || reply.get("error").is_some()) {
+                                        *receipt=ToolsReceipt::observe(generation,reply);
+                                    }
                                 }
-                            }
-                            Ok::<(),Error>(())
+                            ).await
                         });
                     }
                 }
@@ -398,9 +554,161 @@ pub async fn relay(endpoint: &Path) -> Result<()> {
     let (mut r, mut w) = stream.into_split();
     let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
+    let upload = async {
+        tokio::io::copy(&mut stdin, &mut w).await?;
+        w.shutdown().await
+    };
+    // stdin may close while a reply is only partly written. Keep this same
+    // download future alive across that half-close, including buffered bytes.
+    let download = async {
+        tokio::io::copy(&mut r, &mut stdout).await?;
+        stdout.flush().await
+    };
+    tokio::pin!(download);
     tokio::select! {
-        result=tokio::io::copy(&mut stdin,&mut w)=>{result?;w.shutdown().await?;tokio::io::copy(&mut r,&mut stdout).await?;},
-        result=tokio::io::copy(&mut r,&mut stdout)=>{result?;},
+        result=upload=>{result?;download.await?;},
+        result=&mut download=>{result?;},
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod scheduler_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::{mpsc, Notify};
+
+    struct Fixture {
+        started: mpsc::UnboundedSender<Value>,
+        slow: Notify,
+        fast: Notify,
+        revoked: AtomicBool,
+    }
+    impl Handler for Fixture {
+        fn handle<'a>(&'a self, request: Value) -> FutureResult<'a, Option<Value>> {
+            Box::pin(async move {
+                let id = request["id"].clone();
+                self.started.send(id.clone()).map_err(|_| Error::Closed)?;
+                match request["params"]["name"].as_str() {
+                    Some("slow") => self.slow.notified().await,
+                    Some("fast") => self.fast.notified().await,
+                    _ => {}
+                }
+                Ok(Some(json!({"jsonrpc":"2.0","id":id,"result":{"identity":id}})))
+            })
+        }
+        fn independent(&self, request: &Value) -> bool {
+            matches!(request["params"]["name"].as_str(), Some("slow" | "fast" | "read"))
+        }
+        fn authorize_independent_reply<'a>(&'a self, _request: &'a Value) -> FutureResult<'a, ()> {
+            Box::pin(async {
+                if self.revoked.load(Ordering::Acquire) {
+                    Err(Error::Forbidden)
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+    fn request(id: Value, name: &str) -> Value {
+        json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":{}}})
+    }
+    fn connection() -> (
+        Arc<Fixture>,
+        mpsc::UnboundedReceiver<Value>,
+        tokio::io::DuplexStream,
+        JoinHandle<Result<()>>,
+    ) {
+        let (started, events) = mpsc::unbounded_channel();
+        let handler = Arc::new(Fixture {
+            started, slow: Notify::new(), fast: Notify::new(), revoked: AtomicBool::new(false),
+        });
+        let (client, server) = tokio::io::duplex(4096);
+        let (r, w) = tokio::io::split(server);
+        let serve = tokio::spawn(serve_requests(r, w, handler.clone(), request_lane(), || Ok(()), |_| {}));
+        (handler, events, client, serve)
+    }
+
+    #[tokio::test]
+    async fn independent_ids_overlap_and_the_fragmented_barrier_stays_in_order() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (handler, mut events, client, serve) = connection();
+            let (r, mut w) = tokio::io::split(client);
+            let mut r = tokio::io::BufReader::new(r);
+            wire::write_frame(&mut w, &request(json!(1), "slow")).await.unwrap();
+            assert_eq!(events.recv().await.unwrap(), 1);
+            wire::write_frame(&mut w, &request(json!("1"), "fast")).await.unwrap();
+            assert_eq!(events.recv().await.unwrap(), "1");
+
+            let barrier = request(json!("barrier"), "mutation");
+            let encoded = serde_json::to_vec(&barrier).unwrap();
+            w.write_all(&encoded[..encoded.len() / 2]).await.unwrap();
+            tokio::task::yield_now().await;
+            handler.fast.notify_one();
+            assert_eq!(wire::read_frame(&mut r).await.unwrap().unwrap()["result"]["identity"], "1");
+            w.write_all(&encoded[encoded.len() / 2..]).await.unwrap();
+            w.write_all(b"\n").await.unwrap();
+            wire::write_frame(&mut w, &request(json!("after"), "read")).await.unwrap();
+            w.shutdown().await.unwrap();
+            assert!(events.try_recv().is_err());
+
+            handler.slow.notify_one();
+            for id in [json!(1), json!("barrier"), json!("after")] {
+                let reply = wire::read_frame(&mut r).await.unwrap().unwrap();
+                assert_eq!(reply["id"], id);
+                assert_eq!(reply["result"]["identity"], id);
+            }
+            assert_eq!(events.recv().await.unwrap(), "barrier");
+            assert_eq!(events.recv().await.unwrap(), "after");
+            assert!(wire::read_frame(&mut r).await.unwrap().is_none());
+            serve.await.unwrap().unwrap();
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_independent_result_is_withheld_when_authority_is_lost() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (handler, mut events, client, serve) = connection();
+            let (r, mut w) = tokio::io::split(client);
+            let mut r = tokio::io::BufReader::new(r);
+            wire::write_frame(&mut w, &request(json!("owned"), "slow")).await.unwrap();
+            assert_eq!(events.recv().await.unwrap(), "owned");
+            handler.revoked.store(true, Ordering::Release);
+            handler.slow.notify_one();
+            let reply = wire::read_frame(&mut r).await.unwrap().unwrap();
+            assert_eq!(reply["id"], "owned");
+            assert_eq!(reply["error"]["data"]["code"], "channel_authority_refused");
+            assert!(reply.get("result").is_none());
+            w.shutdown().await.unwrap();
+            serve.await.unwrap().unwrap();
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_fifth_read_waits_for_one_of_the_four_slots() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (handler, mut events, client, serve) = connection();
+            let (r, mut w) = tokio::io::split(client);
+            let mut r = tokio::io::BufReader::new(r);
+            for id in 0..=READ_SLOTS {
+                wire::write_frame(&mut w, &request(json!(id), "slow")).await.unwrap();
+            }
+            let mut started = BTreeSet::new();
+            for _ in 0..READ_SLOTS {
+                started.insert(events.recv().await.unwrap().as_u64().unwrap());
+            }
+            assert_eq!(started, (0..READ_SLOTS as u64).collect());
+            assert!(events.try_recv().is_err());
+            handler.slow.notify_one();
+            let finished = wire::read_frame(&mut r).await.unwrap().unwrap()["id"].as_u64().unwrap();
+            assert!(started.contains(&finished));
+            assert_eq!(events.recv().await.unwrap(), READ_SLOTS as u64);
+            handler.slow.notify_waiters();
+            for _ in 0..READ_SLOTS {
+                assert!(wire::read_frame(&mut r).await.unwrap().is_some());
+            }
+            w.shutdown().await.unwrap();
+            serve.await.unwrap().unwrap();
+        }).await.unwrap();
+    }
 }

@@ -274,7 +274,7 @@ mod cancellation_tests {
         let en = crate::question_card(&decision, &labels, false);
         assert_eq!(en["options"][1]["name"], "Spacious (Recommended)");
         let response = json!({"outcome":{"outcome":"selected","optionId":"cortex-question-2"}});
-        assert_eq!(crate::card_choice(&response, &labels), Some("Spacious"));
+        assert_eq!(crate::card_choice(&response, &labels), Some(1));
     }
 
     #[tokio::test(start_paused = true)]
@@ -641,7 +641,13 @@ impl Agent {
                         loop {
                             let rows=host.history(&sid,after).await?;
                             if rows.is_empty(){break;}
-                            for row in rows {after=row["seq"].as_i64().unwrap();let mut replay=self.sessions[&sid].project_update(row["update"].clone()); replay["_meta"]["cortexReplay"]=json!({"sessionId":sid,"sequences":[after],"textBytes":replay["content"]["text"].as_str().map(str::len).unwrap_or(0)});self.send(update(&sid,replay)).await?;}
+                            for row in rows {
+                                after=row["seq"].as_i64().unwrap();
+                                if row["update"].is_null() { continue; }
+                                let mut replay=self.sessions[&sid].project_update(row["update"].clone());
+                                replay["_meta"]["cortexReplay"]=json!({"sessionId":sid,"sequences":[after],"textBytes":replay["content"]["text"].as_str().map(str::len).unwrap_or(0)});
+                                self.send(update(&sid,replay)).await?;
+                            }
                         }
                     }
                     let options=client_options(host.config_options(&sid).await?,paseo);
@@ -1431,7 +1437,7 @@ async fn follow(
         let rows = session.host.history(sid, after).await?;
         for row in &rows {
             after = row["seq"].as_i64().unwrap();
-            if row["update"]["sessionUpdate"] != "user_message_chunk" {
+            if !row["update"].is_null() && row["update"]["sessionUpdate"] != "user_message_chunk" {
                 out.send(update(sid, session.project_update(row["update"].clone())))
                     .await
                     .map_err(|_| invalid("client_closed"))?;
@@ -1499,10 +1505,13 @@ async fn follow(
                         .collect();
                     let body = question_card(d, &labels, ru);
                     let answer = permissions.question(sid, body, &cancelled).await;
-                    if let Some(label) = answer.ok().and_then(|a| card_choice(&a, &labels)) {
+                    if let Some(option) = answer.ok()
+                        .and_then(|a| card_choice(&a, &labels))
+                        .and_then(|index| d["options"][index]["optionId"].as_str())
+                    {
                         session
                             .host
-                            .answer(sid, d["questionId"].as_str().unwrap(), label)
+                            .answer_option(sid, d["questionId"].as_str().unwrap(), option)
                             .await?;
                     }
                 }
@@ -1559,8 +1568,8 @@ fn recommended_position(decision: &Value) -> Option<usize> {
     decision["options"].as_array()?.iter().position(|option| option["recommended"] == true)
         .map(|index| index + 1)
 }
-/// The offered label a selected card option names, if any.
-fn card_choice<'a>(answer: &Value, labels: &[&'a str]) -> Option<&'a str> {
+/// The offered position a selected card option names, if any.
+fn card_choice(answer: &Value, labels: &[&str]) -> Option<usize> {
     if answer["outcome"]["outcome"] != "selected" {
         return None;
     }
@@ -1569,7 +1578,8 @@ fn card_choice<'a>(answer: &Value, labels: &[&'a str]) -> Option<&'a str> {
         .strip_prefix("cortex-question-")?
         .parse()
         .ok()?;
-    labels.get(index.checked_sub(1)?).copied()
+    let position = index.checked_sub(1)?;
+    labels.get(position).map(|_| position)
 }
 fn reply(id: Value, result: Value) -> Value {
     json!({"jsonrpc":"2.0","id":id,"result":result})

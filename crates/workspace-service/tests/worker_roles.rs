@@ -950,12 +950,19 @@ async fn battery(
     } else {
         ledger.not_run(role, "attempt_route_audit row", "no route is recorded for the fixture reviewer, so review independence stays unverified as before");
     }
-    // The language directive belongs to the runtime driver's route instructions,
-    // not to this session layer; native_desktop.rs asserts it for both stages.
-    ledger.not_run(
+    ledger.check(
         role,
-        "language directive",
-        "composed by native_runtime route instructions, outside the session layer this test drives",
+        "English worker communication in the composed profile",
+        system.contains("authored communication in English, including visible"),
+        "",
+    );
+    ledger.check(
+        role,
+        "English worker communication in the delivered ACP prompt",
+        prompt.starts_with("Worker communication language: English.")
+            && prompt.contains("This applies after every continuation.")
+            && !prompt.contains("Owner-selected response language:"),
+        "",
     );
 
     // 2. Assignment brief: exactly the fields the runtime promises.
@@ -1824,7 +1831,7 @@ fn check_brief(ledger: &mut Ledger, brief: &Value, predecessors: &[String]) {
     ledger.check(
         &label,
         "brief question language",
-        matches!(brief["user_question_language"].as_str(), Some("en" | "ru")),
+        matches!(brief["user_question_language"].as_str(), Some("en")),
         compact(&brief["user_question_language"]),
     );
     let template = cortex_core::assignment_brief::template_for(&role, &stage);

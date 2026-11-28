@@ -23,16 +23,17 @@ fn scratch_control_task(route: &str) -> Res<&str> {
         .rsplit_once("/t/")
         .map(|(_, task)| task)
         .filter(|task| {
-            task.strip_prefix("wt_").is_some_and(|id| {
-                !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())
-            })
+            task.strip_prefix("wt_")
+                .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
         })
         .ok_or_else(|| "scratch_control_task_identity_missing".into())
 }
 
 fn scratch_output_name(name: &str) -> bool {
     !name.is_empty()
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
         && !name.contains("..")
         && name != "."
 }
@@ -156,7 +157,10 @@ impl J {
             self.start_task(project, "Exercise worker controls", "command-scratch-hold")?;
         let workspace_task = scratch_control_task(&command_url)?;
         let db = self.channel.store_db(&self.home, project)?;
-        self.step("scratch_control_task_opened", vec![("task", s(workspace_task))]);
+        self.step(
+            "scratch_control_task_opened",
+            vec![("task", s(workspace_task))],
+        );
         let mut task = String::new();
         let ready = self.wait("scratch_payload_ready", 90, |_| {
             if task.is_empty() {
@@ -260,16 +264,25 @@ impl J {
         })?;
         self.open_worker(&guidance_url, "Working")?;
         let composer_at = std::time::Instant::now();
-        self.wait_js("live_worker_composer", 20, "const f = document.querySelector('[aria-label=\"Message general\"]'); return f && !f.disabled ? 'yes' : ''")?;
+        let worker_label = crate::fixture_worker_label();
+        let message_label = format!("Message {worker_label}");
+        let selector = crate::json::quote(&format!("[aria-label=\"{message_label}\"]"), true);
+        self.wait_js(
+            "live_worker_composer",
+            20,
+            &format!(
+                "const f = document.querySelector({selector}); return f && !f.disabled ? 'yes' : ''"
+            ),
+        )?;
         self.step(
             "live_worker_composer",
             vec![("waited_ms", n(composer_at.elapsed().as_millis() as i64))],
         );
         self.fill(
-            "Message general",
+            &message_label,
             "Keep the worker message verbatim\nsecond line",
         )?;
-        self.click("Send to general")?;
+        self.click(&format!("Send to {worker_label}"))?;
         // The page says the guidance was recorded; the runtime queues it for that exact attempt.
         self.wait("worker_guidance_recorded", 60, |j| {
             Ok(j.store_count(

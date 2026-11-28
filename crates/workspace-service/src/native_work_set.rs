@@ -228,7 +228,7 @@ pub(crate) fn binding_at_submission(
         }
         Some(_) => return Ok(None),
         None => {
-            let root = store.key().root();
+            let root = store.key().checkout_root();
             if store.read(|db| Ok(crate::native_project::task_root(db, task)? != root
                 || cortex_core::workspace::worktrees::assignments::root_on(db, task, assignment)?.is_some()))? {
                 return Ok(None);

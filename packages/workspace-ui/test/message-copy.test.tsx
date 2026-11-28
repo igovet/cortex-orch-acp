@@ -15,6 +15,7 @@ beforeEach(() => {
 afterEach(() => {
   dispose?.(); dispose = undefined; document.body.innerHTML = ""; localStorage.clear();
   Reflect.deleteProperty(navigator, "clipboard");
+  Reflect.deleteProperty(document, "execCommand");
 });
 const settle = async () => { for (let i = 0; i < 8; i++) await flush(); };
 const $ = <T extends Element = HTMLElement>(selector: string) => document.querySelector<T>(selector);
@@ -96,6 +97,36 @@ it("copies a steer and the brief from their meta lines without changing a byte",
   expect(written).toEqual([STEER, "Task brief with a [link](https://b.example)"]);
 });
 
+it("supplies the exact message to a synchronously accepted copy event without touching the document selection", async () => {
+  await mount();
+  const owner = copyAfter(".mine"), selection = window.getSelection()!;
+  selection.selectAllChildren(owner.message.querySelector("h1")!);
+  const previous = selection.toString();
+  const setData = vi.fn();
+  Object.defineProperty(document, "execCommand", { configurable: true, value: (name: string) => {
+    expect(name).toBe("copy");
+    const event = new Event("copy", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "clipboardData", { value: { setData } });
+    document.dispatchEvent(event);
+    return event.defaultPrevented;
+  } });
+  owner.button.click();
+  expect(setData).toHaveBeenCalledExactlyOnceWith("text/plain", OWNER);
+  await settle();
+  expect(selection.toString()).toBe(previous);
+  expect(navigator.clipboard.writeText).not.toHaveBeenCalled();
+  expect(owner.tools.querySelector(".ws-copy-note")?.textContent).toBe("Copied");
+  document.dispatchEvent(new Event("copy", { bubbles: true, cancelable: true }));
+  expect(setData).toHaveBeenCalledTimes(1);
+});
+
+it("falls back to the asynchronous clipboard when the command supplied no text", async () => {
+  await mount();
+  Object.defineProperty(document, "execCommand", { configurable: true, value: () => true });
+  copyAfter(".mine").button.click(); await settle();
+  expect(written).toEqual([OWNER]);
+});
+
 it("says nothing was copied when the clipboard refuses, and confirms nothing", async () => {
   await mount();
   refuse = true;
@@ -105,6 +136,13 @@ it("says nothing was copied when the clipboard refuses, and confirms nothing", a
   const status = owner.tools.querySelector(".ws-copy-note")!;
   expect(status.textContent).toBe("Not copied");
   expect(status.textContent).not.toContain("Copied");
+  const manual = owner.tools.querySelector("textarea")!;
+  expect(manual.value).toBe(OWNER);
+  expect(document.activeElement).toBe(manual);
+  expect([manual.selectionStart, manual.selectionEnd]).toEqual([0, OWNER.length]);
+  manual.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  expect(owner.tools.querySelector("textarea")).toBeNull();
+  expect(document.activeElement).toBe(owner.button);
 });
 
 it("confirms nothing when there is no clipboard at all", async () => {

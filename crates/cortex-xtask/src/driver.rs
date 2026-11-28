@@ -3,7 +3,7 @@
 
 use crate::debian::build_stamp;
 use crate::fsutil::{read_text, write_text};
-use crate::json::{dumps, parse, Format, Res, Value};
+use crate::json::{Format, Res, Value, dumps, parse};
 use crate::package::payload_files;
 use crate::proc::{output, run};
 use sha2::{Digest, Sha256};
@@ -30,6 +30,8 @@ const SKIP: &[&str] = &["node_modules", "target", "dist", "__pycache__"];
 
 pub struct Options {
     pub build_stamp: Option<String>,
+    pub output_root: Option<PathBuf>,
+    pub verified_source_inputs: Option<PathBuf>,
     pub release: bool,
     pub local_release: bool,
     pub ci_dev: bool,
@@ -48,6 +50,8 @@ impl Options {
     pub fn parse(args: &[String]) -> Res<Options> {
         let mut o = Options {
             build_stamp: None,
+            output_root: None,
+            verified_source_inputs: None,
             release: false,
             local_release: false,
             ci_dev: false,
@@ -74,6 +78,10 @@ impl Options {
             };
             match name {
                 "--build-stamp" => o.build_stamp = Some(build_stamp(&value(name)?)?.to_string()),
+                "--output-root" => o.output_root = Some(PathBuf::from(value(name)?)),
+                "--verified-source-inputs" => {
+                    o.verified_source_inputs = Some(PathBuf::from(value(name)?))
+                }
                 "--release" => o.release = true,
                 "--local-release" => o.local_release = true,
                 "--ci-dev" => o.ci_dev = true,
@@ -133,6 +141,13 @@ impl Options {
         }
         if o.prior_archive.is_some() && !o.check_installed {
             return Err("--prior-archive requires --check-installed".into());
+        }
+        if o.verified_source_inputs.is_some()
+            && (o.output_root.is_none() || o.resume.is_some() || o.release || o.ci_dev)
+        {
+            return Err(
+                "--verified-source-inputs requires a fresh local build with --output-root".into(),
+            );
         }
         Ok(o)
     }
@@ -447,6 +462,45 @@ fn readable(dir: &Path) -> Res<()> {
     Ok(())
 }
 
+/// A release build may stage only bytes from the exact source observation
+/// supplied by its owner-side runtime. Source and Docker recipe are checked
+/// from their copied paths, never from the live checkout again.
+fn verify_build_inputs(source: &Path, context: &Path, hashes: &Value) -> Res<()> {
+    fn verify(path: &Path, relative: &Path, hashes: &Value) -> Res<()> {
+        let name = relative.to_str().ok_or("non-UTF8 build input")?;
+        let expected = hashes.get(name).and_then(Value::as_str);
+        if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+            || expected.is_none()
+            || expected != Some(sha256_file(path)?.as_str())
+        {
+            return Err(format!("build input did not match verified source: {name}"));
+        }
+        Ok(())
+    }
+    let mut dirs = vec![source.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                dirs.push(path);
+            } else {
+                verify(&path, path.strip_prefix(source).unwrap(), hashes)?;
+            }
+        }
+    }
+    for (staged, original) in [
+        ("Dockerfile", "packaging/container/Dockerfile"),
+        ("build.sh", "packaging/container/build.sh"),
+        (
+            "node-checksums.json",
+            "packaging/engines/node-checksums.json",
+        ),
+    ] {
+        verify(&context.join(staged), Path::new(original), hashes)?;
+    }
+    Ok(())
+}
+
 // --- orchestration -------------------------------------------------------------------------
 
 fn require_release(root: &Path, channel: &str) -> Res<()> {
@@ -580,7 +634,11 @@ pub fn build_deb(root: &Path, o: &Options) -> Res<()> {
     if o.release || o.ci_dev {
         require_release(root, channel)?;
     }
-    let output_root = root.join(".workspace-build");
+    let output_root = match &o.output_root {
+        Some(path) if path.is_absolute() => path.clone(),
+        Some(_) => return Err("--output-root must be absolute".into()),
+        None => root.join(".workspace-build"),
+    };
     if fs::symlink_metadata(&output_root)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
@@ -610,7 +668,28 @@ pub fn build_deb(root: &Path, o: &Options) -> Res<()> {
     for name in ["artifacts", "input"] {
         let _ = fs::remove_dir_all(out.join(name));
     }
-    snapshot(root, &out.join("input"))?;
+    // Do not expose a second writable route to /source through the /build
+    // mount when taking part in release qualification.
+    let verified = o
+        .verified_source_inputs
+        .as_ref()
+        .map(|manifest| {
+            let metadata = fs::symlink_metadata(manifest).map_err(|e| e.to_string())?;
+            if !manifest.is_absolute() || !metadata.is_file() || metadata.len() > 32 * 1024 * 1024 {
+                return Err("invalid verified source manifest".into());
+            }
+            parse(&read_text(manifest)?)
+        })
+        .transpose()?;
+    let frozen = verified
+        .as_ref()
+        .map(|_| crate::proc::TempDir::new("release-build-input-"))
+        .transpose()?;
+    let input = frozen
+        .as_ref()
+        .map(|dir| dir.0.join("source"))
+        .unwrap_or_else(|| out.join("input"));
+    snapshot(root, &input)?;
     // Only the reviewed recipe and Node checksums form the image build context.
     let context = out.join("context");
     fs::create_dir_all(&context).map_err(|e| e.to_string())?;
@@ -629,7 +708,10 @@ pub fn build_deb(root: &Path, o: &Options) -> Res<()> {
         }
         fs::copy(&source, context.join(name)).map_err(|e| format!("{}: {e}", source.display()))?;
     }
-    let rust = toolchain_channel(root)?;
+    if let Some(verified) = &verified {
+        verify_build_inputs(&input, &context, verified)?;
+    }
+    let rust = toolchain_channel(&input)?;
     let env = container_env(&out)?;
     let engine = o.engine.as_str();
     let with_env = |c: &mut Command| {
@@ -677,7 +759,7 @@ pub fn build_deb(root: &Path, o: &Options) -> Res<()> {
             "--mount",
             &format!(
                 "type=bind,source={},target=/source,readonly",
-                out.join("input").display()
+                input.display()
             ),
         ])
         .args([
@@ -807,7 +889,7 @@ pub fn build_deb(root: &Path, o: &Options) -> Res<()> {
     let mut printed = Value::obj();
     printed.set(
         "output",
-        Value::str(out.strip_prefix(root).unwrap().display().to_string()),
+        Value::str(out.strip_prefix(root).unwrap_or(&out).display().to_string()),
     );
     for (k, v) in manifest.as_obj().unwrap() {
         printed.set(k, v.clone());
@@ -873,5 +955,59 @@ mod tests {
         assert!(a(&["--jobs", "17"]).is_err());
         assert!(a(&["--resume", "build-ab_12345"]).is_ok());
         assert!(a(&["--resume", "build-AB"]).is_err());
+        assert!(a(&["--verified-source-inputs", "files.json"]).is_err());
+        assert!(
+            a(&[
+                "--local-release",
+                "--output-root",
+                "/outside",
+                "--verified-source-inputs",
+                "/private/files.json"
+            ])
+            .is_ok()
+        );
+        assert!(
+            a(&[
+                "--release",
+                "--output-root",
+                "/outside",
+                "--verified-source-inputs",
+                "/private/files.json"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn release_source_checks_staged_recipe_and_rejects_unknown_files() {
+        let temp = crate::proc::TempDir::new("release-verified-source-").unwrap();
+        let source = temp.0.join("source");
+        let context = temp.0.join("context");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&context).unwrap();
+        fs::write(source.join("file.rs"), "original").unwrap();
+        let mut hashes = Value::obj();
+        hashes.set(
+            "file.rs",
+            Value::str(sha256_file(&source.join("file.rs")).unwrap()),
+        );
+        for (staged, original) in [
+            ("Dockerfile", "packaging/container/Dockerfile"),
+            ("build.sh", "packaging/container/build.sh"),
+            (
+                "node-checksums.json",
+                "packaging/engines/node-checksums.json",
+            ),
+        ] {
+            let path = context.join(staged);
+            fs::write(&path, staged).unwrap();
+            hashes.set(original, Value::str(sha256_file(&path).unwrap()));
+        }
+        assert!(verify_build_inputs(&source, &context, &hashes).is_ok());
+        fs::write(context.join("build.sh"), "replacement").unwrap();
+        assert!(verify_build_inputs(&source, &context, &hashes).is_err());
+        fs::write(context.join("build.sh"), "build.sh").unwrap();
+        fs::write(source.join("ignored.rs"), "extra").unwrap();
+        assert!(verify_build_inputs(&source, &context, &hashes).is_err());
     }
 }

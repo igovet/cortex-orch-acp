@@ -674,6 +674,16 @@ pub fn snapshot_for(
         "plan_summary":plan_summary(db, task, plan.as_deref())?,"current_nodes":nodes,"sources":sources,"attempts":attempts,
         "unresolved_commands":unresolved,"command_events_not_restated":command_events.min(COMMAND_EVENT_COUNT_LIMIT),
         "access_mode":crate::access::current(db,task)?,"clipping":notices});
+    let external_waits = crate::lifecycle::waits::external_job_wait_history(db, task, own_assignment)?;
+    if !external_waits.is_empty() {
+        context["external_job_wait_history"] = json!({"recent":external_waits,
+            "note":"These are earlier observations of an existing external job. Observe that same job if still relevant. A replacement session does not replay the old wait, start the job, or treat its stated status as verification."});
+    }
+    let command_waits = crate::lifecycle::waits::command_wait_history(db, task, own_assignment)?;
+    if !command_waits.is_empty() {
+        context["command_wait_history"] = json!({"recent":command_waits,
+            "note":"Retained outcomes of selected waits. Do not replay a command or cite another attempt's receipt as your own evidence."});
+    }
     if let Some(advice) = crate::lifecycle::plan::previous_consultation(db, task, revision)? {
         context["previous_consultation"] = advice;
     }

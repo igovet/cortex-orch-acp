@@ -3,6 +3,8 @@
 #[cfg(test)]
 #[path = "native_worktree_execution_tests.rs"]
 mod worktree_execution_tests;
+#[path = "native_worker_question.rs"]
+pub(super) mod worker_question;
 use cortex_core::{
     channels::{self, Credential, Identity, Principal},
     lifecycle::{
@@ -281,6 +283,9 @@ pub trait ClientPermissions: Send + Sync {
         request: &'a Value,
     ) -> FutureResult<'a, PermissionDecision>;
 }
+#[cfg(feature = "test-observations")]
+type ProjectReadObserver = Arc<dyn Fn(&str) + Send + Sync>;
+
 pub struct NativeHost {
     pub(super) workspace_state: Option<PathBuf>,
     pub(super) mcp: crate::native_mcp::Registry,
@@ -293,6 +298,8 @@ pub struct NativeHost {
     pub(super) capacity_changed: Arc<tokio::sync::Notify>,
     pub(super) route_holds: Arc<crate::native_route_hold::Holds>,
     pub(super) guidance_changed: Arc<tokio::sync::Notify>,
+    #[cfg(feature = "test-observations")]
+    project_read_observer: std::sync::RwLock<Option<ProjectReadObserver>>,
     #[cfg(test)]
     pub(super) guidance_read_busy: Arc<tokio::sync::Notify>,
     #[cfg(test)]
@@ -301,6 +308,13 @@ pub struct NativeHost {
     pub(super) guidance_question_wait: tokio::sync::Notify,
 }
 impl NativeHost {
+    /// Test-only observation inside the regular file capture lane.
+    #[doc(hidden)]
+    #[cfg(feature = "test-observations")]
+    pub fn bind_project_read_observer(&self, observer: ProjectReadObserver) {
+        *self.project_read_observer.write().unwrap() = Some(observer);
+    }
+
     pub(super) async fn execution_checkout(
         &self, task: &str, owner: &OwnerEpoch,
     ) -> CoreResult<cortex_core::workspace::worktrees::ExecutionCheckout> {
@@ -362,7 +376,7 @@ impl NativeHost {
         recover: bool,
         shared: bool,
     ) -> CoreResult<Self> {
-        let root = key.root().to_owned();
+        let root = key.checkout_root().to_owned();
         let home_store_enabled = key.store_root().is_some();
         let executor = Arc::new(if shared {
             StoreExecutor::open_shared(key)?
@@ -414,6 +428,8 @@ impl NativeHost {
             capacity_changed: Arc::new(tokio::sync::Notify::new()),
             route_holds: Default::default(),
             guidance_changed: Default::default(),
+            #[cfg(feature = "test-observations")]
+            project_read_observer: Default::default(),
             #[cfg(test)]
             guidance_read_busy: Default::default(),
             #[cfg(test)]
@@ -428,18 +444,19 @@ impl NativeHost {
         goal: String,
         owner: String,
     ) -> CoreResult<OwnerEpoch> {
-        let root = self.root.clone();
-        receive(self.executor.write(move |db| {
+        self.executor.owner_publication(move |store| store.write(|db| {
+            let root = store.key().checkout_root();
+            store.bind_task_checkout(db)?;
             if task.is_empty() || goal.trim().is_empty() { return Err(CoreError::Refused("invalid_task")); }
             db.execute("INSERT INTO tasks VALUES (?,?,?)", (&task,root.to_str(),cortex_core::now()))?;
             db.execute("INSERT INTO runtime_tasks(task_id,state,goal,created_at,updated_at) VALUES (?,'PLANNING',?,?,?)",
                 (&task,&goal,cortex_core::now(),cortex_core::now()))?;
             let epoch=cortex_core::ownership::acquire_tx(db,&task,&owner,None)?;
             lifecycle::event_tx(db,&task,"TASK_CREATED",json!({"execution_host":"rust"}))?;
-            cortex_core::routing::snapshot_tx(db, &task, &root)?;
+            cortex_core::routing::snapshot_tx(db, &task, root)?;
             lifecycle::event_tx(db,&task,"TASK_STATE_CHANGED",json!({"previous":"CREATED","state":"PLANNING"}))?;
             Ok(epoch)
-        })?).await
+        })).await
     }
     /// Trusted desktop binding; no new owner, engine, or legacy-task adoption.
     pub async fn bind_workspace(
@@ -927,6 +944,7 @@ impl NativeHost {
             }
         }
         let policy = Arc::new(CorePolicy {
+            worker_question: tokio::sync::Mutex::new(()),
             workspace_state: self.workspace_state.clone(),
             commands: self.commands.clone(),
             routes: self.routes.read().unwrap().clone(),
@@ -952,6 +970,8 @@ impl NativeHost {
                 assignment.is_some(),
             ),
             guidance_changed: self.guidance_changed.clone(),
+            #[cfg(feature = "test-observations")]
+            project_read_observer: self.project_read_observer.read().unwrap().clone(),
             #[cfg(test)]
             guidance_read_busy: self.guidance_read_busy.clone(),
             #[cfg(test)]
@@ -1630,6 +1650,8 @@ const REVOKED_FINISH_GRACE: Duration = cortex_engine::engine::TERMINAL_PROMPT_GR
 const REVOKED_CANCEL_GRACE: Duration = Duration::from_secs(25);
 pub(crate) enum SessionWait {
     Open(Option<Duration>),
+    Command(tokio::sync::watch::Receiver<bool>),
+    ExternalJob(Duration),
     Ready,
     None,
 }
@@ -1772,18 +1794,16 @@ impl SessionDriver {
             .await
             .map_err(|_| CoreError::Refused("channel_authority_refused"))?;
         // Normal and active-steering channels both authenticate as coordinator.
-        // OpenCode already gets the language in its per-prompt instruction prefix.
+        // Read the current selection for every coordinator prompt, including reused sessions.
         let prepared_from = std::time::Instant::now();
         let identity_task = identity.task.clone();
-        let language_task = (identity.role == "coordinator"
-            && matches!(self.engine_kind, EngineKind::Claude | EngineKind::Codex))
-        .then_some(identity.task);
+        let coordinator = identity.role == "coordinator";
         let c = self.credential.clone();
         let (delivery, capsule, owner_evidence, live_steering, handoff, language, timing_category) = receive(self.executor.write(move |db| {
             let (delivery, capsule) = cortex_core::recovery_context::delivery_tx(db, &c)?;
             let timing_category = crate::native_timing::turn_category(db, &identity_task, &identity.role, identity.stage.as_deref())?;
-            let language = language_task
-                .map(|task| cortex_core::assignment_brief::record_language_tx(db, &task))
+            let language = coordinator
+                .then(|| cortex_core::assignment_brief::record_language_tx(db, &identity_task))
                 .transpose()?;
             let owner_evidence = if identity.stage.as_deref() == Some(lifecycle::obstacles::DECISION_STAGE) {
                 Some(cortex_core::recovery_context::decision_inline(db, &identity_task)?)
@@ -1825,6 +1845,8 @@ impl SessionDriver {
             Some(entries) => format!("Complete prior owner answers (runtime data):\n{}\n\n", serde_json::to_string(entries)?),
             None => String::new(),
         };
+        let display_locale = language.unwrap_or("en");
+        let mut display_language = display_language::Stream::new(display_locale);
         let brief = match language {
             Some(language) => {
                 let directive = crate::native_instructions::coordinator_language_directive(language);
@@ -1842,6 +1864,9 @@ impl SessionDriver {
             .await
             .map_err(engine_error_to_core)?;
         let worker = identity.role == "worker";
+        if worker {
+            prompt = format!("{}\n\n{prompt}", crate::native_instructions::WORKER_LANGUAGE_DIRECTIVE);
+        }
         // This worktree's engine is restricted to read-only mode and all
         // native permission requests and external MCP effects are refused.
         // Changes through its Cortex tools have their own receipts.
@@ -2021,6 +2046,7 @@ impl SessionDriver {
                     event=self.engine.next_event()=>{
                         match event {
                             Some(Event::Update(params))=>{
+                                let Some(params) = normalize_mcp_notice(params, self.engine_kind, display_locale) else { continue; };
                                 updates+=1;
                                 self.policy.turn_guard.touch();
                                 if !tripped && params["sessionId"] == self.session.id() {
@@ -2038,7 +2064,10 @@ impl SessionDriver {
                                 if tripped && degenerate::agent_text(&params["update"]) {
                                     continue;
                                 }
-                                compacted |= self.record_prompt_update(params, handoff, &mut reply_chunk).await?;
+                                let visible = if tripped { vec![params] } else { display_language.push(params) };
+                                for update in visible {
+                                    compacted |= self.record_prompt_update(update, handoff, &mut reply_chunk).await?;
+                                }
                             }
                             Some(Event::TransportClosed)|None=>break Err(Error::Closed),
                             _=>{}
@@ -2072,6 +2101,7 @@ impl SessionDriver {
         // queued. Persist those too; never count a reply as activity evidence.
         for event in self.engine.drain_events().await {
             if let Event::Update(params) = event {
+                let Some(params) = normalize_mcp_notice(params, self.engine_kind, display_locale) else { continue; };
                 updates += 1;
                 if !tripped && params["sessionId"] == self.session.id() {
                     if let Some(trip) = watch.observe(&params["update"]) {
@@ -2083,7 +2113,15 @@ impl SessionDriver {
                 if tripped && degenerate::agent_text(&params["update"]) {
                     continue;
                 }
-                compacted |= self.record_prompt_update(params, handoff, &mut reply_chunk).await?;
+                let visible = if tripped { vec![params] } else { display_language.push(params) };
+                for update in visible {
+                    compacted |= self.record_prompt_update(update, handoff, &mut reply_chunk).await?;
+                }
+            }
+        }
+        if !tripped {
+            for update in display_language.finish() {
+                compacted |= self.record_prompt_update(update, handoff, &mut reply_chunk).await?;
             }
         }
         // A degenerate turn is never settled as an ordinary reply, whether the engine
@@ -2266,6 +2304,7 @@ impl SessionDriver {
         if let Some(handoff) = handoff.filter(|_| reply_chunk.is_none()) {
             let update = &params["update"];
             if update["sessionUpdate"] == "agent_message_chunk" && update["content"]["type"] == "text"
+                && update["_meta"]["cortexLanguageDiagnostic"] != true
                 && update["content"]["text"].as_str().is_some_and(|text| !text.trim().is_empty())
             {
                 *reply_chunk = crate::native_activity::record_steering_reply(
@@ -2589,6 +2628,15 @@ impl SessionDriver {
                 }
             }
             drop(rows);
+            if let Some(task) = &task {
+                for wait in waits::projection_tx(db, task)? {
+                    if wait["kind"] == "command" && wait["channel_id"] == channel {
+                        if let Some(reference) = wait["tool_call_ref"].as_str() {
+                            refs.remove(reference);
+                        }
+                    }
+                }
+            }
             // The turn ended with this assignment still open on this channel and no
             // result: the worker has not finished, so the same session is asked to.
             let open: bool = db.query_row(
@@ -2681,33 +2729,131 @@ impl SessionDriver {
     pub(crate) async fn wait_state(&self) -> CoreResult<SessionWait> {
         let c = self.credential.clone();
         let session = self.session.id().to_owned();
-        receive(self.executor.write(move |db| {
+        let (state, pending) = receive(self.executor.write(move |db| {
             let (task, assignment, coordinator): (String, String, bool) = db.query_row(
                 "SELECT task_id,idempotency_key,role_id='orchestrator' FROM delegation_provisioning WHERE channel_id=?",
                 [&c.channel_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
             if coordinator {
                 let state = lifecycle::skill_proposals::continuation(db, &task, &c.channel_id, false)?;
-                return Ok(match state.as_deref() {
+                return Ok((match state.as_deref() {
                     Some("ready") => SessionWait::Ready,
                     Some("open") => SessionWait::Open(None),
                     _ => SessionWait::None,
-                });
+                }, None));
             }
             let Some(mut wait) = waits::current_tx(db, &task, &assignment)? else {
-                return Ok(SessionWait::None);
+                return Ok((SessionWait::None, None));
             };
             if wait["channel_id"] != c.channel_id || wait["engine_session_ref"] != session {
-                return Ok(SessionWait::None);
+                return Ok((SessionWait::None, None));
             }
+            if wait["kind"] == "external_job" && wait["status"] == "open" {
+                return Ok((SessionWait::None, Some(wait)));
+            }
+            waits::refresh_command_tx(db, &mut wait, false)?;
             let retry = scheduler::policy::poll_access_tx(db, &mut wait, &cortex_core::now())?;
-            Ok(match wait["status"].as_str() {
+            let command = if wait["kind"] == "command" && wait["status"] == "open" {
+                Some(wait.clone())
+            } else { None };
+            Ok((match wait["status"].as_str() {
                 Some("open") => SessionWait::Open(retry),
                 Some("ready") => SessionWait::Ready,
                 _ => SessionWait::None,
+            }, command))
+        })?).await?;
+        let Some(pending) = pending else { return Ok(state) };
+        if pending["kind"] == "external_job" {
+            return self.observe_external_job(&pending).await;
+        }
+        let (task, assignment, reference) = (
+            waits_ref(&pending, "task_id")?.to_owned(),
+            waits_ref(&pending, "assignment_ref")?.to_owned(),
+            waits_ref(&pending, "tool_call_ref")?.to_owned(),
+        );
+        let monitor = self.policy.commands.lock().await.get(&reference)
+            .filter(|command| command.task == task).map(|command| command.done.clone());
+        if let Some(done) = monitor.filter(|done| !*done.borrow()) {
+            return Ok(SessionWait::Command(done));
+        }
+        // Removal/closure of the owned monitor follows its settlement attempt.
+        // Check the durable receipt again before treating missing evidence as unknown.
+        receive(self.executor.write(move |db| {
+            let Some(mut wait) = waits::current_tx(db, &task, &assignment)? else { return Ok(SessionWait::None) };
+            if wait["kind"] != "command" || wait["tool_call_ref"] != reference { return Ok(SessionWait::None); }
+            waits::refresh_command_tx(db, &mut wait, true)?;
+            Ok(match wait["status"].as_str() {
+                Some("ready") => SessionWait::Ready,
+                Some("open") => SessionWait::Open(None),
+                _ => SessionWait::None,
             })
-        })?)
-        .await
+        })?).await
+    }
+    async fn observe_external_job(&self, wait: &Value) -> CoreResult<SessionWait> {
+        use crate::external_job_artifact::{self, Observation};
+        fn clock_ms() -> i64 {
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default().as_millis().try_into().unwrap_or(i64::MAX)
+        }
+        fn timestamp(wait: &Value, name: &str) -> CoreResult<i64> {
+            wait[name].as_i64().ok_or(CoreError::Refused("invalid_worker_wait"))
+        }
+        if wait["continuation_required"] == true {
+            return Ok(SessionWait::None);
+        }
+        let now = clock_ms();
+        let deadline = timestamp(wait, "deadline_ms")?;
+        let next = timestamp(wait, "next_probe_ms")?.min(deadline);
+        if now < next {
+            return Ok(SessionWait::ExternalJob(Duration::from_millis((next - now) as u64)));
+        }
+        let identity = self.policy.identity(true).await.map_err(|error| match error {
+            Error::Refused(code) => CoreError::Refused(code),
+            _ => CoreError::Refused("external_job_authority_unavailable"),
+        })?;
+        if wait["task_id"] != identity.task || wait["attempt_id"] != identity.attempt
+            || wait["assignment_ref"].as_str() != identity.assignment.as_deref()
+        {
+            return Ok(SessionWait::None);
+        }
+        let root = self.policy.root.clone();
+        let now = clock_ms();
+        let (state, reason) = if now >= deadline {
+            ("deadline", Some("external_job_deadline"))
+        } else {
+            let path = wait["job"]["path"].as_str().ok_or(CoreError::Refused("invalid_worker_wait"))?.to_owned();
+            let run = waits_ref(&wait["job"], "run_id")?.to_owned();
+            let probe_root = root.clone();
+            let observation = tokio::time::timeout(
+                Duration::from_millis((deadline - now).min(3_000) as u64),
+                tokio::task::spawn_blocking(move || external_job_artifact::observe(&probe_root, &path, &run)),
+            ).await;
+            match observation {
+                Ok(Ok(Observation::Pending(reason))) => ("pending", Some(reason)),
+                Ok(Ok(Observation::Running)) => ("running", None),
+                Ok(Ok(Observation::Success)) => ("success", None),
+                Ok(Ok(Observation::Failure)) => ("failure", None),
+                Ok(Ok(Observation::Error(reason))) => ("error", Some(reason)),
+                _ => ("error", Some("external_job_probe_unavailable")),
+            }
+        };
+        let event_id = timestamp(wait, "event_id")?;
+        let wait_id = waits_ref(wait, "wait_id")?.to_owned();
+        let assignment = identity.assignment.clone().ok_or(CoreError::Refused("worker_required"))?;
+        let c = self.credential.clone();
+        let observed = receive(self.executor.write(move |db| {
+            let current = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
+            if current != identity || crate::native_project::identity_root(db, &current)? != root {
+                return Err(CoreError::Refused("channel_identity_changed"));
+            }
+            waits::observe_external_job_tx(db, &current.task, &assignment, &wait_id, event_id, state, reason)
+        })?).await?;
+        let Some(observed) = observed else { return Ok(SessionWait::ExternalJob(Duration::from_millis(200))); };
+        if observed["status"] == "ready" {
+            return Ok(SessionWait::Ready);
+        }
+        let next = timestamp(&observed, "next_probe_ms")?.min(deadline);
+        Ok(SessionWait::ExternalJob(Duration::from_millis(next.saturating_sub(clock_ms()).max(0) as u64)))
     }
     pub async fn continue_answer(&self) -> CoreResult<bool> {
         let c = self.credential.clone();
@@ -2977,7 +3123,18 @@ async fn settle(
     }).await
 }
 /// Concrete default-deny composition. Unsupported tools are not advertised.
+fn waits_ref<'a>(arguments: &'a Value, key: &str) -> CoreResult<&'a str> {
+    arguments[key].as_str().filter(|v| !v.is_empty() && v.chars().count() <= 128)
+        .ok_or(CoreError::Refused("invalid_worker_wait"))
+}
+
+enum BatchMember {
+    Reply(Value),
+    ProjectRead(Option<crate::native_project::ProjectRead>),
+}
+
 struct CorePolicy {
+    worker_question: tokio::sync::Mutex<()>,
     workspace_state: Option<PathBuf>,
     commands: crate::native_commands::Running,
     routes: Option<Arc<dyn crate::native_runtime::NativeRoutes>>,
@@ -2997,6 +3154,8 @@ struct CorePolicy {
     /// Per-turn bounds on repeated calls, call volume and silence.
     turn_guard: crate::native_turn_guard::TurnGuard,
     guidance_changed: Arc<tokio::sync::Notify>,
+    #[cfg(feature = "test-observations")]
+    project_read_observer: Option<ProjectReadObserver>,
     #[cfg(test)]
     guidance_read_busy: Arc<tokio::sync::Notify>,
     #[cfg(test)]
@@ -3356,6 +3515,8 @@ impl GatewayCore for CorePolicy {
                 | "replan_request"
                 | "scope_request"
                 | "escalation_request"
+                | "command_wait"
+                | "external_job_wait"
         ) || crate::native_documents::supports(name)
             || crate::native_access::supports(name)
             || crate::native_sprint_plan::supports(name)
@@ -3368,6 +3529,15 @@ impl GatewayCore for CorePolicy {
     }
     fn supports_channel(&self, channel: &Channel, name: &str) -> bool {
         crate::native_instructions::supports(channel.stage.as_deref(), name)
+    }
+    fn independent_read(&self, name: &str, arguments: &Value) -> bool {
+        crate::native_documents::read_only(name)
+            || matches!(name, "read_skill" | "list_route_options")
+            || (name == "read_capsule" && arguments["review_coverage"] == true)
+            || (name == "project_read" && arguments["path"].as_str().is_some_and(|path| {
+                !path.starts_with('/') && crate::native_project::safe(path).is_ok()
+                    && crate::native_project::protected(&self.root, path).is_none()
+            }))
     }
     fn authenticate<'a>(&'a self, credentials: &'a Credentials) -> FutureResult<'a, Channel> {
         Box::pin(async move {
@@ -3400,7 +3570,7 @@ impl GatewayCore for CorePolicy {
             // A turn that keeps repeating a refused call, re-reads an unchanged result or
             // calls tools without end is ended (see `native_turn_guard`).
             let key = crate::native_turn_guard::call_key(name, &arguments);
-            let _in_flight = match self.turn_guard.enter(name) {
+            let in_flight = match self.turn_guard.enter(name) {
                 Ok(call) => call,
                 Err(code) => return Ok(crate::native_tool_errors::reply(code)),
             };
@@ -3428,12 +3598,12 @@ impl GatewayCore for CorePolicy {
                     Ok(v) if v["isError"] == true => {
                         let code = v["structuredContent"]["code"].as_str()
                             .or_else(|| v["structuredContent"]["error"].as_str()).unwrap_or("tool_error");
-                        self.turn_guard.finish(name, key, Outcome::Refused(code));
+                        in_flight.finish(name, key, Outcome::Refused(code));
                     }
-                    Ok(v) => self.turn_guard.finish(name, key, Outcome::Result(v)),
+                    Ok(v) => in_flight.finish(name, key, Outcome::Result(v)),
                     Err(error) => {
                         let code = format!("{error:?}");
-                        self.turn_guard.finish(name, key, Outcome::Refused(&code));
+                        in_flight.finish(name, key, Outcome::Refused(&code));
                     }
                 }
             }
@@ -3523,6 +3693,107 @@ impl CorePolicy {
         }).map_err(tool_error)?).await.map_err(tool_error)
     }
 
+    async fn observe_project_read(
+        &self,
+        expected: &Channel,
+        args: &Value,
+    ) -> cortex_engine::Result<Option<crate::native_project::ProjectRead>> {
+        use crate::native_project::{PreparedRead, ProjectRead};
+
+        let Some(path) = args["path"].as_str() else { return Ok(None) };
+        if path == "." || crate::native_project::safe(path).is_err()
+            || crate::native_project::protected(&self.root, path).is_some()
+        {
+            return Ok(None);
+        }
+        let path = path.to_owned();
+        let (c, expected) = (self.credential.clone(), expected.clone());
+        let (root, worktree) = (self.root.clone(), self.worktree.clone());
+        let (authority, root, binding, folder) = receive(self.executor.read_store(move |store| {
+            let i = store.read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true))?;
+            if !same(&i, &expected) {
+                return Err(CoreError::Refused("channel_identity_changed"));
+            }
+            let Some(worktree) = worktree else {
+                let root = store.key().checkout_root().to_owned();
+                let folder = crate::native_project::open_project_root(&root)?;
+                return Ok((i, root, None, folder));
+            };
+            let binding = crate::native_project::checkout_binding(store, &i)?
+                .ok_or(CoreError::Refused("worktree_binding_invalid"))?;
+            if binding["root"].as_str().map(std::path::Path::new) != Some(root.as_path())
+                || binding["id"].as_str() != Some(worktree.as_str())
+            {
+                return Err(CoreError::Refused("worktree_binding_invalid"));
+            }
+            let folder = crate::native_project::open_project_root(&root)?;
+            Ok((i, root, Some(binding), folder))
+        }).map_err(tool_error)?).await.map_err(tool_error)?;
+        let io_root = root.clone();
+        let io_path = path.clone();
+        #[cfg(feature = "test-observations")]
+        let observer = self.project_read_observer.clone();
+        let file = tokio::task::spawn_blocking(move || {
+            #[cfg(feature = "test-observations")]
+            if let Some(observer) = observer {
+                observer(&io_path);
+            }
+            PreparedRead::capture(&io_root, &folder, &io_path)
+        })
+            .await
+            .map_err(|_| Error::Refused("project_read_interrupted"))?;
+        Ok(match file {
+            Ok(None) => None,
+            Ok(Some(file)) => Some(ProjectRead { authority, root, path, binding, file: Ok(file) }),
+            Err(error) => Some(ProjectRead { authority, root, path, binding, file: Err(error) }),
+        })
+    }
+
+    async fn commit_project_read(
+        &self,
+        expected: &Channel,
+        args: Value,
+        batched: bool,
+        observed: crate::native_project::ProjectRead,
+    ) -> cortex_engine::Result<Value> {
+        let (c, expected) = (self.credential.clone(), expected.clone());
+        let result = receive(self.executor.publication(move |store| {
+            let i = store.read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true))?;
+            if !same(&i, &expected) {
+                return Err(CoreError::Refused("channel_identity_changed"));
+            }
+            observed.deliver(store, &i, &c, &args, batched)
+        }).map_err(tool_error)?).await.map_err(tool_error)?;
+        Ok(match result {
+            Ok(value) => crate::native_tool_errors::enrich(value),
+            Err(error) => crate::native_tool_errors::reply(error.code()),
+        })
+    }
+
+    /// Run adjacent independent observations together. Writer-only members and
+    /// multiple pages of the same file or report keep their receipt ordering.
+    fn batch_group(calls: &[Value]) -> usize {
+        const CONCURRENCY: usize = 3;
+        let mut paths = std::collections::BTreeSet::new();
+        let mut reports = std::collections::BTreeSet::new();
+        let mut count = 0;
+        for call in calls.iter().take(CONCURRENCY) {
+            let independent = match call["tool"].as_str() {
+                Some("project_read") => call["arguments"]["path"].as_str().is_some_and(|path| {
+                    path != "." && crate::native_project::safe(path).is_ok() && paths.insert(path)
+                }),
+                Some("read_report") => call["arguments"]["report_id"].as_str()
+                    .is_some_and(|id| reports.insert(id)),
+                Some("read_draft" | "list_reports" | "tools_discover" | "list_route_options" | "read_skill") => true,
+                Some("read_capsule") => call["arguments"]["review_coverage"] == true,
+                _ => false,
+            };
+            if !independent { break; }
+            count += 1;
+        }
+        count.max(1)
+    }
+
     /// Preflight the whole batch, then dispatch each item with current authority.
     async fn batch(
         &self,
@@ -3550,34 +3821,62 @@ impl CorePolicy {
         let started = std::time::Instant::now();
         let (mut results, mut executed) = (Vec::new(), 0usize);
         let mut skill_deliveries = Vec::new();
-        for call in calls {
-            let (id, tool) = (
-                call["id"].clone(),
-                call["tool"].as_str().unwrap_or("").to_owned(),
-            );
-            if started.elapsed() >= crate::native_batch::ADMISSION {
+        let mut replies = Vec::new().into_iter();
+        for (index, call) in calls.iter().enumerate() {
+            if replies.len() == 0 {
+                let remaining = &calls[index..];
+                let group = &remaining[..Self::batch_group(remaining)];
+                replies = futures::future::try_join_all(group.iter().map(|call| async move {
+                    let tool = call["tool"].as_str().unwrap_or_default();
+                    if started.elapsed() >= crate::native_batch::ADMISSION {
+                        return Ok(None);
+                    }
+                    // Authority loss withholds every body, including completed siblings.
+                    let i = self.identity(true).await?;
+                    if !same(&i, channel) {
+                        return Err(Error::Refused("channel_identity_changed"));
+                    }
+                    let reply = if tool == "project_read" {
+                        match self.observe_project_read(channel, &call["arguments"]).await {
+                            Ok(read) => BatchMember::ProjectRead(read),
+                            Err(error) => BatchMember::Reply(crate::native_tool_errors::finish(Err(error))?),
+                        }
+                    } else {
+                        // Box the recursive dispatch: a direct dispatch can enter batch.
+                        BatchMember::Reply(crate::native_tool_errors::finish(Box::pin(self.dispatch_call(
+                            credentials, channel, tool, call["arguments"].clone(), true,
+                        )).await)?)
+                    };
+                    let i = self.identity(true).await?;
+                    if !same(&i, channel) {
+                        return Err(Error::Refused("channel_identity_changed"));
+                    }
+                    Ok(Some(reply))
+                })).await?.into_iter();
+            }
+            let id = &call["id"];
+            let tool = call["tool"].as_str().unwrap_or_default().to_owned();
+            let Some(reply) = replies.next().expect("one outcome per batch member") else {
                 results.push(json!({"id":id,"tool":tool,"status":"not_run","reason":"batch_budget_exhausted"}));
                 continue;
-            }
-            // Authority loss is not an item failure: it withholds every body.
-            let i = self.identity(true).await?;
-            if !same(&i, channel) {
-                return Err(Error::Refused("channel_identity_changed"));
-            }
+            };
+            let reply = match reply {
+                BatchMember::Reply(reply) => reply,
+                BatchMember::ProjectRead(observed) => {
+                    // Publish coverage in request order for precisely the returned page.
+                    let arguments = call["arguments"].clone();
+                    let reply = match observed {
+                        Some(read) => self.commit_project_read(channel, arguments, true, read).await,
+                        None => Box::pin(self.dispatch_call(credentials, channel, &tool, arguments, true)).await,
+                    };
+                    let reply = crate::native_tool_errors::finish(reply)?;
+                    if !same(&self.identity(true).await?, channel) {
+                        return Err(Error::Refused("channel_identity_changed"));
+                    }
+                    reply
+                }
+            };
             executed += 1;
-            // Box the recursive dispatch: direct dispatch can itself call batch.
-            let member = Box::pin(self.dispatch_call(
-                credentials,
-                channel,
-                &tool,
-                call["arguments"].clone(),
-                true,
-            ));
-            let reply = crate::native_tool_errors::finish(member.await)?;
-            let i = self.identity(true).await?;
-            if !same(&i, channel) {
-                return Err(Error::Refused("channel_identity_changed"));
-            }
             let mut item = json!({"id":id,"tool":tool});
             if reply["isError"] == true {
                 item["status"] = json!("error");
@@ -3678,6 +3977,9 @@ impl CorePolicy {
             return Ok(crate::native_tool_errors::reply("result_too_large"));
         }
         self.record_skill_delivery(channel, skill_deliveries).await?;
+        if !same(&self.identity(true).await?, channel) {
+            return Err(Error::Refused("channel_identity_changed"));
+        }
         Ok(
             json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"isError":!complete}),
         )
@@ -3697,12 +3999,94 @@ impl CorePolicy {
             {
                 return Err(Error::Forbidden);
             }
-            self.identity(false).await?;
+            let coverage = name == "read_capsule" && arguments["review_coverage"] == true;
+            if !coverage {
+                self.identity(false).await?;
+            }
             if !self.supports(name) || !self.supports_channel(channel, name) {
                 return Err(Error::Refused("tool_not_offered"));
             }
+            if crate::native_publication_language::guarded(name) {
+                let (credential, expected) = (self.credential.clone(), channel.clone());
+                let (operation, args) = (name.to_owned(), arguments.clone());
+                let mismatch = receive(self.executor.read(move |db| {
+                    let i = channels::authenticate(db, &credential.channel_id, credential.secret(), true)?;
+                    if !same(&i, &expected) {
+                        return Err(CoreError::Refused("channel_identity_changed"));
+                    }
+                    crate::native_publication_language::live_mismatch(db, &i, &credential.channel_id, &operation, &args)
+                }).map_err(tool_error)?).await.map_err(tool_error)?;
+                if let Some((language, field)) = mismatch {
+                    return Ok(crate::native_publication_language::reply(language, &field));
+                }
+            }
+            if coverage {
+                let (credential, expected, root) = (self.credential.clone(), channel.clone(), self.root.clone());
+                let (owner, worktree) = (self.owner.clone(), self.worktree.clone());
+                let result = receive(self.executor.read_store(move |store| store.read(|db| {
+                    let i = channels::authenticate(db, &credential.channel_id, credential.secret(), true)?;
+                    if !same(&i, &expected) {
+                        return Err(CoreError::Refused("channel_identity_changed"));
+                    }
+                    if let Some(worktree) = worktree {
+                        let checkout = cortex_core::workspace::worktrees::resolve_for_assignment_on(
+                            db, store.key(), &i.task, &owner, i.assignment.as_deref(),
+                        )?;
+                        if checkout.path() != root || checkout.worktree.as_ref().map(|w| &w.id) != Some(&worktree) {
+                            return Err(CoreError::Refused("worktree_binding_invalid"));
+                        }
+                    }
+                    crate::native_context_tools::review_coverage(db, &i, &root)
+                })).map_err(tool_error)?).await;
+                return crate::native_tool_errors::outcome(result.map(crate::native_sources::reply));
+            }
             if name == "read_batch" {
                 return self.batch(credentials, channel, arguments).await;
+            }
+            if name == "command_wait" {
+                let (c, expected) = (self.credential.clone(), channel.clone());
+                let result = receive(self.executor.write(move |db| {
+                    let i = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
+                    if !same(&i, &expected) {
+                        return Err(CoreError::Refused("channel_identity_changed"));
+                    }
+                    let session = i.session.as_deref().ok_or(CoreError::Refused("stale_worker_authority"))?;
+                    waits::request_command_tx(db, &i, &c.channel_id, session,
+                        waits_ref(&arguments, "tool_call_ref")?, waits_ref(&arguments, "request_key")?)
+                }).map_err(tool_error)?).await;
+                return crate::native_tool_errors::outcome(result.map(crate::native_sources::reply));
+            }
+            if name == "external_job_wait" {
+                let path = arguments["path"].as_str().ok_or(Error::Invalid)?;
+                if !crate::external_job_artifact::valid_path(path) {
+                    return Err(Error::Refused("external_job_path_refused"));
+                }
+                let root = self.root.clone();
+                let (c, expected) = (self.credential.clone(), channel.clone());
+                let result = receive(self.executor.write(move |db| {
+                    let i = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
+                    if !same(&i, &expected) || crate::native_project::identity_root(db, &i)? != root {
+                        return Err(CoreError::Refused("channel_identity_changed"));
+                    }
+                    let offered = cortex_engine::schema::catalogue(&i.role, i.profile.as_deref(), i.stage.as_deref())
+                        .map_err(engine_error_to_core)?;
+                    if !offered.iter().any(|tool| tool["name"] == "project_read") {
+                        return Err(CoreError::Refused("tool_not_offered"));
+                    }
+                    let session = i.session.as_deref().ok_or(CoreError::Refused("stale_worker_authority"))?;
+                    waits::request_external_job_tx(db, &i, &c.channel_id, session,
+                        arguments["path"].as_str().ok_or(CoreError::Refused("external_job_path_refused"))?,
+                        waits_ref(&arguments,"run_id")?, waits_ref(&arguments,"request_key")?,
+                        arguments["timeout_seconds"].as_u64().unwrap_or(600))
+                }).map_err(tool_error)?).await;
+                return crate::native_tool_errors::outcome(result.map(crate::native_sources::reply));
+            }
+            if name == "ask_question" && channel.role == "worker" {
+                return match self.worker_question(channel, &arguments).await {
+                    Err(Error::Refused(code @ ("worker_question_mediation_unavailable" | "worker_question_mediation_too_large"))) =>
+                        Ok(crate::native_tool_errors::reply(code)),
+                    result => result,
+                };
             }
             let c = self.credential.clone();
             let expected = channel.clone();
@@ -3809,6 +4193,11 @@ impl CorePolicy {
                     .await;
                 }
                 return result.map_err(tool_error);
+            }
+            if name == "project_read" && !batched {
+                if let Some(observed) = self.observe_project_read(channel, &arguments).await? {
+                    return self.commit_project_read(channel, arguments, false, observed).await;
+                }
             }
             if crate::native_project::supports(&name) || crate::native_sources::supports(&name) {
                 let root = self.root.clone();
@@ -3976,13 +4365,27 @@ impl CorePolicy {
                             if crate::native_documents::read_only(&name) {
                                 crate::native_documents::execute_read(store, &c, &i, &name, &arguments, batched)
                             } else {
-                                crate::native_documents::execute(store, &c, &i, &name, &arguments)
+                                if let Some((language, field)) = store.read(|db|
+                                    crate::native_publication_language::live_mismatch(db, &i, &c.channel_id, &name, &arguments))? {
+                                    return Ok(crate::native_publication_language::reply(language, &field));
+                                }
+                                match crate::native_documents::execute(store, &c, &i, &name, &arguments) {
+                                    Err(CoreError::Refused("publication_language_mismatch")) => {
+                                        let language = store.read(|db|
+                                            crate::native_publication_language::authored_language(db, &i))?;
+                                        Ok(crate::native_publication_language::reply(language, "report"))
+                                    }
+                                    result => result,
+                                }
                             }
                         })
                         .map_err(tool_error)?,
                 )
                 .await
                 .map_err(tool_error)?;
+                if value["structuredContent"]["code"] == "publication_language_mismatch" {
+                    return Ok(value);
+                }
                 return Ok(json!({"content":[{"type":"text","text":value.to_string()}],
                     "structuredContent":value,"isError":false}));
             }
@@ -4053,12 +4456,17 @@ impl CorePolicy {
                 // Channel authority is settled above; a skill that cannot be read is a
                 // precise, correctable tool error, never a bare authority refusal.
                 let (valid, profile, project, arguments) = value;
-                let skill = arguments["skill"].as_str().unwrap_or("");
-                let result = if valid {
-                    crate::native_skills::read(&self.root, &profile, skill, project)
-                } else {
-                    crate::native_skills::invalid(skill, &profile, project)
-                };
+                let root = self.root.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    let skill = arguments["skill"].as_str().unwrap_or("");
+                    if valid {
+                        crate::native_skills::read(&root, &profile, skill, project)
+                    } else {
+                        crate::native_skills::invalid(skill, &profile, project)
+                    }
+                })
+                .await
+                .map_err(|_| Error::Unknown)?;
                 if !batched && result["isError"] == false {
                     if let Some(skill) = crate::native_skill_receipts::body_metadata(&result["structuredContent"]) {
                         self.record_skill_delivery(channel, vec![crate::native_skill_receipts::Delivery::Inline(skill)]).await?;
@@ -4296,6 +4704,11 @@ impl CorePolicy {
                         }
                         cortex_engine::schema::validate(&tool["inputSchema"], &arguments)
                             .map_err(engine_error_to_core)?;
+                        if let Some((language, field)) = crate::native_publication_language::live_mismatch(
+                            db, &i, &c.channel_id, &name, &arguments,
+                        )? {
+                            return Ok(crate::native_publication_language::reply(language, &field));
+                        }
                         if name == "synthesis_submit" && i.role == "coordinator" {
                             return synthesis_reply(db, &i.task, &arguments);
                         }
@@ -4331,30 +4744,6 @@ impl CorePolicy {
                             }
                             "user_question_request" if i.role == "coordinator" => {
                                 lifecycle::skill_proposals::request(db, &root, &i.task, &c.channel_id, key, &arguments)
-                            }
-                            "ask_question" if i.role == "worker" => {
-                                let forms = if let Some(a) = arguments["questions"].as_array() {
-                                    a.clone()
-                                } else {
-                                    vec![arguments.clone()]
-                                };
-                                // A batch member's optional short label (its tab title).
-                                let topics = forms
-                                    .iter()
-                                    .map(|f| f["topic"].as_str().map(str::to_owned))
-                                    .collect::<Vec<_>>();
-                                let forms = forms
-                                    .into_iter()
-                                    .map(|f| Ok(waits::QuestionForm {
-                                        question: f["question"].as_str().unwrap().into(),
-                                        options: waits::recommended_options(
-                                            f["options"].as_array().unwrap().clone(),
-                                            &f["recommended"],
-                                            false,
-                                        )?,
-                                    }))
-                                    .collect::<Result<Vec<_>, CoreError>>()?;
-                                waits::request_tx_bound_topics(db, &i.task, &c.channel_id, key, &forms, &topics)
                             }
                             "verification_submit" if i.role=="coordinator" => lifecycle::reconciliation::submit_verification_tx(db,&i.task,&c.channel_id,key,&arguments),
                             "replan_request" | "scope_request" | "escalation_request" => lifecycle::domain::propose_replan_tx(db,&i.task,&c.channel_id,key,&name,&arguments),
@@ -4564,12 +4953,226 @@ fn gap_reply(
     Ok(json!({"content":[{"type":"text","text":value.to_string()}],
         "structuredContent":value,"isError":is_error}))
 }
+pub(super) mod display_language {
+    use serde_json::{json, Value};
+
+    /// Bound the unclassified tail. Ordinary narration flushes at sentence, line,
+    /// message and tool boundaries. A worker's English narration is visible on its
+    /// own activity surface; the coordinator uses the owner-selected language.
+    const MAX_TAIL: usize = 4096;
+
+    pub(crate) struct Stream {
+        language: &'static str,
+        identity: Option<(Value, Value)>,
+        pending: String,
+        chunks: Vec<usize>,
+        at_line_start: bool,
+        fence: Option<(u8, usize)>,
+        ticks: bool,
+        diagnostic: bool,
+    }
+
+    impl Stream {
+        pub(crate) fn new(language: &'static str) -> Self {
+            Self {
+                language, identity: None, pending: String::new(), chunks: Vec::new(),
+                at_line_start: true, fence: None, ticks: false, diagnostic: false,
+            }
+        }
+
+        pub(crate) fn push(&mut self, params: Value) -> Vec<Value> {
+            let update = &params["update"];
+            let text = (update["sessionUpdate"] == "agent_message_chunk"
+                && update["content"]["type"] == "text")
+                .then(|| update["content"]["text"].as_str()).flatten();
+            let Some(text) = text else {
+                let mut visible = if matches!(update["sessionUpdate"].as_str(),
+                    Some("tool_call" | "tool_call_update")) {
+                    self.finish()
+                } else {
+                    Vec::new()
+                };
+                visible.push(params);
+                return visible;
+            };
+            let identity = (params["sessionId"].clone(), update["messageId"].clone());
+            let mut visible = Vec::new();
+            if self.identity.as_ref() != Some(&identity) {
+                visible.extend(self.finish());
+                self.identity = Some(identity);
+            }
+            let mut chunk = 0;
+            for character in text.chars() {
+                let sentence = character.is_whitespace() && !self.ticks
+                    && self.pending.ends_with(['.', '?', '!']);
+                self.pending.push(character);
+                chunk += character.len_utf8();
+                if character == '`' {
+                    self.ticks = !self.ticks;
+                }
+                if character == '\n' || self.pending.len() >= MAX_TAIL
+                    || (sentence && self.fence.is_none() && self.fence_marker().is_none())
+                {
+                    self.chunks.push(std::mem::take(&mut chunk));
+                    self.flush(character == '\n', &mut visible);
+                }
+            }
+            if chunk != 0 {
+                self.chunks.push(chunk);
+            }
+            visible
+        }
+
+        pub(crate) fn finish(&mut self) -> Vec<Value> {
+            if self.identity.is_none() {
+                return Vec::new();
+            }
+            let mut visible = Vec::new();
+            self.flush(false, &mut visible);
+            self.identity = None;
+            self.at_line_start = true;
+            self.fence = None;
+            self.ticks = false;
+            visible
+        }
+
+        fn fence_marker(&self) -> Option<(u8, usize, &str)> {
+            if !self.at_line_start {
+                return None;
+            }
+            let line = self.pending.trim_start();
+            let marker = line.as_bytes().first().copied()
+                .filter(|b| matches!(b, b'`' | b'~'))?;
+            let width = line.bytes().take_while(|b| *b == marker).count();
+            (width >= 3).then(|| (marker, width, &line[width..]))
+        }
+
+        fn flush(&mut self, newline: bool, visible: &mut Vec<Value>) {
+            if self.pending.is_empty() {
+                return;
+            }
+            let marker = self.fence_marker();
+            let mut code = self.fence.is_some();
+            if let Some((mark, width, rest)) = marker {
+                match self.fence {
+                    Some((open_mark, open_width)) if mark == open_mark && width >= open_width && rest.trim().is_empty() => {
+                        self.fence = None;
+                    }
+                    None if mark == b'~' || !rest.contains('`') => {
+                        self.fence = Some((mark, width));
+                        code = true;
+                    }
+                    _ => {}
+                }
+            }
+            self.at_line_start = newline;
+            if newline {
+                self.ticks = false;
+            }
+            if code || !crate::native_publication_language::obvious_mismatch(self.language, &self.pending) {
+                let mut offset = 0;
+                for &length in &self.chunks {
+                    visible.push(self.message(self.pending[offset..offset + length].to_owned(), false));
+                    offset += length;
+                }
+            } else if !self.diagnostic {
+                let note = if self.language == "ru" {
+                    "\n[Часть сообщения скрыта: ответ был дан на другом языке.]\n"
+                } else {
+                    "\n[Part of the message was withheld because it was written in a different language.]\n"
+                };
+                visible.push(self.message(note.to_owned(), true));
+                self.diagnostic = true;
+            }
+            self.pending.clear();
+            self.chunks.clear();
+        }
+
+        fn message(&self, text: String, diagnostic: bool) -> Value {
+            let (session, id) = self.identity.as_ref().expect("pending text has an identity");
+            let mut update = json!({"sessionUpdate":"agent_message_chunk",
+                "content":{"type":"text","text":text}});
+            if !id.is_null() {
+                update["messageId"] = id.clone();
+            }
+            if diagnostic {
+                update["_meta"] = json!({"cortexLanguageDiagnostic":true});
+            }
+            json!({"sessionId":session,"update":update})
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn chunk(id: &str, text: &str) -> Value {
+            json!({"sessionId":"wire","update":{"sessionUpdate":"agent_message_chunk",
+                "messageId":id,"content":{"type":"text","text":text}}})
+        }
+
+        #[test]
+        fn fenced_examples_remain_visible_and_following_prose_is_checked() {
+            let mut stream = Stream::new("ru");
+            let mut updates = Vec::new();
+            for text in [
+                "``", "`text\n", "The checks finished and the dashboard is ready.\n",
+                "```\n", "The import ", "was scheduled after all the checks finished.\n",
+                "Готово. `result.json`",
+            ] {
+                updates.extend(stream.push(chunk("message", text)));
+            }
+            updates.extend(stream.finish());
+            let shown: String = updates.iter()
+                .filter_map(|v| v["update"]["content"]["text"].as_str()).collect();
+            assert!(shown.contains("```text\nThe checks finished and the dashboard is ready.\n```"), "{shown}");
+            assert!(shown.contains("Часть сообщения скрыта"), "{shown}");
+            assert!(!shown.contains("The import"), "{shown}");
+            assert!(shown.contains("Готово. `result.json`"), "{shown}");
+            assert!(updates.iter().all(|v| v["update"]["messageId"] == "message"));
+        }
+    }
+}
+
 /// The degenerate-turn watchdog: rules over the agent text one turn streams, measured
 /// against retained production sessions. Ordinary messages stay far from every bound
 /// (largest ordinary message 4,748 characters, one legitimate consultant message
 /// 13,121; largest repeated-shingle share 0.045), while the degenerate turns observed
 /// echoed the runtime's own prompt text, looped on the same few words, or streamed
 /// tens of kilobytes without acting.
+/// Claude's installed ACP adapter identifies its fallback MCP startup notice
+/// explicitly when this host offers no rich notice capability. Normalize it
+/// before inspecting model prose. Keep the typed status, never its CLI hint.
+pub(super) fn normalize_mcp_notice(mut params: Value, engine: EngineKind, language: &str) -> Option<Value> {
+    if let Some(meta) = params.get_mut("update").and_then(|u| u.get_mut("_meta")).and_then(Value::as_object_mut) {
+        meta.remove("cortexMcpServerStatus");
+    }
+    let update = &params["update"];
+    let meta = &update["_meta"]["claudeCode"];
+    if engine != EngineKind::Claude || update["sessionUpdate"] != "agent_message_chunk"
+        || meta["kind"] != "mcpServerStatus"
+    {
+        return Some(params);
+    }
+    let server = meta["server"].as_str().filter(|server| {
+        !server.is_empty() && server.len() <= 128
+            && server.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    })?;
+    let notice = meta["status"].as_str()?;
+    let title = match (language, notice) {
+        ("ru", "failed") => format!("Не удалось запустить сервер MCP «{server}»"),
+        ("ru", "needs-auth") => format!("Сервер MCP «{server}» требует входа"),
+        (_, "failed") => format!("MCP server {server} failed to start"),
+        (_, "needs-auth") => format!("MCP server {server} requires sign-in"),
+        _ => return None,
+    };
+    Some(json!({"sessionId":params["sessionId"],"update":{
+        "sessionUpdate":"tool_call","toolCallId":format!("mcp-server-status:{server}"),
+        "title":title,"kind":"other","status":"failed",
+        "_meta":{"cortexMcpServerStatus":{"server":server,"status":notice}}
+    }}))
+}
+
 pub(crate) mod degenerate {
     use serde_json::Value;
     use std::collections::HashSet;
@@ -4944,4 +5547,23 @@ fn transient_launch_refusal(error: &Error) -> bool {
     matches!(error, Error::InvalidField { field, reason }
         if matches!(field.as_str(), "executable" | "codex_launcher")
             && matches!(*reason, "missing_or_wrong_type" | "prepared_file_unusable" | "codex_launcher_unavailable"))
+}
+
+#[cfg(test)]
+mod batch_scheduling_tests {
+    use super::*;
+
+    #[test]
+    fn read_batch_group_keeps_shared_receipts_and_writer_members_ordered() {
+        let file = |path| json!({"tool":"project_read","arguments":{"path":path}});
+        let report = |id| json!({"tool":"read_report","arguments":{"report_id":id}});
+        let list = json!({"tool":"list_reports","arguments":{}});
+        let git = json!({"tool":"project_git","arguments":{"kind":"status","request_key":"git"}});
+        assert_eq!(CorePolicy::batch_group(&[file("a"), file("b"), file("c"), file("d")]), 3);
+        assert_eq!(CorePolicy::batch_group(&[file("a"), list.clone(), report("r")]), 3);
+        assert_eq!(CorePolicy::batch_group(&[file("a"), file("a"), file("b")]), 1);
+        assert_eq!(CorePolicy::batch_group(&[report("r"), report("r")]), 1);
+        assert_eq!(CorePolicy::batch_group(&[report("r"), git.clone(), list.clone()]), 1);
+        assert_eq!(CorePolicy::batch_group(&[git, list]), 1);
+    }
 }

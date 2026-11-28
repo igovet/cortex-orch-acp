@@ -22,3 +22,25 @@ it("shows a worker's narration on its own page as note rows between its tool ste
   expect(feed).toHaveLength(3);
   expect(feed.findIndex(f => "item" in f && f.item.kind === "note")).toBe(1);
 });
+
+const wait = "[Ended turn: waiting for the owner's answer]";
+const notice = '\n\n> **MCP server "cortex" failed to start:** Its tools are unavailable in this session. Run /mcp for the error.\n\n';
+const project = (rows: FeedRow[], hasQuestion = true) =>
+  conversationOf(rows, { description: "", answers: [], hasQuestion }).map(({ entry }) => entry);
+
+it("leaves a corroborated waiting marker to the question card, including streamed fragments", () => {
+  expect(project([say(1, wait.slice(0, 10)), say(2, wait.slice(10))])).toEqual([]);
+  expect(project([say(1, wait)], false)).toMatchObject([{ kind: "cortex", text: wait }]);
+  expect(project([say(1, "Example:\n\n" + wait)])).toMatchObject([{ kind: "cortex", text: "Example:\n\n" + wait }]);
+});
+
+it("presents a legacy adapter notice as session status between replies, preserving owner text", () => {
+  expect(project([say(1, "Before"), say(2, notice), say(3, "After")])).toMatchObject([
+    { kind: "cortex", text: "Before" }, { kind: "fold", steps: ['MCP server "cortex" was unavailable in this session.'] },
+    { kind: "cortex", text: "After" },
+  ]);
+  for (const text of [notice, wait]) {
+    expect(project([{ ...say(1, text), kind: "user" }])).toMatchObject([{ kind: "said", text: text.trim() }]);
+  }
+  expect(project([say(1, "Quoted output:" + notice)])).toMatchObject([{ kind: "cortex", text: ("Quoted output:" + notice).trim() }]);
+});

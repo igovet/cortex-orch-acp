@@ -338,8 +338,17 @@ impl ScopedAuthority {
         db: &rusqlite::Transaction<'_>,
         current: &Identity,
     ) -> CoreResult<()> {
+        self.check_released(db, current, None)
+    }
+
+    fn check_released(
+        &self,
+        db: &rusqlite::Transaction<'_>,
+        current: &Identity,
+        released: Option<&str>,
+    ) -> CoreResult<()> {
         if current != &self.identity
-            || native_commands::scoped_authority(db, current, &self.root)? != self.scopes
+            || native_commands::scoped_command_authority(db, current, &self.root, released)? != self.scopes
         {
             return Err(CoreError::Refused("channel_or_access_changed"));
         }
@@ -375,10 +384,11 @@ async fn authorize(
         {
             return Err(CoreError::Refused("access_changed"));
         }
+        let released = (!preparation).then_some(r.as_str());
         if let Some(authority) = &scoped {
-            authority.check(db, &i)?;
+            authority.check_released(db, &i, released)?;
         } else if !readonly {
-            crate::native_project::writable(db, &i, None)?;
+            crate::native_project::writable_for_command(db, &i, None, released)?;
         }
         if preparation {
             lifecycle::event_tx(
@@ -828,6 +838,7 @@ pub(super) async fn execute(
     let pending_reference = reference.clone();
     let diagnostic_channel = c.clone();
     let diagnostic_key = args["request_key"].as_str().unwrap().to_owned();
+    let suggest_wait = args["allow_wait"] == true;
     let monitor = tokio::spawn(async move {
         let mut authority_pipe = authority_pipe;
         let mut phase = "process_observation";
@@ -979,12 +990,16 @@ pub(super) async fn execute(
                 let c = status_credential;
                 let identity =
                     store.read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true))?;
-                let response = status(store, &identity.task, &c.channel_id, &pending_reference)?;
+                let mut response = status(store, &identity.task, &c.channel_id, &pending_reference)?;
                 if identity.assignment.is_some() && response["structuredContent"]["settled"] == false {
                     // A command can finish before the worker ends its turn. Remember
                     // which worker actually received a pending reply in this turn.
                     store.write(|db| lifecycle::event_tx(db, &identity.task, "NATIVE_COMMAND_PENDING_REPLY",
                         json!({"ref":pending_reference,"channel_id":c.channel_id,"attempt":identity.attempt})))?;
+                    if suggest_wait && operation == "command_run" {
+                        native_commands::suggest_wait(&mut response["structuredContent"], &pending_reference);
+                        response["content"][0]["text"] = json!(response["structuredContent"].to_string());
+                    }
                 }
                 Ok(response)
             })?)
@@ -1025,11 +1040,24 @@ pub(super) fn status(
     use rusqlite::OptionalExtension;
     let raw: String = store.read(|db| Ok(db.query_row(
         "SELECT result_json FROM runtime_requests WHERE task_id=? AND actor=? AND
-         (operation='command_run' OR (operation='project_git' AND json_type(result_json,'$.checkout')='object'))
+         (operation='command_run' OR (operation='outside_command' AND json_extract(result_json,'$.wait_supported')=1)
+          OR (operation='project_git' AND json_type(result_json,'$.checkout')='object'))
          AND json_extract(result_json,'$.tool_call_ref')=?",
         (task,channel,reference), |row| row.get::<_,String>(0)).optional()?))?
         .ok_or(CoreError::Refused("unknown_command_ref"))?;
-    public_status(store, task, &serde_json::from_str(&raw)?).map(crate::native_sources::reply)
+    let receipt: Value = serde_json::from_str(&raw)?;
+    if receipt["wait_supported"] == true {
+        if receipt["settled"] != true {
+            // The host monitor owns the process; a PID or an absent in-memory entry
+            // is never proof of a successful command. Recovery settles the same row.
+            return Ok(crate::native_sources::reply(json!({"state":"running","tool_call_ref":reference,
+                "complete":false,"settled":false,"wait_supported":true})));
+        }
+        if receipt["reply"].is_object() {
+            return Ok(receipt["reply"].clone());
+        }
+    }
+    public_status(store, task, &receipt).map(crate::native_sources::reply)
 }
 
 pub(super) async fn recover(runtime: &crate::native_runtime::Runtime) -> CoreResult<()> {
@@ -1638,7 +1666,7 @@ mod resettle_tests {
             row(db, "command_run", "lost-launch", json!({"complete":false,"tool_call_ref":"native-command:lost","argv":["npm","run","typecheck"]}))?;
             row(db, "command_run", "in-flight", json!({"complete":false,"tool_call_ref":"native-command:flying","argv":["/bin/true"]}))?;
             row(db, "command_run", "supervised", json!({"complete":false,"tool_call_ref":"native-command:supervised","argv":["/bin/true"],"handle":handle}))?;
-            row(db, "outside_command", "outside-live", json!({"complete":false,"mode":"auto","tool_call_ref":"native-command:outside","argv":["/bin/true"]}))?;
+            row(db, "outside_command", "outside-live", json!({"complete":false,"mode":"auto","tool_call_ref":"native-command:outside","argv":["/bin/true"],"wait_supported":true}))?;
             lifecycle::event_tx(db, "t", "NATIVE_COMMAND_PROCESS", json!({"ref":"native-command:outside","process_identity":outside_identity}))?;
             row(db, "outside_command", "outside-unlaunched", json!({"complete":false,"mode":"auto"}))?;
             Ok(())
@@ -1690,6 +1718,11 @@ mod resettle_tests {
             receipt(&store, "outside-live")["settlement_evidence"],
             "process_group_gone"
         );
+        let lost = super::status(&store, "t", "gone-channel", "native-command:outside").unwrap();
+        assert_eq!(lost["structuredContent"]["tool_call_ref"], "native-command:outside");
+        assert_eq!(lost["structuredContent"]["outcome"], "unknown");
+        assert_eq!(lost["structuredContent"]["complete"], false);
+        assert!(lost["structuredContent"]["exit_code"].is_null());
         assert_ne!(receipt(&store, "supervised")["settled"], true);
         assert_eq!(
             unknown(&store).as_deref(),

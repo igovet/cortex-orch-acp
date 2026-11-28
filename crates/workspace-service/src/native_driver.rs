@@ -43,23 +43,8 @@ fn require_producer_outputs_tx(
     Ok(false)
 }
 
-/// Shared by initial dispatch, retained claims on restart and execution refills.
-fn assignment_brief(
-    db: &rusqlite::Transaction<'_>,
-    task: &str,
-    assignment: &str,
-    node: &str,
-    role: &str,
-    objective: &str,
-    scope_json: &str,
-    stage: &str,
-) -> CoreResult<Value> {
-    let language = cortex_core::assignment_brief::record_language_tx(db, task)?;
-    assignment_brief_at_language(db, task, assignment, node, role, objective, scope_json, stage, language)
-}
-
-/// Same brief shape for a retained blocker predating worker brief snapshots.
-pub(crate) fn assignment_brief_at_language(
+/// Shared by dispatch, recovery, refills and older retained blockers.
+pub(crate) fn assignment_brief(
     db: &rusqlite::Connection,
     task: &str,
     assignment: &str,
@@ -68,12 +53,11 @@ pub(crate) fn assignment_brief_at_language(
     objective: &str,
     scope_json: &str,
     stage: &str,
-    language: &str,
 ) -> CoreResult<Value> {
     let mut item = json!({"assignment_ref":assignment, "node":node, "role":role,
         "objective":objective, "scope":serde_json::from_str::<Value>(scope_json)?, "stage":stage});
     if let Value::Object(extra) =
-        cortex_core::assignment_brief::extras(db, task, node, role, stage, language)?
+        cortex_core::assignment_brief::extras(db, task, node, role, stage)?
     {
         item.as_object_mut().unwrap().extend(extra);
     }
@@ -440,17 +424,28 @@ impl NativeHost {
                     let checkout = self.execution_checkout(&task, &owner).await?;
                     let root = checkout.path().to_owned();
                     let (mut e, manifest) = native_effects::observe_manifest(root.clone()).await?;
+                    let release_task = task.clone();
+                    if let Some(policy) = recv(self.executor.read(move |db|
+                        lifecycle::project_release::policy_for(db, &release_task)
+                    )?).await? {
+                        let valid = crate::project_release_owner::validate_source_policy(&root, &policy).await.is_ok()
+                            && crate::project_release_owner::clean_snapshot(&root, &policy.reference).await
+                                .is_ok_and(|(_, clean)| clean.head == e.head && clean.project_digest == e.project_digest);
+                        if !valid {
+                            e.head = None;
+                        }
+                    }
                     e.checkout_evidence = checkout.evidence(owner.epoch);
                     let ignored = e.ignored_digest.clone();
                     let t = task.clone();
                     let o = owner.clone();
                     let sprint_state = self.workspace_state.clone();
                     let sprint_routes = self.routes.read().unwrap().clone();
-                    let completed=recv(self.executor.publication(move|store|{
+                    let (completed, release_wait)=recv(self.executor.publication(move|store|{
                         let publisher=Publisher::new(store);
                         // A reviewed sprint revision is applied or handed to the owner first.
                         if let Some(state) = &sprint_state {
-                            let root = store.key().root().to_owned();
+                            let root = store.key().checkout_root().to_owned();
                             let _ = crate::machine::sprint_revision::settle(store, state, &t,
                                 &|c| sprint_routes.as_ref()?.sprint_route(&root, c).ok().flatten());
                         }
@@ -503,17 +498,26 @@ impl NativeHost {
                             // Owner messages recorded while this revision ran apply here, after its
                             // workers, review and verification: the coordinator replans with them
                             // instead of the result completing past them.
-                            if lifecycle::steering::apply_pending_tx(db,&t)? {return Ok(false);}
+                            if lifecycle::steering::apply_pending_tx(db,&t)? {return Ok((false,false));}
                             if lifecycle::sprint_impact::pending(db, &t)?.is_none()
                                 && !require_producer_outputs_tx(store, db, &t, true)? {
-                                return Ok(true);
+                                return Ok((true,false));
+                            }
+                            let release_source = (!e.metadata_only && !e.cap_reached && !e.incomplete)
+                                .then_some(e.project_digest.as_deref()).flatten();
+                            if let Err(error) = lifecycle::release_qualification::require(db,&t,release_source)
+                                .and_then(|()| lifecycle::project_release::require(db,&t,&e)) {
+                                if error.code() == "release_qualification_required" {
+                                    return Ok((false,true));
+                                }
+                                return Err(error);
                             }
                             let saved:Option<String>=db.query_row("SELECT synthesis FROM runtime_tasks WHERE task_id=?",[&t],|r|r.get(0))?;
                             let synthesis=if let Some(saved)=saved { saved } else {
                                 // Only the clean fast path may compose without a coordinator.
                                 match lifecycle::reconciliation::compose_runtime_synthesis_tx(db,&t,manifest.as_ref(),ignored.as_deref())?{
                                     Some(text)=>text,
-                                    None=>return Ok(false),
+                                    None=>return Ok((false,false)),
                                 }
                             };
                             let certification = if state==TaskState::AnswerReady { lifecycle::reconciliation::close_answer_tx(db,&t,&e) }
@@ -523,7 +527,7 @@ impl NativeHost {
                                     if !domain::return_to_coordinator_tx(db,&t,"unresolved_prior_worker_check")? {
                                         domain::stop_tx(db,&t,"unresolved_prior_worker_check")?;
                                     }
-                                    return Ok(true); // Return the new durable state, without publishing synthesis.
+                                    return Ok((true,false)); // Return the new durable state, without publishing synthesis.
                                 }
                                 // Input still waiting for the coordinator holds completion:
                                 // each blocking item is named once, and the coordinator's next
@@ -533,7 +537,7 @@ impl NativeHost {
                                 // verdict: named once, the coordinator's next turn records it.
                                 Err(CoreError::Refused("sprint_impact_pending")) => {
                                     lifecycle::sprint_impact::record_pending_tx(db,&t)?;
-                                    return Ok(false);
+                                    return Ok((false,false));
                                 }
                                 Err(CoreError::Refused("completion_pending_input")) => {
                                     let items=completion::pending_input_tx(db,&t)?;
@@ -542,7 +546,10 @@ impl NativeHost {
                                     if last.and_then(|s|serde_json::from_str::<Value>(&s).ok()).as_ref()!=Some(&json!(items)) {
                                         lifecycle::event_tx(db,&t,"COMPLETION_INPUT_PENDING",json!({"items":items}))?;
                                     }
-                                    return Ok(false);
+                                    return Ok((false,false));
+                                }
+                                Err(CoreError::Refused("release_qualification_required")) => {
+                                    return Ok((false,true));
                                 }
                                 result => result?,
                             }
@@ -562,9 +569,12 @@ impl NativeHost {
                                     seq+=1;
                                 }
                             }
-                            Ok(true)
+                            Ok((true,false))
                         })
                     })?).await?;
+                    if release_wait {
+                        return Ok(json!({"state":state,"releaseQualificationWait":true}));
+                    }
                     if completed {
                         let t = task.clone();
                         let state = recv(self.executor.write(move |db| domain::task_tx(db, &t))?)

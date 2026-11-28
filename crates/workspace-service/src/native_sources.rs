@@ -292,7 +292,7 @@ pub(super) fn execute(store: &Store, i: &Identity, channel: &str, name: &str, ar
         if meta["availability"] == "reference_only" {
             if let Some(uri) = meta["uri"].as_str().filter(|s| s.starts_with("file:")) {
                 let (availability, reason) =
-                    crate::incoming_prompt::observe_reference(store.key().root(), uri);
+                    crate::incoming_prompt::observe_reference(store.key().checkout_root(), uri);
                 if availability != "reference_only" {
                     store.write(|db| { db.execute("INSERT INTO source_block_reads(report_id,block_index,observed_at,availability,reason) VALUES (?,?,?,?,?)",
                         (report,index,cortex_core::now(),availability,reason))?; Ok(()) })?;

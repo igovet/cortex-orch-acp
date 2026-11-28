@@ -23,6 +23,7 @@ impl StoreChannel {
 #[derive(Debug, Clone)]
 pub struct ProjectKey {
     root: PathBuf,
+    checkout_root: PathBuf,
     channel: StoreChannel,
     store_root: Option<super::StoreRoot>,
     directory: Option<PathBuf>,
@@ -132,14 +133,21 @@ impl ProjectKey {
         };
         Ok(Self {
             root: logical,
+            checkout_root: root.to_path_buf(),
             channel,
             store_root: None,
             directory: None,
             relocation: None,
         })
     }
+    /// Canonical main project root used for store identity and placement.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+    /// Canonical checkout through which this store was opened. Workspace
+    /// authorization and execution use this path, not the shared store root.
+    pub fn checkout_root(&self) -> &Path {
+        &self.checkout_root
     }
     /// Stable path identity for the canonical logical project, shared across
     /// checkout aliases and scoped separately by its consumer.

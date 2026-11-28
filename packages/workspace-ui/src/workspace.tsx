@@ -1,3 +1,4 @@
+import { CopyFeedback, createCopy } from "./message-copy";
 import { createEffect, createMemo, createSignal, For, Match, on, onCleanup, Show, Switch, untrack, type Accessor, type JSX } from "solid-js";
 import { capabilityOf, FEATURES, type WorkspaceCommand, type WorkspacePort, type WorkspaceState } from "@cortex/workspace-domain";
 import { MachineBoard, ProjectPage, TaskMenu } from "./board";
@@ -8,6 +9,9 @@ import { QuestionNotifications } from "./notifications";
 import { NewPage } from "./newtask";
 import { TaskWorkspaceDock } from "./task-workspace";
 import { CODE_LANGUAGE } from "./code-support";
+import { installLinkSelection } from "./link-selection";
+import { writeClipboard } from "./message-copy";
+import { installSidebarSwipe } from "./sidebar-swipe";
 import { workspaceCopy, type CopyKey } from "./copy";
 import { useWs, WsContext, type DemoSlot, type Shell, type WindowChrome, type Ws } from "./ctx";
 import { FrameMenus, Inspector, Nav, PhoneBar, PhoneConnection, PhoneDrawerHead, Terminal, TitleBar } from "./frame";
@@ -49,6 +53,7 @@ import { createTheme, type Theme } from "./theme";
 import { dropHover } from "./touch";
 import { createTabs, parkPane, TabStrip } from "./workspace-tabs";
 import { createUnseen } from "./unseen";
+import type { SidebarPort } from "./sidebar-seen";
 import "./fonts.css";
 import "./mockup-styles.css";
 import "./workspace.css";
@@ -139,7 +144,7 @@ export type WorkspaceProps = StoreOptions & { notify?: import("./notification-ta
   /** Clicks on the host's desktop notifications, each opening its place. */
   notificationClicks?: import("./notification-target").NotificationClicks;
   /** The machine service's own notifications, when the host reaches a service that raises them. */
-  notificationService?: import("./notification-target").NotificationService; port: WorkspacePort; demo?: DemoSlot; chrome?: WindowChrome; terminal?: TerminalPort; voice?: import("./voice-client").VoicePort;
+  notificationService?: import("./notification-target").NotificationService; port: WorkspacePort & { sidebar?: SidebarPort }; demo?: DemoSlot; chrome?: WindowChrome; terminal?: TerminalPort; voice?: import("./voice-client").VoicePort;
   /** A host notice, shown with the connection notice at the top of the main area so it never takes a frame row. */
   notice?: JSX.Element;
   /** The logo shown until the first coherent read. A host that already painted it hands over that element, so nothing is drawn twice. */
@@ -228,11 +233,14 @@ function TabPane(props: { id: number; shown: Accessor<boolean>; make: () => Ws; 
 
 /** The approved Workspace frame, on whatever port it is given. It has no backend of its own and no way to pick one. */
 export function Workspace(props: WorkspaceProps) {
+  onCleanup(installLinkSelection(document, writeClipboard));
   const press = createPress();
   onCleanup(press.dispose);
   const around: Shell = props.shell ?? { kind: "desktop" };
   const phone = around.kind === "phone" ? around : undefined;
-  const store = createWorkspaceStore(props.port, { now: props.now, initial: props.initial, track: press.track, ...(phone ? { withhold: PHONE_WITHHELD } : {}) });
+  // The shell may supply a JSX getter. Sidebar availability belongs to the same port the store negotiates.
+  const port = props.port;
+  const store = createWorkspaceStore(port, { now: props.now, initial: props.initial, track: press.track, ...(phone ? { withhold: PHONE_WITHHELD } : {}) });
   const tabs = createTabs(props.shell && props.draftNamespace ? JSON.stringify(props.draftNamespace) : undefined);
   // The phone shell marks the root, so its touch sizes apply there and nowhere else.
   if (phone) {
@@ -242,20 +250,20 @@ export function Workspace(props: WorkspaceProps) {
   const [drawer, setDrawer] = createSignal(false);
   const router = tabs.active;
   // What is on view in the active tab counts as seen; the sidebar marks every other change until it is opened.
-  const unseen = createUnseen({ index: store.index, ready: store.ready, read: store.readProjects, route: () => router.route() });
+  const unseen = createUnseen({ index: store.index, ready: store.ready, read: store.readProjects, route: () => router.route(), shared: port.sidebar, settled: store.projectSettled });
   const locals = new Map<number, TabLocal>();
   const localOf = (id: number) => { let held = locals.get(id); if (!held) { held = createTabLocal(); locals.set(id, held); } return held; };
-  const panels = createPanels();
   const [taskWorkspaceDock, setTaskWorkspaceDock] = createSignal<HTMLElement>();
-  // A window narrower than a reading column plus the sidebar holds the sidebar away for now, on every page, so each page keeps
-  // its width down to phone size. The owner's choice is untouched, and asking for the sidebar back brings it back.
   const narrowQuery = typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 819.98px)") : undefined;
-  const [narrow, setNarrow] = createSignal(!!narrowQuery?.matches), [insisted, setInsisted] = createSignal(false);
-  const onNarrow = () => { setNarrow(!!narrowQuery?.matches); if (!narrowQuery?.matches) setInsisted(false); };
+  const [narrow, setNarrow] = createSignal(!!narrowQuery?.matches);
+  const drawerMode = () => !!phone || narrow();
+  const onNarrow = () => { setNarrow(!!narrowQuery?.matches); if (!drawerMode()) setDrawer(false); };
   narrowQuery?.addEventListener("change", onNarrow);
+  const desktopPanels = createPanels();
+  const panels = { ...desktopPanels, toggleSidebar: () => drawerMode() ? setDrawer(open => !open) : desktopPanels.toggleSidebar() };
   const sidebarOwner = {};
-  // On a phone the sidebar is a drawer over the page, never a column beside it.
-  createEffect(() => panels.yieldSidebar(sidebarOwner, phone ? "room" : narrow() && !insisted() && !panels.sidebarHidden() ? "room" : null, () => phone ? setDrawer(true) : setInsisted(true)));
+  // Drawer navigation never changes the saved wide-layout sidebar preference.
+  createEffect(() => panels.yieldSidebar(sidebarOwner, drawerMode() ? "room" : null));
   onCleanup(() => { narrowQuery?.removeEventListener("change", onNarrow); panels.yieldSidebar(sidebarOwner, null); });
   const theme = props.theme ?? createTheme();
   const demo = props.demo;
@@ -331,7 +339,9 @@ export function Workspace(props: WorkspaceProps) {
   const t = (key: CopyKey) => demo?.copy[key] ?? workspaceCopy(key);
   const offline = () => { const s = store.connection().state; return s === "unavailable" || s === "disconnected" || (s === "connecting" && store.ready()); };
   const gate = (type: WorkspaceCommand["type"]) => store.can(capabilityOf(type)) ? undefined : offline() ? OFFLINE_REASON : ["pair_machine", "set_remote_access", "revoke_device"].includes(type) ? "Remote pairing is unavailable until the owner selects a relay server. No connection is attempted." : t("notOffered");
+  const branchCopy = createCopy(() => "");
   const ws: Ws = {
+    copyText: text => { void branchCopy.copy(text); },
     shell: around, keys: hint => phone ? undefined : hint,
     ...scopedTo(router, () => localOf(tabs.activeId()), store.state),
     notify: props.notify, openResultTarget: props.openResultTarget, unseen, store, panels, theme, buffers, demo, chrome, drafts, localDrafts, terminal: props.terminal, voice: props.voice, settings, t, gate,
@@ -509,9 +519,19 @@ export function Workspace(props: WorkspaceProps) {
   lost.observe(document.body, { childList: true, subtree: true });
   onCleanup(() => { document.removeEventListener("focusin", onFocusIn, true); lost.disconnect(); });
 
+  createEffect(on(() => router.path(), () => setDrawer(false), { defer: true }));
+  createEffect(on(drawer, open => {
+    if (open) shell?.querySelector<HTMLElement>(".ws-drawer-h button")?.focus({ preventScroll: true });
+    else if (document.activeElement === document.body) shell?.querySelector<HTMLElement>(".ws-phonebar button, .tb-toggle")?.focus({ preventScroll: true });
+  }, { defer: true }));
+  onCleanup(installSidebarSwipe({
+    mode: target => {
+      if (!drawerMode() || !shell?.contains(target) || modal() || document.querySelector("dialog[open]")) return null;
+      return drawer() ? (target.closest(".ws-drawer-layer") ? "close" : null) : "open";
+    },
+    commit: mode => setDrawer(mode === "open"),
+  }));
   if (phone) {
-    // The drawer closes on any navigation.
-    createEffect(on(() => router.path(), () => setDrawer(false), { defer: true }));
     // The page is as tall as what the on-screen keyboard leaves, so the composer stays above it. visualViewport is what the
     // WebView reports whether or not it resizes the layout itself; the root takes its height as --ws-vh.
     onCleanup(dropHover());
@@ -564,12 +584,12 @@ export function Workspace(props: WorkspaceProps) {
   const savedProjectIssue = () => savedOnScreen().some(p => !!p.issue);
   // The frame is built whole, in the same update that ends the logo, so no partial interface is ever painted.
   return <WsContext.Provider value={ws}><Show when={framed()} fallback={<StartupScreen logo={props.logo} notice={props.notice} />}>
-    <div class="ws-app" data-shell={phone ? "phone" : undefined} data-drawer={phone ? (drawer() ? "open" : "closed") : undefined} data-sidebar={panels.sidebarShown() ? "shown" : "hidden"} data-inspector={panels.inspectorHidden() || !inspectable() || !store.ready() ? "hidden" : "shown"}
+    <div class="ws-app" data-shell={phone ? "phone" : undefined} data-drawer={drawerMode() ? (drawer() ? "open" : "closed") : undefined} data-sidebar={panels.sidebarShown() ? "shown" : "hidden"} data-inspector={panels.inspectorHidden() || !inspectable() || !store.ready() ? "hidden" : "shown"}
       data-overlay={panels.overlayOpen() && inspectable() ? "open" : "closed"} data-terminal={panels.terminalOpen() ? "open" : "closed"} style={{ "--sidebar-w": `${panels.sidebarWidth()}px` }}>
       <div class="ws-shell" ref={shell}>
-        <Show when={phone} fallback={<TitleBar />}><PhoneBar title={titleOf(tabs.activeId())} openDrawer={() => setDrawer(true)} /></Show>
-        <div class="workspace">
-          <Show when={!phone}><Nav /></Show>
+        <Show when={phone} fallback={<TitleBar drawerOpen={drawerMode() ? drawer() : undefined} />}><PhoneBar title={titleOf(tabs.activeId())} drawerOpen={drawer()} openDrawer={() => setDrawer(true)} /></Show>
+        <div class="workspace" inert={drawer()}>
+          <Show when={!drawerMode()}><Nav /></Show>
           <main class="main" ref={main} tabindex="-1">
             <div class="ws-pane-header">
               <Show when={!phone}><TabStrip tabs={tabs} title={titleOf} onSelect={selectTab} onClose={askClose} /></Show>
@@ -610,11 +630,11 @@ export function Workspace(props: WorkspaceProps) {
           </main>
           <Show when={store.ready()}><Inspector taskWorkspaceDock={setTaskWorkspaceDock} taskWorkspaceVisible={taskWorkspaceVisible()} /></Show>
         </div>
-        <Show when={phone && drawer()}>
+        <Show when={drawerMode() && drawer()}>
           <div class="ws-drawer-layer">
-            {/* The menu takes the whole screen: a phone is too narrow to share it. It folds back with its own button, with Back, or by going somewhere. */}
-            <div class="ws-drawer" role="dialog" aria-label="Menu">
-              <div class="ws-drawer-h"><button class="ib" aria-label="Close menu" onClick={() => setDrawer(false)}><I n="panel-left" /></button><PhoneDrawerHead onOpen={() => setDrawer(false)} /></div>
+            <button class="ws-scrim" aria-label="Close sidebar backdrop" tabindex="-1" onClick={() => setDrawer(false)} />
+            <div id="ws-navigation-drawer" class="ws-drawer" role="dialog" aria-modal="true" aria-label="Menu" onKeyDown={e => { if (e.key === "Escape") setDrawer(false); }}>
+              <div class="ws-drawer-h"><button class="ib" aria-label="Close menu" onClick={() => setDrawer(false)}><I n="panel-left" /></button><Show when={phone} fallback={<span>Menu</span>}><PhoneDrawerHead onOpen={() => setDrawer(false)} /></Show></div>
               <Nav />
             </div>
           </div>
@@ -622,6 +642,7 @@ export function Workspace(props: WorkspaceProps) {
         <FrameMenus />
         <TaskMenu taskId={menuTask()} focusTrigger={() => rowTrigger?.isConnected && rowTrigger.focus({ preventScroll: true })} sprint={menuSprint() && store.state().sprints.find(s => s.id === menuSprint()!.id && s.projectId === menuSprint()!.projectId)} ref={el => { taskMenu = el; }} />
       </div>
+      <Show when={branchCopy.state() !== "idle"}><div class="ws-branch-copy"><CopyFeedback action={branchCopy} trigger={() => document.querySelector<HTMLButtonElement>('[aria-label="Task actions"]') ?? undefined} /></div></Show>
       <ReasonTip />
       <Show when={!phone}><Tooltip /></Show>
       <Palette open={paletteOpen()} onClose={() => setPaletteOpen(false)} />

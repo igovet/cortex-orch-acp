@@ -162,7 +162,7 @@ pub fn private_tree(path: &Path) -> io::Result<PathBuf> {
     }
     private_directory(path)
 }
-fn owned_file(path: &Path) -> io::Result<()> {
+pub(crate) fn owned_file(path: &Path) -> io::Result<()> {
     let m = fs::symlink_metadata(path)?;
     if !m.is_file() || m.uid() != uid() || m.mode() & 0o077 != 0 || m.nlink() != 1 {
         return Err(failure("private_file_required"));

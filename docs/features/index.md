@@ -54,6 +54,7 @@ Access, commands and observability:
 Workspace:
 
 - [Conversation loading and order](../cortex-workspace/local-task-execution.md#conversation-loading-and-order)
+- [Sidebar read status](../cortex-workspace/local-task-execution.md#sidebar-read-status)
 - [Task side chat](side-chat/index.md)
 
 Engines and client integrations:

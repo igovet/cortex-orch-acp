@@ -87,6 +87,9 @@ export const COLUMNS = [
   { id: "closed_unverified", label: "Closed, not verified", icon: "alert", tone: "" },
 ] as const;
 export type ColumnId = typeof COLUMNS[number]["id"];
+/** The project badge and Active work use the same confirmed Needs you classification. */
+const needsOwnerInSidebar = (view: TaskView) => !view.unknown && view.column === "needs"
+  && view.task.status !== "draft" && view.task.status !== "done";
 const STATUS_COLUMN: Record<TaskStatus, ColumnId> = {
   draft: "todo", working: "work", stopping: "work",
   needs_you: "needs", review: "review", ready_to_merge: "merge", done: "done", closed_unverified: "closed_unverified",
@@ -467,7 +470,16 @@ export function buildIndex(state: WorkspaceState, now: number, orders: ReadonlyM
     // The task's own state and its workers come from separate reads. When the workers' read could not be refreshed, a worker
     // last seen running under a task that has since ended is not confirmed: it never shows as working or counts as running.
     const ended = ["review", "ready_to_merge", "done", "closed_unverified", "failed", "cancelled", "paused"].includes(task.status);
-    const phase = boardPhase(state, task.id), own = (workers.get(task.id) ?? []).map((w): Worker => ended && (w.status === "working" || w.status === "waiting_you") ? { ...w, status: "unknown", now: null, runningSince: null, stale: true } : w).reverse();
+    const phase = boardPhase(state, task.id);
+    const own = (workers.get(task.id) ?? []).map((worker): Worker => {
+      const w: Worker = ended && (worker.status === "working" || worker.status === "waiting_you")
+        ? { ...worker, status: "unknown", now: null, runningSince: null, stale: true } : worker;
+      if (w.externalWait?.open && (phase === "unknown" || task.status !== "working" || task.executionId !== w.executionId
+        || w.stale || w.superseded || w.replacedIn !== undefined || ["completed", "failed", "cancelled"].includes(w.status))) {
+        return { ...w, externalWait: { ...w.externalWait, historical: true } };
+      }
+      return w;
+    }).reverse();
     // The machine lists workers oldest first; every screen shows the newest one on top, so the order is turned once, here.
     const running = own.filter(w => w.status === "working").length, target = targetBranch(state, task);
     const unknown = phase === "unknown";
@@ -514,9 +526,10 @@ export function buildIndex(state: WorkspaceState, now: number, orders: ReadonlyM
     const own = listed.filter(v => v.project.id === project.id), active = own.filter(v => v.column !== "archive");
     const counts = Object.fromEntries(COLUMNS.map(c => [c.id, active.filter(v => v.column === c.id).length])) as Record<ColumnId, number>;
     const conflicts = active.filter(v => v.task.conflict !== "none").length;
+    const needsOwner = active.filter(needsOwnerInSidebar).length;
     const signal = offline ? { text: "Offline", tone: "muted" }
       : conflicts ? { text: conflicts === 1 ? "Conflict" : `Conflicts ${conflicts}`, tone: "st-bad" }
-      : counts.needs ? { text: `Needs you ${counts.needs}`, tone: "st-warn" }
+      : needsOwner ? { text: `Needs you ${needsOwner}`, tone: "st-warn" }
       : counts.review ? { text: `In review ${counts.review}`, tone: "st-warn" }
       : counts.merge ? { text: `Ready to finish ${counts.merge}`, tone: "st-warn" } : null;
     const worktrees = active.filter(v => v.task.checkout.kind === "worktree" && ["needs", "work", "review", "merge"].includes(v.column)).length;
@@ -839,6 +852,7 @@ export function activeProject(summary: ProjectSummary): ProjectSummary | null {
   const views = summary.views.filter(view => {
     const { task } = view;
     if (view.unknown || view.column === "archive" || task.status === "draft" || task.status === "done" || finishedColumn(view)) return false;
+    if (needsOwnerInSidebar(view)) return true;
     const hold = automaticQueueOf(view.sprint);
     if (hold?.taskId === view.id && hold.needsOwner) return true;
     if (view.liveDecision || task.conflict !== "none" || automaticAcceptanceHold(view)) return true;

@@ -213,12 +213,12 @@ mod tests {
             let (en_name, en_description) = workspace_service::incoming::access_label(mode);
             assert_eq!(access["description"], en_description, "config options stay English");
             let english = status(&options, "s", false);
-            assert!(english.contains("- language: Russian Language for Cortex's own status/question/stop lines; auto detects from your messages."), "{english}");
+            assert!(english.contains("- language: Russian Language for the coordinator's user-facing replies and Cortex status text. Automatic detects the initial task message. Workers communicate in English."), "{english}");
             assert!(english.contains(&format!("- access_mode: {en_name} {en_description}")), "{english}");
             assert!(english.contains("- model: Fixture Model (pending — applies to the next run)"), "{english}");
             assert!(english.contains("- thought_level: high Depends on an unavailable route — choose a route"), "{english}");
             let russian = status(&options, "s", true);
-            assert!(russian.contains("- language: Русский Язык собственных строк Cortex"), "{russian}");
+            assert!(russian.contains("- language: Русский Язык ответов координатора"), "{russian}");
             assert!(russian.contains("- model: Fixture Model (ожидает — применится при следующем запуске)"), "{russian}");
             assert!(russian.contains("- thought_level: high Зависит от недоступного маршрута"), "{russian}");
             let (ru_name, ru_opening) = match mode {
@@ -232,7 +232,7 @@ mod tests {
                 en_name,
                 en_description,
                 "Russian",
-                "Language for Cortex",
+                "Language for the coordinator",
                 "(pending",
                 "Depends on an unavailable route",
             ] {

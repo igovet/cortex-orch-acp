@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::{collections::HashMap, io, path::Path, sync::Arc};
 
 const LANGUAGE_DESCRIPTION: &str =
-    "Language for Cortex's own status/question/stop lines; auto detects from your messages.";
+    "Language for the coordinator's user-facing replies and Cortex status text. Automatic detects the initial task message. Workers communicate in English.";
 const LANGUAGE_AUTO: &str = "Auto (detect from your messages)";
 const LANGUAGE_EN: &str = "English";
 const LANGUAGE_RU: &str = "Russian";
@@ -38,7 +38,7 @@ fn russian_access_label(mode: &str) -> (&'static str, &'static str) {
 pub fn russian_option_text(option_id: &str, english: &str) -> Option<&'static str> {
     match option_id {
         "language" => match english {
-            LANGUAGE_DESCRIPTION => Some("Язык собственных строк Cortex о статусе, вопросах и остановке; в режиме auto определяется по вашим сообщениям."),
+            LANGUAGE_DESCRIPTION => Some("Язык ответов координатора и сообщений Cortex о состоянии. Автоматический режим определяет язык первого сообщения задачи. Работники общаются на английском."),
             LANGUAGE_AUTO => Some("Авто (по вашим сообщениям)"),
             LANGUAGE_EN => Some("Английский"),
             LANGUAGE_RU => Some("Русский"),
@@ -275,18 +275,28 @@ impl IncomingHost {
             } else { Ok(json!({"task":null})) }
         }).map_err(err)?).await
     }
-    /// Bounded sequence reads. Only public history for the transport-bound session.
+    /// Bounded sequence reads for the transport-bound session. A hidden worker
+    /// narration row carries just its cursor so both live and replay scans advance.
     pub async fn history(&self, sid: &str, after: i64) -> io::Result<Vec<Value>> {
-        self.session(sid).await?;
+        let binding = self.session(sid).await?;
+        let task = binding["task"].as_str().map(str::to_owned);
         let sid = sid.to_owned();
         recv(self.runtime.host.executor.read(move |db| {
-            let mut q = db.prepare("SELECT seq,kind,text,attachments,message_id FROM (
-                SELECT seq,kind,text,attachments_json AS attachments,message_id FROM host_transcript WHERE session_id=?
-                UNION ALL SELECT seq,'update',update_json,'[]',NULL FROM host_updates WHERE session_id=?)
-                WHERE seq>? ORDER BY seq LIMIT 100")?;
-            let rows = q.query_map((&sid,&sid,after), |r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?)))?
+            let mut q = db.prepare("SELECT seq,kind,text,attachments,message_id,
+                kind='agent_message' AND message_id IS NOT NULL
+                    AND substr(message_id,1,instr(message_id,':')-1) IN (
+                        SELECT attempt_id FROM delegation_provisioning WHERE task_id=?3 AND attempt_id IS NOT NULL
+                        GROUP BY attempt_id HAVING sum(role_id='orchestrator')=0
+                    ) AS worker_narration FROM (
+                SELECT seq,kind,text,attachments_json AS attachments,message_id FROM host_transcript WHERE session_id=?1
+                UNION ALL SELECT seq,'update',update_json,'[]',NULL FROM host_updates WHERE session_id=?1)
+                WHERE seq>?2 ORDER BY seq LIMIT 100")?;
+            let rows = q.query_map((&sid,after,&task), |r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,bool>(5)?)))?
                 .collect::<Result<Vec<_>,_>>()?;
-            rows.into_iter().map(|(seq,kind,mut text,attachments,message_id)| {
+            rows.into_iter().map(|(seq,kind,mut text,attachments,message_id,worker_narration)| {
+                if worker_narration {
+                    return Ok(json!({"seq":seq,"update":null}));
+                }
                 let update = if kind=="update" { serde_json::from_str(&text)? } else {
                     let attachments:Value=serde_json::from_str(attachments.as_deref().unwrap_or("[]"))?;
                     for item in attachments.as_array().ok_or(CoreError::Refused("incomplete_history"))?{
@@ -736,6 +746,12 @@ impl IncomingHost {
         Ok(true)
     }
     pub async fn answer(&self, sid: &str, question: &str, answer: &str) -> io::Result<()> {
+        self.answer_decision(sid, question, answer, None).await
+    }
+    pub async fn answer_option(&self, sid: &str, question: &str, option: &str) -> io::Result<()> {
+        self.answer_decision(sid, question, "", Some(option)).await
+    }
+    async fn answer_decision(&self, sid: &str, question: &str, answer: &str, option: Option<&str>) -> io::Result<()> {
         let b = self.session(sid).await?;
         let decisions = self.decisions(sid).await?;
         let d = decisions["items"]
@@ -745,7 +761,7 @@ impl IncomingHost {
         // Version/epoch are revalidated by Core in the answer transaction.
         let mut command=self.command("decisions.answer",d["decisionId"].as_str().unwrap(),identity()?,
             json!({"executionId":b["execution"],"acpSessionId":b["logicalSession"],"batchId":null,
-                "answers":[{"decisionId":d["decisionId"],"questionId":question,"expectedVersion":d["version"],"optionId":null,"text":answer}]}));
+                "answers":[{"decisionId":d["decisionId"],"questionId":question,"expectedVersion":d["version"],"optionId":option,"text":answer}]}));
         command["ownerEpoch"] = b["epoch"].clone();
         command["expectedVersion"] = d["version"].clone();
         self.runtime

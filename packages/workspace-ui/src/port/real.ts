@@ -1,4 +1,5 @@
-import { batch } from "solid-js";
+import { batch, createSignal } from "solid-js";
+import { sidebarSnapshot, type SidebarPort } from "../sidebar-seen";
 import { wireAttachments as checkedAttachments } from "../attachments";
 import { capabilities as localCapabilities, decodeResponse, negotiate, PROTOCOL, validate } from "@cortex/workspace-contract";
 import type { Answer as WireAnswer, Decision as WireDecision, Receipt as WireReceipt, Result as WireResult, Task as WireTask, HistoryRow, WireTypes } from "@cortex/workspace-contract";
@@ -16,7 +17,8 @@ import { plainReason } from "../status-text";
 import { classifiedPlanningFailure } from "../selectors";
 import { readBoards, writeBoards, type BoardStorage, type CachedBoard } from "./board-cache";
 import { liveMembers, presentSprint, unreadMembers, type SavedSprint } from "./sprint-members";
-import { createSideChatPort } from "./side-chat";
+import { createProjectReleasePort } from "./project-release";
+import { createSideChatPort, createResultQaPort } from "./side-chat";
 import type { TaskSettings, Attachment, AttachmentRef, CatalogueState, CommandEnvelope, CommandOutput, CommandReceipt, DirectorySearch, GitInterest, EngineConnection, EngineWeeklyUsage, FileDiff, FileRead, FolderListing, IntegrationText, Machine, MachineConfig, MachineFacts, Message, PlanItem, PortCapabilities, PortUpdate, ProjectFacts, ProjectionUpdate, ProjectRepo, ProjectSkills, ProjectSlice, QueryOperation, QueryParameters, QueryResults, SessionOptions, Sprint, TaskChanges, TaskOverlay, Worker, WorkspaceCommand, WorkspacePort } from "@cortex/workspace-domain";
 
 /** Whether two facts reads say the same thing: their place in the read order is not part of what they say. */
@@ -26,6 +28,7 @@ const sameFacts = (a: ProjectFacts | undefined, b: ProjectFacts) => !!a && same(
 export type TransportEvent = CodeEvent | { type: "connection"; state: "connecting" | "connected" | "disconnected" | "unavailable"; reason?: string } | { type: "invalidated"; projectId: string; source?: "runtime" } | { type: "refresh" } | ({ type: "native_delta" } & NativeTaskDelta) | { type: "native_resync"; projectId: string }
   /** The local machine's remote access changed (pairing, a device, the relay): only an open remote access page rereads it. */
   | { type: "remote_state" }
+  | { type: "sidebar_seen"; projectId: string }
   /** One project's runtime started, stopped or settled a merge: that project is read again, nothing else. */
   | { type: "project_state"; projectId: string; movingHistory?: boolean };
 export type RealTransport = {
@@ -103,7 +106,7 @@ function projectedConversation(rows: HistoryRow[], description: string, decision
   const cards = decisions.filter(d => d.status === "pending" || pinned?.has(d.decisionId) || (ordered
     ? first === undefined || sequenceOrder(d.conversationSequence!, first) >= 0 : !before(d.createdAt)));
   const dated: Dated[] = [
-    ...conversationOf(retained, { description, partial,
+    ...conversationOf(retained, { description, partial, hasQuestion: cards.some(d => d.kind === "question"),
       answers: decisions.flatMap(d => typeof d.answerText === "string" && !before(d.answeredAt ?? d.createdAt) ? [d.answerText.trim()] : []),
       ...(ordered ? { breaks: cards.map(d => d.conversationSequence!).filter(pos => first === undefined || sequenceOrder(pos, first) >= 0).sort(sequenceOrder) } : {}) }),
     ...cards.map(d => ({ at: typeof d.createdAt === "string" ? d.createdAt : "", sequence: d.conversationSequence,
@@ -313,7 +316,8 @@ function changesOf(repo: ProjectRepo | null, taskId?: string, overlay?: TaskOver
  * The production port. It speaks only the public contract, validates every response, and holds the wire identities the
  * view models leave out. A command gets one attempt: a lost response is an unknown outcome and is never sent again.
  */
-export function createRealPort(options: RealPortOptions): WorkspacePort & LocalCodePort & FirstViewPort {
+export function createRealPort(options: RealPortOptions): WorkspacePort & LocalCodePort & FirstViewPort & { sidebar?: SidebarPort } {
+  const [sidebarAvailability, setSidebarAvailability] = createSignal<ReturnType<SidebarPort["availability"]>>("pending");
   const { transport, actorId } = options, projects = options.projects ?? [];
   const observers = new Set<(update: PortUpdate) => void>();
   const movingHistory = new Set<string>();
@@ -351,7 +355,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   // Every facts read is numbered as it begins (`ProjectFacts.readOrder`).
   let factsBegun = 0;
   // The facts each project's screens last received, by the coherent read or the poll. A poll sends only what differs.
-  const sent = new Map<string, ProjectFacts>();
+  const sent = new Map<string, ScopedFacts>();
   /** What the owner chose for a task, shown at once and kept over any read that began before the service confirmed it
    *  (a read can be slow and stale). It ends when a read shows the same settings, when the command fails, or when a read
    *  begun after the confirmation still differs (the settings changed since). */
@@ -400,7 +404,8 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   let overviewWatchers = 0;
   /** A Git screen came on view: its periodic refresh starts (see `subscribe`). */
   const gitShown = new Set<() => void>();
-  let offered: string[] = [], serviceMethods: string[] = [], machineOn = false, taskWorktrees = false, configTokens: Record<string, unknown> = {}, configRead: ConfigRead | null = null;
+  const projectReleaseAvailable = () => ["projectRelease.propose", "projectRelease.show", "projectRelease.approve", "projectRelease.status", "projectRelease.run"].every(method => serviceMethods.includes(method));
+  let offered: string[] = [], serviceMethods: string[] = [], machineOn = false, resultQaOn = false, releaseQualificationOn = false, taskWorktrees = false, configTokens: Record<string, unknown> = {}, configRead: ConfigRead | null = null;
 
   let codeLanguageOn = false;
   const fileParams = ({ checkoutId, path }: CodeFile) => ({ checkoutId, file: path });
@@ -711,12 +716,15 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
 
   async function negotiateCapabilities(): Promise<PortCapabilities> {
     if (options.registry) {
-      const service = await transport.request("service.capabilities", {}) as { methods?: unknown; codeLsp?: unknown };
+      const service = await transport.request("service.capabilities", {}) as { methods?: unknown; codeLsp?: unknown; releaseQualificationProfiles?: unknown };
       if (!Array.isArray(service.methods) || !service.methods.every(m => typeof m === "string")) throw new Error("Invalid service capabilities");
       serviceMethods = service.methods;
+      setSidebarAvailability(["sidebar.read", "sidebar.markSeen"].every(method => serviceMethods.includes(method)) ? "shared" : "legacy");
       codeLanguageOn = options.localCode === true && service.codeLsp === true;
       machineOn = (service as { machine?: unknown }).machine === true;
       // Older services omit this field; only explicit support enables the feature.
+      resultQaOn = (service as { resultQa?: unknown }).resultQa === true;
+      releaseQualificationOn = Array.isArray(service.releaseQualificationProfiles) && service.releaseQualificationProfiles.includes("cortex_desktop_deb_v1");
       taskWorktrees = (service as { taskWorktrees?: unknown }).taskWorktrees === true;
       const relocationSeen = relocationEventRevision;
       const registry = await transport.request("projects.list", {});
@@ -751,7 +759,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     negotiated = true;
     orderedConversations = shared.protocol.minor >= 12 && offered.includes("history.page") && offered.includes("decisions.list");
     attachmentSupport = remote.attachments === true;
-    return { everything: false, operations: [...(attachmentSupport ? ["workspace.attachments"] : []), ...WIRE_OPERATIONS.filter(operation => offered.includes(operation)), ...(serviceMethods.includes("native.pick_folder") ? ["workspace.pick_folder"] : []), ...(serviceMethods.includes("directories.search") ? ["workspace.search_folders"] : []), ...(serviceMethods.includes("projects.register") ? ["workspace.add_project"] : []), ...(serviceMethods.includes("projects.rename") ? ["workspace.rename_project"] : []), ...(serviceMethods.includes("projects.activate") ? ["workspace.activate_project"] : []), ...(serviceMethods.includes("projects.remove") ? ["workspace.remove_project"] : []), ...(serviceMethods.includes("native.open_editor") ? ["workspace.open_editor"] : []), ...(serviceMethods.includes("native.open_editor.vscode") ? ["workspace.open_vscode"] : []), ...(serviceMethods.includes("native.reveal_file") ? ["workspace.reveal_file"] : []), ...(serviceMethods.includes("native.open_logs") ? ["workspace.open_logs"] : []), ...(serviceMethods.includes("native.open_pull_request") ? ["workspace.open_pull_request"] : []), ...(serviceMethods.includes("remote.status") ? [FEATURES.remoteAccess] : []), ...(machineOn ? [...MACHINE_COMMANDS.map(capabilityOf), ...(options.localCode ? [FEATURES.editFiles] : []), ...(codeLanguageOn ? [CODE_LANGUAGE] : []), "workspace.worker_messages", ...(serviceMethods.includes("native.query") ? [] : [FEATURES.workerAttachments]), ...(taskWorktrees ? ["workspace.task_worktrees"] : []), "workspace.task_route"] : [])] };
+    return { everything: false, operations: [...(attachmentSupport ? ["workspace.attachments"] : []), ...WIRE_OPERATIONS.filter(operation => offered.includes(operation)), ...(serviceMethods.includes("native.pick_folder") ? ["workspace.pick_folder"] : []), ...(serviceMethods.includes("directories.search") ? ["workspace.search_folders"] : []), ...(serviceMethods.includes("projects.register") ? ["workspace.add_project"] : []), ...(serviceMethods.includes("projects.rename") ? ["workspace.rename_project"] : []), ...(serviceMethods.includes("projects.activate") ? ["workspace.activate_project"] : []), ...(serviceMethods.includes("projects.remove") ? ["workspace.remove_project"] : []), ...(serviceMethods.includes("native.open_editor") ? ["workspace.open_editor"] : []), ...(serviceMethods.includes("native.open_editor.vscode") ? ["workspace.open_vscode"] : []), ...(serviceMethods.includes("native.reveal_file") ? ["workspace.reveal_file"] : []), ...(serviceMethods.includes("native.open_logs") ? ["workspace.open_logs"] : []), ...(serviceMethods.includes("native.open_pull_request") ? ["workspace.open_pull_request"] : []), ...(serviceMethods.includes("remote.status") ? [FEATURES.remoteAccess] : []), ...(machineOn ? [...MACHINE_COMMANDS.map(capabilityOf), ...(options.localCode ? [FEATURES.editFiles] : []), ...(codeLanguageOn ? [CODE_LANGUAGE] : []), "workspace.worker_messages", ...(serviceMethods.includes("native.query") ? [] : [FEATURES.workerAttachments]), ...(resultQaOn ? [FEATURES.resultQa] : []), ...(releaseQualificationOn ? [FEATURES.releaseQualification] : []), ...(projectReleaseAvailable() ? [FEATURES.projectRelease] : []), ...(taskWorktrees ? ["workspace.task_worktrees"] : []), "workspace.task_route"] : [])] };
   }
 
   async function projectTasks(project: ProjectLocator, cached = false) {
@@ -1639,6 +1647,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     const shown = {...product, sprints: product.sprints.map(s => presentSprint(product.tasks, s))};
     if (snapshot) {cachedBoards.set(project.projectId,{project,items:snapshot.items,product:shown});writeBoards(options.boardStorage,actorId,[...cachedBoards.values()]);}
     const previous = sent.get(project.projectId);
+    const executions = new Map(snapshot?.items.map(task => [task.taskId, task.executionId]));
     // The board read carries each task's saved record, not what only a facts read knows (its result, review, integration
     // facts). Like the workers, those stay as last confirmed until the next facts read: dropping them hid the result card of a
     // task in review after every board read, until a facts read brought it back.
@@ -1647,8 +1656,11 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       if (!known || !saved || saved.reworkEvent !== known.reworkEvent) return [id, saved];
       // `workspaceDigest` rides in the machine's overlay beside the result (it is not one of the saved fields).
       const { result, reviewActions, integrationFacts } = known, workspaceDigest = (known as { workspaceDigest?: unknown }).workspaceDigest;
+      const execution = executions.get(id);
       return [id, { ...(result !== undefined ? { result } : {}), ...(reviewActions !== undefined ? { reviewActions } : {}),
         ...(workspaceDigest !== undefined ? { workspaceDigest } : {}), ...(integrationFacts !== undefined ? { integrationFacts } : {}),
+        // A preview is for the same recorded execution, not a replacement or reopened one.
+        ...(known.workerPlan && execution != null && previous?.workerExecutions?.[id] === execution ? { workerPlan: known.workerPlan } : {}),
         // Timing is also read with task facts, not the saved board.
         ...(known.spend !== undefined ? { spend: known.spend } : {}),
         ...(known.coordinatorMetrics !== undefined ? { coordinatorMetrics: known.coordinatorMetrics } : {}), ...(known.verificationCommands !== undefined ? { verificationCommands: known.verificationCommands } : {}), ...saved }];
@@ -1953,7 +1965,9 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     const { requestId } = envelope, command: WorkspaceCommand = envelope.payload;
     const base = { protocol: { ...PROTOCOL }, requestId, actorId };
     if (command.type === "create_task") {
-      return { operation: "tasks.create", message: { ...base, projectId: command.projectId, target: command.projectId, operation: "tasks.create", expectedVersion: "0", ownerEpoch: null, payload: { description: command.description, ...(command.attachments?.length ? {attachments:wireAttachments(command.attachments)} : {}), ...(command.settings?.model ? { settings: command.settings } : {}), checkout: { kind: command.checkout.kind } } } };
+      if (command.projectReleaseQualification && (command.releaseQualification || !projectReleaseAvailable())) return null;
+      if (command.releaseQualification && !releaseQualificationOn) return null;
+      return { operation: "tasks.create", message: { ...base, projectId: command.projectId, target: command.projectId, operation: "tasks.create", expectedVersion: "0", ownerEpoch: null, payload: { description: command.description, ...(command.projectReleaseQualification ? {projectReleaseQualification:command.projectReleaseQualification} : {}), ...(command.releaseQualification ? {releaseQualification:command.releaseQualification} : {}), ...(command.attachments?.length ? {attachments:wireAttachments(command.attachments)} : {}), ...(command.settings?.model ? { settings: command.settings } : {}), checkout: { kind: command.checkout.kind } } } };
     }
     if (command.type === "start_task") {
       const task = tasks.get(command.taskId);
@@ -2110,6 +2124,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         historyChanged(taskId);
         const result = await machine<{ done?: boolean; outcome?: string; state?: string } | null>("product.task", task(taskId), {
           action: "rework", taskId, requestId, executionId, expectedVersion, ownerEpoch, text,
+          ...(command.resultVersion && command.resultDigest ? { resultVersion: command.resultVersion, resultDigest: command.resultDigest } : {}),
           ...(attachments?.length ? { attachments: wireAttachments(attachments) } : {}),
         }).catch(error => {
           if (error instanceof Refusal) throw new Refusal(error.code, plainReason(error.message, plainReason(error.code, "The task could not be returned for rework.")));
@@ -2641,6 +2656,21 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   return {
     mode: "real",
     get readsFacts() { return machineOn; },
+    ...(options.registry ? { sidebar: {
+      availability: sidebarAvailability,
+      async read(projectId) {
+        return sidebarSnapshot(await transport.request("sidebar.read", { projectId }));
+      },
+      async mark(projectId, marks, baseline) {
+        return sidebarSnapshot(await transport.request("sidebar.markSeen", { projectId, marks, ...(baseline ? { baseline } : {}) }));
+      },
+      watch(listener) {
+        return transport.subscribe(event => {
+          if (event.type === "sidebar_seen") listener(event.projectId);
+          if (event.type === "refresh" || (event.type === "connection" && event.state === "connected")) listener();
+        });
+      },
+    } satisfies SidebarPort } : {}),
     query<O extends QueryOperation>(operation: O, parameters: QueryParameters[O]): Promise<QueryResults[O]> {
       if (operation === "capabilities.get") return capabilitiesGet() as Promise<QueryResults[O]>;
       if (operation === "machine.facts") return (machineOn ? machineFacts().then(f => [f]) : Promise.resolve([])) as Promise<QueryResults[O]>;
@@ -2736,7 +2766,9 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       const id = projectOfCheckout(checkoutId);
       return integrationText(await shortText(id, { action: "draft_push_summary", checkoutId, remote, branch }));
     },
+    projectRelease: createProjectReleasePort(transport),
     sideChat: createSideChatPort((projectId, params) => transport.request("machine.call", { op: "product.task", projectId, params }) as Promise<{ ok?: boolean; result?: Record<string, unknown>; code?: string; message?: string }>, taskId => machineOn ? projectOfTask(taskId) : null),
+    resultQa: createResultQaPort((projectId, params) => transport.request("machine.call", { op: "product.task", projectId, params }) as Promise<{ ok?: boolean; result?: Record<string, unknown>; code?: string; message?: string }>, taskId => machineOn ? projectOfTask(taskId) : null),
     async takeDroppedFiles() {
       if (!serviceMethods.includes("native.take_dropped_files")) return [];
       return wireAttachments(await transport.request("native.take_dropped_files", {}) as Message["attachments"]) as Attachment[];
@@ -3071,7 +3103,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
           invalidated.add(event.projectId);
           listener({ kind: "refresh", projectId: event.projectId }); return;
         }
-        if (event.type === "remote_state") return;
+        if (event.type === "remote_state" || event.type === "sidebar_seen") return;
         if (event.type === "project_state") {
           if (typeof event.movingHistory === "boolean") {
             relocationEvents.set(event.projectId, ++relocationEventRevision);

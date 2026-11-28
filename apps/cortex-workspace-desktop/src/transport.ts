@@ -18,7 +18,7 @@ const connected: TransportEvent = { type: "connection", state: "connected" };
  */
 const LIVENESS = "service.status";
 /** Reads carry no acknowledgement to lose: closing never waits for them. Anything not listed is a write. */
-const READS = new Set(["native.query", "native.board", "service.status", "service.capabilities", "projects.list", "projects.status",
+const READS = new Set(["native.query", "native.board", "sidebar.read", "service.status", "service.capabilities", "projects.list", "projects.status", "projectRelease.propose", "projectRelease.show", "projectRelease.status",
   "capabilities.get", "project.snapshot", "tasks.list", "tasks.get", "executions.get", "decisions.list", "decisions.get",
   "results.get", "reports.read", "history.page", "events.page", "requests.get", "directories.search", "terminal.read", "voice.read", "voice.settings", "remote.status", "askpass.list", "owner_actions.list"]);
 const MACHINE_READS = new Set(["config.read", "project.config.read", "product.read", "product.facts", "product.board", "workers",
@@ -43,6 +43,7 @@ function eventOf(raw: unknown): TransportEvent | null {
   if (e.type === "refresh") return { type: "refresh" };
   // Remote access moved, or one project's runtime did: each is read again on its own, never everything.
   if (e.type === "remote_state") return { type: "remote_state" };
+  if (e.type === "sidebar_seen" && typeof e.projectId === "string") return { type: "sidebar_seen", projectId: e.projectId };
   if (e.type === "project_state" && typeof e.projectId === "string") return {
     type: "project_state", projectId: e.projectId,
     ...(typeof e.movingHistory === "boolean" ? { movingHistory: e.movingHistory } : {}),

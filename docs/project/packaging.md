@@ -200,6 +200,11 @@ signature from the new key.
 
 ## Installed desktop handoff gate
 
+For explicitly designated Workspace work, the
+[in-app desktop package profile](verification.md#in-app-desktop-package-qualification)
+can run this gate against its own fresh local build. The profile does not
+qualify a different or later archive for handoff.
+
 A successful build or extracted-binary check is **not** permission to hand the
 archive to an owner. First run the [installed real-input gate](verification.md#installed-desktop-real-input-gate).
 Use its `--close-cycles 3` option when changing native rendering or shutdown:

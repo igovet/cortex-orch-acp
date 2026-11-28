@@ -542,7 +542,11 @@ default: `defaults.json` is rewritten under `connections.lock` in
 sorted compact form with its normalized ceiling, after the same registry
 validation. The read happens inside the lock. Preserved integers
 outside the exact native range refuse and change nothing. Task-bound language
-changes stay task settings.
+changes stay task settings. The setting controls the coordinator’s owner-facing
+replies and Cortex status text. Workers communicate in English. Incoming ACP
+clients, including Paseo, use the same language rules as Workspace. The
+automatic setting detects the language of the initial task message. Source
+quotations and the requested artifact language are preserved.
 
 A pre-task coordinator `model` or `thought_level` choice (configuration option or
 `/cortex-model`, `/cortex-effort`) is persisted as follows: the portable `coordinator` default is dropped and
@@ -1351,6 +1355,13 @@ and explain that this is not a model mismatch. Eligible hints stay pending
 unless their known usage is hot beside a cooler alternative; explicit consent
 still precedes usage until hard exhaustion. These deterministic no-paid tests
 do not qualify live accounts, installed clients or a complete release.
+
+## Waiting for a worker command
+
+A worker can hand an unfinished supervised foreground command to the runtime.
+The wait belongs to the originating task, assignment attempt and channel. The
+worker ends its turn and the runtime continues it with the recorded outcome.
+See [worker command waits](../features/tool-discovery-and-read-batch/index.md).
 
 ## Brokered command namespace backend
 

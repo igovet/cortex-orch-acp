@@ -1,5 +1,6 @@
+import { ProjectReleaseSettings } from "./project-release";
 import { Show } from "solid-js";
-import { capabilityOf, machineDefaults } from "@cortex/workspace-domain";
+import { capabilityOf, FEATURES, machineDefaults } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
 import { FieldEdit } from "./field-edit";
 import { A, I, OverviewShown, useWantOverview } from "./kit";
@@ -51,6 +52,7 @@ export function ProjectSettingsPage(props: { summary: ProjectSummary }) {
       <Srow t="Machine" d="Where this project lives."><OverviewShown inline><A class="lnk" to={{ name: "settings", section: "overview", machine: m().id }}>{m().name}</A></OverviewShown></Srow>
       <Srow t="Worktrees" d="New worktrees for this project go under the machine's folder."><OverviewShown inline><A class="lnk mono" to={{ name: "settings", section: "worktrees", machine: m().id }}>{m().worktreeRoot}</A></OverviewShown></Srow>
     </div>
+    <Show when={ws.can(FEATURES.projectRelease) && ws.store.projectRelease}>{port => <ProjectReleaseSettings port={port()} projectId={p().id} offline={props.summary.offline} />}</Show>
     <SetH title="Orchestration" />
     <div class="surface"><Srow t="Project override" d={own() ? `This project has ${own()}.` : "Follows the machine."}>
       <button class="btn btn-line btn-sm" onClick={() => { ws.settings.setScope(p().id); ws.go({ name: "settings", section: "orchestration", machine: m().id, page: "routing" }); }}><I n="sliders" s={12} />Open overrides</button>

@@ -26,7 +26,7 @@ export function RoutePreview() {
   const grid = createMemo<ReturnType<typeof previewGrid>>(prev => share(prev, view() === "all" ? previewGrid(attempt(), ctx()) : []), []);
   const pickRole = (id: string) => { setRole(id); setKind(ROLE_CATALOG.find(r => r.id === id)?.kind ?? kind()); };
   const open = (id: string, c: Complexity) => { pickRole(id); setComplexity(c); setView("one"); };
-  return <Shell section="routing" wide back={{ to: orchTo(m().id, "routing"), label: "Routing" }} title="Route preview" lead="What would run this work, and why the other routes are out. Read-only." bar={<Bar d={d} />}>
+  return <Shell section="routing" wide back={{ to: orchTo(m().id, "routing"), label: "Routing" }} title="Route preview" lead="What would run this work, and why the other routes are out. Read-only; previews routing roles, not a specific plan node." bar={<Bar d={d} />}>
     <SourceStrips />
     <div class="surface ws-pad ws-pv-in">
       <span class="row ws-gap4"><span class="cap muted">Role</span><Pick id="m-pv-role" label="Role" width="170px" value={role()} options={ROLE_CATALOG.map(r => ({ id: r.id, label: r.label, sub: roleUse(r.id) === "retained" ? "Retained role" : roleUse(r.id) === "runtime" ? "Runtime stage" : "New plan nodes" }))} onPick={pickRole} /></span>

@@ -334,6 +334,36 @@ impl Store {
     pub fn key(&self) -> &ProjectKey {
         &self.key
     }
+
+    /// Bind a verified checkout to this logical store in the same transaction
+    /// that first records a task there. Never take the checkout from a command.
+    pub fn bind_task_checkout(&self, tx: &rusqlite::Transaction<'_>) -> CoreResult<()> {
+        let key = self.key();
+        if key.checkout_root() == key.root() {
+            return Ok(());
+        }
+        let checkout = key.checkout_root().to_str().ok_or(CoreError::Refused("invalid_project"))?;
+        let logical = key.root().to_str().ok_or(CoreError::Refused("invalid_project"))?;
+        let observed = ProjectKey::new(checkout, key.channel())?;
+        if observed.root() != key.root() {
+            return refuse("project_storage_mismatch");
+        }
+        tx.execute(
+            "INSERT INTO workspace_checkout_roots (checkout_root,logical_root)
+             VALUES (?,?) ON CONFLICT(checkout_root) DO NOTHING",
+            (checkout, logical),
+        )?;
+        let bound: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspace_checkout_roots
+             WHERE checkout_root=? AND logical_root=?)",
+            (checkout, logical),
+            |r| r.get(0),
+        )?;
+        if !bound {
+            return refuse("project_storage_mismatch");
+        }
+        Ok(())
+    }
     fn access(&self) -> CoreResult<Option<AccessLock>> {
         let lock = if self.inspection.is_some() {
             None

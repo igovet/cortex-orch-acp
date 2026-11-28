@@ -458,13 +458,17 @@ case "$line" in
         fi
         if [ -f "$0/observe-owner-language" ]; then
             instructions=$(printf '%s\n' "$CODEX_CONFIG" | /usr/bin/sed -n 's/.*"model_instructions_file":"\([^"]*\)".*/\1/p')
-            directive=no
+            directive=missing
             reminder=no
-            if /usr/bin/grep -Fq 'Owner-selected response language: ru. Write in it everything the owner reads directly:' "$instructions"; then directive=yes; fi
+            case "$line" in
+                *'Owner-selected response language: ru. Use Russian'*) directive=ru ;;
+                *'Owner-selected response language: en. Use English'*) directive=en ;;
+            esac
+            if /usr/bin/grep -Fq 'Owner-selected response language:' "$instructions"; then directive=stale; fi
             if /usr/bin/grep -Fq 'After submitting a plan or reading English tool output, do not recap the plan to the owner.' "$instructions"; then reminder=yes; fi
             case "$line" in
                 *'Live steering snapshot'*'steering fixture'*) kind=steering ;;
-                *'Recorded owner answer: Short'*) kind=answer ;;
+                *'Recorded owner answer: Не меняйте --exact'*) kind=answer ;;
                 *'Continue from the retained-state capsule'*) kind=reconciliation ;;
                 *'Initial language fixture'*) kind=initial ;;
                 *) kind=unexpected ;;
@@ -786,7 +790,10 @@ async fn coordinator_owner_language_survives_answer_reconciliation_and_steering(
             )?;
             let receipt = skill_proposals::request(db, &fixture_root, "t", &channel, "format",
                 &json!({"question":"Какой формат?","options":["Long","Short"],"recommended":1}))?;
-            waits::answer_tx(db, "t", receipt["question_id"].as_str().unwrap(), "Short", "text", None)?;
+            // A live setting change takes effect on the next prompt even though
+            // the same child process and the original-language answer are retained.
+            event_tx(db, "t", "NATIVE_TASK_SETTINGS", json!({"settings":{"language":"en"}}))?;
+            waits::answer_tx(db, "t", receipt["question_id"].as_str().unwrap(), "Не меняйте --exact", "text", None)?;
             Ok(())
         })
         .unwrap()
@@ -828,6 +835,7 @@ async fn coordinator_owner_language_survives_answer_reconciliation_and_steering(
                 "UPDATE runtime_tasks SET state='EXECUTING',plan_json=? WHERE task_id='t'",
                 [plan.to_string()],
             )?;
+            event_tx(db, "t", "NATIVE_TASK_SETTINGS", json!({"settings":{"language":"ru"}}))?;
             event_tx(db, "t", "USER_STEERING",
                 json!({"request":"steer","text":"steering fixture","delivery":"boundary"}))?;
             Ok(())
@@ -849,11 +857,13 @@ async fn coordinator_owner_language_survives_answer_reconciliation_and_steering(
         .map(|line| line.split_whitespace().collect())
         .collect();
     assert_eq!(rows.len(), 4, "{observations}");
-    for (row, kind) in rows.iter().zip(["initial", "answer", "reconciliation", "steering"]) {
-        let [observed_kind, _, "yes", "yes"] = row.as_slice() else {
+    for (row, (kind, language)) in rows.iter().zip([
+        ("initial", "ru"), ("answer", "en"), ("reconciliation", "en"), ("steering", "ru"),
+    ]) {
+        let [observed_kind, _, observed_language, "yes"] = row.as_slice() else {
             panic!("missing language directive or reminder: {observations}");
         };
-        assert_eq!(*observed_kind, kind, "{observations}");
+        assert_eq!((*observed_kind, *observed_language), (kind, language), "{observations}");
     }
     assert_eq!(
         rows[0][1], rows[1][1],

@@ -1813,6 +1813,17 @@ impl Runtime {
             if let Some(receipt) = replay {
                 return Ok(receipt);
             }
+            let result_witness = if let (Some(version), Some(digest)) =
+                (request["resultVersion"].as_str(), request["resultDigest"].as_str())
+            {
+                let (_, witness) = crate::machine::side_chat::result_snapshot(
+                    &runtime.host.root, &state, &project, request["taskId"].as_str().unwrap(),
+                    version, digest,
+                ).await.map_err(|_| rework::error("stale_result"))?;
+                Some(witness)
+            } else {
+                None
+            };
             let (route, pin) = if let Some(b) = b {
                 let route = runtime.coordinator_route(&b.task, None).await
                     .map_err(|e| rework::error(e.code()))?;
@@ -1833,7 +1844,7 @@ impl Runtime {
             let (receipt, binding) = runtime.host.executor.publication(move |store| {
                 // The Core publication lane owns the store and Git/overlay
                 // changes. Keep the specific machine refusal in the response.
-                Ok(rework::admit(store, &state, &project, &request, capture.as_ref()))
+                Ok(rework::admit(store, &state, &project, &request, capture.as_ref(), result_witness.as_ref()))
             }).map_err(|e| rework::error(e.code()))?.await
                 .map_err(|_| rework::error("native_host_closed"))?
                 .map_err(|e| rework::error(e.code()))??;
@@ -2225,7 +2236,7 @@ impl Runtime {
         let state = self.host.workspace_state.clone().ok_or(CoreError::Refused("workspace_state_unavailable"))?;
         let (project, execution) = (project.to_owned(), execution.to_owned());
         self.host.executor.publication(move |store| {
-            let root = store.key().root().to_owned();
+            let root = store.key().checkout_root().to_owned();
             store.read(|db| {
                 let binding = control::binding(db, &root.to_string_lossy(), &project, &actor(), &execution)?;
                 let checkout = cortex_core::workspace::worktrees::desktop_checkout_on(
@@ -2416,7 +2427,7 @@ impl Runtime {
                 s.read(|db| {
                     control::binding(
                         db,
-                        &s.key().root().to_string_lossy(),
+                        &s.key().checkout_root().to_string_lossy(),
                         &p,
                         &actor(),
                         &execution,
@@ -2490,57 +2501,11 @@ impl Runtime {
         task: &str,
         fallback: Option<crate::native_sessions::SessionRoute>,
     ) -> CoreResult<crate::native_sessions::SessionRoute> {
-        let settings = self.task_settings(task).await?;
-        // The no-stop policy moved this coordinator to another model after the
-        // owner's latest model choice: it stays there while that route qualifies.
-        if let Some(pin) = self.coordinator_escalation(task).await? {
-            if let Ok(route) = self.routes.pinned_route(&self.host.root, &pin, None) {
-                return Ok(route);
-            }
-        }
-        let pin = self.coordinator_pin(task).await?;
-        let chosen = settings["model"].as_str().is_some_and(|m| !m.is_empty());
-        if !chosen {
-            if let Some(pin) = pin {
-                return self.routes.pinned_route(
-                    &self.host.root,
-                    &pin,
-                    settings["effort"].as_str().filter(|e| !e.is_empty()),
-                );
-            }
-        }
-        if settings.is_object() {
-            return self.routes.task_route(&self.host.root, &settings);
-        }
-        match fallback {
-            Some(route) => Ok(route),
-            None => self.routes.route(&self.host.root, "orchestrator"),
-        }
-    }
-    /// The newest `NATIVE_COORDINATOR_ESCALATED` pin recorded after the owner's latest
-    /// task settings (an explicit model choice always wins over the escalation).
-    async fn coordinator_escalation(&self, task: &str) -> CoreResult<Option<Value>> {
         let task = task.to_owned();
-        self.host
-            .executor
-            .read(move |db| {
-                let raw: Option<String> = db
-                    .query_row(
-                        "SELECT payload_json FROM runtime_events WHERE task_id=?1 AND type='NATIVE_COORDINATOR_ESCALATED'
-                         AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type='NATIVE_TASK_SETTINGS'),0)
-                         ORDER BY id DESC LIMIT 1",
-                        [&task],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                Ok(raw
-                    .map(|s| serde_json::from_str::<Value>(&s))
-                    .transpose()?
-                    .map(|v| v["pin"].clone())
-                    .filter(Value::is_object))
-            })?
-            .await
-            .map_err(|_| CoreError::Refused("native_host_closed"))?
+        let selection = self.host.executor.read(move |db| {
+            crate::native_sessions::worker_question::route_selection(db, &task)
+        })?.await.map_err(|_| CoreError::Refused("native_host_closed"))??;
+        selection.coordinator(self.routes.as_ref(), &self.host.root, fallback)
     }
     /// The coordinator route persisted when the task started.
     async fn coordinator_pin(&self, task: &str) -> CoreResult<Option<Value>> {
@@ -3068,15 +3033,17 @@ impl Runtime {
     /// after the answer commits or after a restart. A continuation that cannot
     /// start becomes a new explicit stop or recovery reason, never a silent wait.
     pub(crate) async fn continue_owed_tasks(self: &Arc<Self>) -> CoreResult<()> {
+        let root = self.host.root.clone();
         let tasks = self
             .host
             .executor
-            .write(|db| {
+            .write(move |db| {
                 let rows = db
                     .prepare(
-                        "SELECT task_id FROM runtime_tasks WHERE state='RECOVERING' ORDER BY rowid",
+                        "SELECT t.task_id FROM runtime_tasks t JOIN tasks base ON base.id=t.task_id
+                         WHERE t.state='RECOVERING' AND base.project_root=? ORDER BY t.rowid",
                     )?
-                    .query_map([], |r| r.get::<_, String>(0))?
+                    .query_map([root.to_str()], |r| r.get::<_, String>(0))?
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut owed = Vec::new();
                 let mut continued = Vec::new();

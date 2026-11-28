@@ -27,6 +27,13 @@ async fn recv<T>(r: tokio::sync::oneshot::Receiver<CoreResult<T>>) -> CoreResult
         .map_err(|_| CoreError::Refused("native_host_closed"))?
 }
 fn writer(db: &rusqlite::Transaction<'_>, c: &Credential) -> CoreResult<Identity> {
+    writer_for_command(db, c, None)
+}
+fn writer_for_command(
+    db: &rusqlite::Transaction<'_>,
+    c: &Credential,
+    released: Option<&str>,
+) -> CoreResult<Identity> {
     let i = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
     if crate::native_engine_policy::read_only(&i) {
         return Err(CoreError::Refused("writing_worker_required"));
@@ -43,14 +50,23 @@ fn writer(db: &rusqlite::Transaction<'_>, c: &Credential) -> CoreResult<Identity
     if serde_json::from_str::<Vec<String>>(&scope)?.is_empty() {
         return Err(CoreError::Refused("writing_scope_required"));
     }
-    waits::check_mutation_tx(db, &i.task, assignment)?;
+    if let Some(reference) = released {
+        waits::check_command_lease_tx(db, &i.task, assignment, reference)?;
+    } else {
+        waits::check_mutation_tx(db, &i.task, assignment)?;
+    }
     Ok(i)
 }
 /// A writing worker, or (for reads only) any other authenticated role. Outside Auto a
 /// non-writer runs `outside_command` inside a read-only whole-host view. Auto
 /// uses the host route. A plan node declared read-only is refused at intake.
 fn actor(db: &rusqlite::Transaction<'_>, c: &Credential, write: bool) -> CoreResult<(Identity, bool)> {
-    match writer(db, c) {
+    actor_for_command(db, c, write, None)
+}
+fn actor_for_command(
+    db: &rusqlite::Transaction<'_>, c: &Credential, write: bool, released: Option<&str>,
+) -> CoreResult<(Identity, bool)> {
+    match writer_for_command(db, c, released) {
         Ok(i) => Ok((i, false)),
         Err(CoreError::Refused("writing_worker_required" | "writing_scope_required")) if !write => {
             let i = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
@@ -65,11 +81,64 @@ pub(super) fn still_confirmed(
     credential: &Credential,
     expected_mode: &str,
 ) -> CoreResult<()> {
-    let (identity, _) = actor(db, credential, false)?;
+    still_confirmed_running(db, credential, expected_mode, None)
+}
+
+fn still_confirmed_running(
+    db: &rusqlite::Transaction<'_>,
+    credential: &Credential,
+    expected_mode: &str,
+    released: Option<&str>,
+) -> CoreResult<()> {
+    let (identity, _) = actor_for_command(db, credential, false, released)?;
     if access::current(db, &identity.task)? != expected_mode {
         return Err(CoreError::Refused("access_mode_changed"));
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn monitor_outside_command(
+    executor: Arc<StoreExecutor>,
+    credential: Credential,
+    running: crate::native_commands::Running,
+    path: PathBuf,
+    args: Value,
+    mode: String,
+    rerouted: Option<Value>,
+    read_only: bool,
+    administrative: bool,
+    waiting: Option<crate::native_commands::OutsideWait>,
+) -> CoreResult<Value> {
+    let mut started = waiting.as_ref().map(|wait| wait.started.subscribe());
+    let (cancel, cancelled) = tokio::sync::watch::channel(false);
+    let pending = crate::native_commands::outside_capture(
+        executor.clone(), credential.clone(), running, path, &args, &mode, cancelled,
+        rerouted, read_only, administrative, waiting,
+    );
+    tokio::pin!(pending);
+    let authority = async {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            let c = credential.clone();
+            let expected = mode.clone();
+            let reference = started.as_mut().and_then(|watch| watch.borrow_and_update().clone());
+            let authorized = match executor.write(move |db| {
+                still_confirmed_running(db, &c, &expected, reference.as_deref())
+            }) {
+                Ok(reply) => recv(reply).await.is_ok(),
+                Err(_) => false,
+            };
+            if !authorized {
+                cancel.send_replace(true);
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        result = &mut pending => result,
+        _ = authority => pending.await,
+    }
 }
 
 fn absolute(path: &Path) -> CoreResult<()> {
@@ -206,7 +275,7 @@ async fn execute_as(
     let k = key.clone();
     let h = hash.clone();
     let n = name.clone();
-    let (mode,incoming,saved,who,ru,ro)=recv(executor.write(move|db|{
+    let (mode,incoming,saved,who,ru,ro,worker)=recv(executor.write(move|db|{
         let (i,ro)=actor(db,&c,write)?;
         if i.read_only {
             return Err(CoreError::Refused("read_only_outside_command_refused"));
@@ -221,14 +290,20 @@ async fn execute_as(
             }));
         }
         let who=i.profile.clone().unwrap_or_else(||i.role.clone());
+        let worker = i.role == "worker" && i.assignment.is_some();
         let old:Option<(String,String,String)>=db.query_row("SELECT operation,digest,result_json FROM runtime_requests WHERE task_id=? AND actor=? AND request_key=?",
             (&i.task,&c.channel_id,&k),|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         let mode=access::current(db,&i.task)?;
         if let Some((op,d,result))=old {
             if op!=n || d!=h {return Err(CoreError::Refused("request_key_conflict"));}
             let saved:Value=serde_json::from_str(&result)?;
+            if saved["wait_supported"] == true && saved["settled"] == true {
+                let reply = saved.get("reply").filter(|reply| reply.is_object()).cloned()
+                    .unwrap_or_else(|| crate::native_sources::reply(saved));
+                return Ok((mode,None,Some(reply),who,false,ro,worker));
+            }
             if saved["complete"]!=true {return Err(CoreError::Refused("outside_outcome_unknown"));}
-            return Ok((mode,None,Some(saved["reply"].clone()),who,false,ro));
+            return Ok((mode,None,Some(saved["reply"].clone()),who,false,ro,worker));
         }
         let sessions=db.prepare("SELECT session_id FROM acp_host_sessions WHERE task_id=? AND json_extract(client_info,'$.name')='cortex-rust-acp'")?
             .query_map([&i.task],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
@@ -237,7 +312,7 @@ async fn execute_as(
             (&i.task,&k,&c.channel_id,&n,&h,json!({"complete":false,"mode":mode}).to_string()))?;
         lifecycle::event_tx(db,&i.task,"NATIVE_OUTSIDE_REQUESTED",json!({"channel_id":c.channel_id,"operation":n,"request_key":k,"mode":mode}))?;
         let ru = lifecycle::domain::task_language_tx(db, &i.task)? == "ru";
-        Ok((mode,sessions.into_iter().next(),None,who,ru,ro))
+        Ok((mode,sessions.into_iter().next(),None,who,ru,ro,worker))
     })?).await?;
     if let Some(saved) = saved {
         return Ok(saved);
@@ -354,24 +429,42 @@ async fn execute_as(
                 still_confirmed(db, &c, &expected)?;
                 atomic_write(&root, &args, &data)
             })?).await
-        } else {
-            let (cancel, cancelled) = tokio::sync::watch::channel(false);
-            let pending = crate::native_commands::outside_capture(
-                executor.clone(), credential.clone(), running, path, &args, &mode, cancelled,
-                rerouted, ro, administrative && approved,
-            );
-            tokio::pin!(pending);
-            loop {
-                tokio::select! {
-                    result=&mut pending=>break result,
-                    _=tokio::time::sleep(std::time::Duration::from_millis(250))=>{
-                        let c=credential.clone();let expected=mode.clone();
-                        if recv(executor.write(move|db|still_confirmed(db, &c, &expected))?).await.is_err() {
-                            cancel.send_replace(true);
-                        }
-                    }
+        } else if worker && args["allow_wait"] == true {
+            let (started, mut launch) = tokio::sync::watch::channel(None);
+            let waiting = crate::native_commands::OutsideWait {
+                started, rule: rule.to_owned(), decider: decider.clone(),
+            };
+            let pending_reroute = rerouted.clone();
+            let mut job = tokio::spawn(monitor_outside_command(
+                executor.clone(), credential.clone(), running, path, args.clone(), mode.clone(),
+                rerouted, ro, administrative && approved, Some(waiting),
+            ));
+            // Preparation and permission time never count as elapsed payload time.
+            // The published reference means the exact child already launched.
+            let observed = launch.wait_for(Option::is_some);
+            let reference = tokio::select! {
+                joined = &mut job => return joined.map_err(|_| CoreError::Refused("outside_outcome_unknown"))?,
+                state = observed => state.ok().and_then(|value| value.clone()),
+            };
+            if let Some(reference) = reference {
+                if let Ok(joined) = tokio::time::timeout(std::time::Duration::from_secs(5), &mut job).await {
+                    return joined.map_err(|_| CoreError::Refused("outside_outcome_unknown"))?;
                 }
+                let mut reply = json!({"state":"running","tool_call_ref":reference,"complete":false,
+                    "settled":false});
+                crate::native_commands::suggest_wait(&mut reply, &reference);
+                if let Some(note) = pending_reroute {
+                    reply["rerouted"] = note;
+                }
+                Ok(reply)
+            } else {
+                job.await.map_err(|_| CoreError::Refused("outside_outcome_unknown"))?
             }
+        } else {
+            monitor_outside_command(
+                executor.clone(), credential.clone(), running, path, args.clone(), mode.clone(),
+                rerouted, ro, administrative && approved, None,
+            ).await
         }
     }
     .await;
@@ -382,6 +475,12 @@ async fn execute_as(
         }
         Err(e) => json!({"content":[{"type":"text","text":e.code()}],"isError":true}),
     };
+    // Waitable commands commit their flat receipt and outside settlement on the
+    // same transaction as the observed process outcome, including after the
+    // caller has already received the pending reply.
+    if reply["structuredContent"]["wait_supported"] == true {
+        return Ok(reply);
+    }
     let c = credential;
     let v = reply.clone();
     recv(executor.write(move|db|{

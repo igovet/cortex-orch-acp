@@ -128,8 +128,8 @@ export const HELP = {
     ],
   ),
   language: h(
-    "Language Cortex uses for its replies, plans and reports. Automatic follows the language of your message. Recommended: Automatic, or ru to always get Russian.",
-    "Язык ответов, планов и отчётов Cortex. Automatic — по языку вашего сообщения. Рекомендация: Automatic или ru, чтобы всегда получать ответы на русском.",
+    "Language for the coordinator's replies, questions and final summaries. Workers communicate in English. Automatic detects the language of the initial task message.",
+    "Язык ответов, вопросов и итогов координатора. Работники общаются на английском. Automatic определяет язык первого сообщения задачи.",
   ),
   parameters: helpBlock(
     h(

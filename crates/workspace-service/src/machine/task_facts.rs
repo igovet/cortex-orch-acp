@@ -614,33 +614,87 @@ pub(crate) fn native_reviews(
             .collect()
     })
 }
+pub(super) fn release_drafts(store: &Store, project: &str, product: &mut Value) -> Result<()> {
+    use cortex_core::lifecycle::release_qualification;
+    let versions = store.read(|db| {
+        let mut rows = db.prepare("SELECT t.task_id,json_extract(o.options_json,'$.releaseQualification')
+            FROM workspace_tasks t JOIN workspace_task_options o USING(task_id)
+            WHERE t.project_id=? AND t.execution_id IS NULL
+            AND json_type(o.options_json,'$.releaseQualification')='object'")?;
+        let values = rows.query_map([project], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(values)
+    }).map_err(context::core)?;
+    for (task, policy) in versions {
+        let Ok(policy) = serde_json::from_str::<release_qualification::Policy>(&policy) else { continue };
+        if let Some(record) = product["tasks"].get_mut(&task) {
+            record["releaseQualification"] = release_qualification::draft_status(policy);
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn release_board(store: &Store, root: &Path, project: &str, product: &mut Value) -> Result<()> {
+    use cortex_core::lifecycle::release_qualification;
+    release_drafts(store, project, product)?;
+    let rows = store.read(|db| {
+        let mut rows = db.prepare("SELECT t.task_id,e.execution_id,e.runtime_task_id
+            FROM workspace_tasks t JOIN workspace_executions e ON t.execution_id=e.execution_id
+            WHERE t.project_id=? AND EXISTS(SELECT 1 FROM runtime_events r WHERE r.task_id=e.runtime_task_id
+                AND r.type='RELEASE_QUALIFICATION_REQUIRED')")?;
+        let values = rows.query_map([project], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(values)
+    }).map_err(context::core)?;
+    let main = if rows.is_empty() { None } else { presented_observation(root).await };
+    for (task, execution, runtime_task) in rows {
+        let source = execution_observation(root, project, &execution, main.as_deref(), true).await;
+        let qualification = store.read(|db| release_qualification::status(db, &runtime_task, source.as_deref()))
+            .map_err(context::core)?;
+        if let Some(record) = product["tasks"].get_mut(&task) {
+            record["releaseQualification"] = json!(qualification);
+        }
+    }
+    Ok(())
+}
+
 pub async fn read(root: &Path, state: &Path, project: &str, git: &mut Git) -> Result<Value> {
     materialized(root, project)?;
     let mut product = context::product(root, state, project, git).await?;
     if let Some(store) = context::open(root, OpenMode::LiveReadOnly)? {
         super::task_rework::project(&store, project, &mut product, true)?;
+        release_drafts(&store, project, &mut product)?;
         let rows = store.read(|db| {
-            let mut q = db.prepare("SELECT t.task_id,t.version,e.execution_id,r.state FROM workspace_tasks t
+            let mut q = db.prepare("SELECT t.task_id,t.version,e.execution_id,r.state,e.runtime_task_id FROM workspace_tasks t
                 JOIN workspace_executions e ON e.execution_id=t.execution_id
                 LEFT JOIN runtime_tasks r ON r.task_id=e.runtime_task_id WHERE t.project_id=? ORDER BY t.sequence LIMIT 10001")?;
             let rows = q.query_map([project], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,
-                r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?)))?.collect::<std::result::Result<Vec<_>,_>>()?;
+                r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,String>(4)?)))?.collect::<std::result::Result<Vec<_>,_>>()?;
             if rows.len()>10000 {return Err(CoreError::Refused("machine_reply_too_large"));}
-            Ok(rows)
+            rows.into_iter().map(|(task,version,execution,status,runtime_task)| {
+                let release = cortex_core::lifecycle::release_qualification::policy_for(db, &runtime_task)?.is_some();
+                Ok((task,version,execution,status,runtime_task,release))
+            }).collect::<cortex_core::CoreResult<Vec<_>>>()
         }).map_err(context::core)?;
-        let native = if rows.iter().any(|r| r.3.as_deref() == Some("COMPLETED")) {
+        let native = if rows.iter().any(|r| r.3.as_deref() == Some("COMPLETED") || r.5) {
             presented_observation(root).await
         } else {
             None
         };
-        for (task, _version, execution, status) in rows {
+        for (task, _version, execution, status, runtime_task, release) in rows {
             let record = &mut product["tasks"][&task];
             if !record.is_object() {
                 *record = json!({});
             }
-            let native = if status.as_deref() == Some("COMPLETED") {
+            let native = if status.as_deref() == Some("COMPLETED") || release {
                 execution_observation(root, project, &execution, native.as_deref(), true).await
             } else { None };
+            if release {
+                let qualification = store.read(|db| cortex_core::lifecycle::release_qualification::status(
+                    db, &runtime_task, native.as_deref(),
+                )).map_err(context::core)?;
+                record["releaseQualification"] = json!(qualification);
+            }
             let (mut actions, _) = record_actions(
                 &store,
                 root,
@@ -721,6 +775,7 @@ pub(crate) async fn native_presented(
     let mut product = context::product(root, state, project, git).await?;
     if let Some(store) = context::open(root, OpenMode::LiveReadOnly)? {
         super::task_rework::project(&store, project, &mut product, true)?;
+        release_board(&store, root, project, &mut product).await?;
     }
     super::task_facts_presented::apply(root, &mut product, git, defer).await?;
     Ok(product)

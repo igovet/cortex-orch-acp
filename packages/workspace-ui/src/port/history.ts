@@ -19,6 +19,9 @@ const isIdentifier = (text: string) => /^[A-Za-z_]+:\S+$/.test(text);
 const NOISE = "Display update:";
 /** The runtime's divider row for a completed context compaction (`COMPACTION_DIVIDER` in the core history projection). */
 const COMPACTED = "Context compacted";
+const WAITING_FOR_ANSWER = "[Ended turn: waiting for the owner's answer]";
+// Older Claude adapters sent startup notices as a blockquoted assistant chunk.
+const LEGACY_MCP_FAILURE = /^\n{2,4}> \*\*MCP server "([^"\r\n]{1,256})" failed to start:\*\* Its tools are unavailable in this session\. Run \/mcp for the error\.\n\n$/;
 /** The runtime's recovery capsule starts with these words in every engine prompt. A message that carries them is the
  *  model repeating its own input (once even inventing a compaction notice after it), never something to read as a reply. */
 const CAPSULE = "retained-state recovery capsule";
@@ -78,10 +81,15 @@ function fold(run: Steps): Dated | null {
  * call is several. Text joins back into the message it was, tool events fold into one line per turn, and a machine identifier
  * or a display update is never shown. Nothing here invents an event: every entry comes from the rows it replaces.
  */
-export function conversationOf(rows: FeedRow[], known: { description: string; answers: string[]; partial?: boolean; breaks?: readonly string[] }): Dated[] {
+export function conversationOf(rows: FeedRow[], known: { description: string; answers: string[]; partial?: boolean; hasQuestion?: boolean; breaks?: readonly string[] }): Dated[] {
   // Split ACP updates have one call id. Merge fields without losing the initial input.
   const calls = new Map<string, FeedRow>(), ordered: FeedRow[] = [];
   for (const row of rows) {
+    const failedServer = row.kind === "assistant" && LEGACY_MCP_FAILURE.exec(row.text ?? "")?.[1];
+    if (failedServer) {
+      ordered.push({ ...row, kind: "tool", toolStatus: "failed", text: `MCP server "${failedServer}" was unavailable in this session.` });
+      continue;
+    }
     const detail = row.kind === "tool" ? displayStep(row.text ?? "") : null;
     if (detail?.callId) {
       const prior = calls.get(detail.callId);
@@ -104,8 +112,10 @@ export function conversationOf(rows: FeedRow[], known: { description: string; an
     if (text && leading) leading = false;
     else if (text) {
       const body = text.parts.join("").trim(), id = `history:${text.row.historyId}:${text.row.revision}`;
+      // The decision card already owns the question and its answer.
+      const waiting = known.hasQuestion && text.row.kind === "assistant" && body === WAITING_FOR_ANSWER;
       if (echoed(body)) out.push({ ...position(text.row), entry: { id, kind: "line", icon: "archive", text: CAPSULE_ECHO, at: null, rule: false } });
-      else if (body) out.push({ ...position(text.row), entry: { id, kind: "cortex", text: body } });
+      else if (body && !waiting) out.push({ ...position(text.row), entry: { id, kind: "cortex", text: body } });
     }
     text = null;
   };

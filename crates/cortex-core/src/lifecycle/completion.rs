@@ -974,6 +974,233 @@ pub fn review_coverage_missing_tx(
         .map(|(missing, _)| missing)
         .collect())
 }
+
+/// Advisory coverage of the latest packet. The host supplies a bounded walk of
+/// the exact checkout. This performs no review transition or receipt mutation.
+pub fn review_coverage_status_tx(
+    db: &rusqlite::Connection,
+    task: &str,
+    assignment: &str,
+    allowed: impl Fn(&str) -> bool,
+    mut observe: impl FnMut(&str) -> Option<String>,
+) -> CoreResult<Value> {
+    let running: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
+         WHERE n.task_id=? AND n.assignment_ref=? AND n.revision=t.revision AND n.stage='review'
+         AND n.status='running' AND t.state='REVIEWING')",
+        (task, assignment), |row| row.get(0),
+    )?;
+    if !running {
+        return refuse("review_assignment_not_active");
+    }
+    let Some(packet) = review_packet_of(db, task, assignment)? else {
+        return Ok(json!({"status":"packet_unavailable","all_current_versions_read":false}));
+    };
+    let changed = &packet["changed_files"];
+    let Some(files) = changed["files"].as_array() else {
+        return Ok(json!({"status":"packet_unavailable","all_current_versions_read":false}));
+    };
+    let attributed = changed["attribution_complete"] == true;
+    let beyond = if attributed || changed["attribution"]["reason"].is_string() {
+        &changed["more"]["required"]
+    } else {
+        &changed["more"]["count"]
+    };
+    // A complete manifest can still contain changes whose task attribution is
+    // unknown. An empty list of required paths is insufficient in that case.
+    let attribution_complete = attributed && changed["attribution"]["reason"].is_null();
+    let mut complete = changed["complete"] == true && attribution_complete
+        && beyond.as_u64().unwrap_or(0) == 0
+        && files.len() <= super::reconciliation::REVIEW_PACKET_FILES;
+    let outside: BTreeSet<&str> = packet["outside_read_scope"].as_array()
+        .into_iter().flatten().filter_map(Value::as_str).collect();
+    let before = review_channel(db, task, assignment)?;
+    let mut rows = BTreeMap::new();
+    let mut redacted = 0;
+    for file in files.iter().take(super::reconciliation::REVIEW_PACKET_FILES)
+        .filter(|file| file["required"] != false) {
+        let Some(path) = file["path"].as_str() else {
+            complete = false;
+            continue;
+        };
+        if !allowed(path) {
+            redacted += 1;
+            continue;
+        }
+        if rows.contains_key(path) {
+            complete = false;
+            continue;
+        }
+        let expected = file["current_sha256"].as_str();
+        let observed = if outside.contains(path) { None } else { observe(path) };
+        let status = if outside.contains(path) {
+            "outside_read_scope"
+        } else if observed.is_none() {
+            "unobservable"
+        } else if file["change"] == "deleted" && observed.as_deref() == Some("absent") {
+            "deleted"
+        } else if observed.as_deref() != expected || expected.is_none() {
+            "changed_since_packet"
+        } else {
+            match file_coverage(db, task, assignment, before.as_deref(), file)? {
+                FileCoverage::Covered => "covered",
+                FileCoverage::NoText => "no_reviewable_text",
+                FileCoverage::Missing(_) => "read_required",
+            }
+        };
+        let current_read = match status {
+            "covered" => true,
+            "changed_since_packet" => {
+                let key = format!("file-read:{}", crate::digest(path.as_bytes()));
+                observed.as_deref().is_some_and(|value| value.len() == 64) && db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM runtime_requests WHERE task_id=? AND actor=?
+                       AND request_key=? AND operation='native_file_read'
+                       AND json_extract(result_json,'$.sha256')=? AND json_extract(result_json,'$.complete')=1
+                       AND coalesce(json_extract(result_json,'$.content'),'text')!='binary')",
+                    (task, before.as_deref(), key, observed.as_deref()), |row| row.get::<_, bool>(0),
+                )?
+            }
+            _ => false,
+        };
+        let row_is_absent = observed.as_deref() == Some("absent");
+        rows.insert(path, json!({
+            "path":path,"status":status,
+            "review_lines":if status == "read_required" { &file["review_lines"] } else { &Value::Null },"current_sha256":observed,"packet_sha256":expected,
+            "current_read":current_read,
+            "next_step":match status {
+                "changed_since_packet" if current_read || row_is_absent => "submit_for_rebind",
+                "changed_since_packet" => "read_current_version",
+                "read_required" if file["review_lines"].is_array() => "read_packet_line_ranges",
+                "read_required" => "read_current_version",
+                "outside_read_scope" | "unobservable" | "no_reviewable_text" => "disclose_limit_if_unresolved",
+                _ => "none",
+            }
+        }));
+    }
+    let all_read = complete && packet["read_scope_covers_change"] == true
+        && before.is_some() && redacted == 0 && rows.values().all(|row| {
+        row["current_read"] == true || row["status"] == "deleted"
+    });
+    let packet_current = complete && redacted == 0 && rows.values().all(|row| {
+        !matches!(row["status"].as_str(), Some("changed_since_packet" | "unobservable" | "outside_read_scope"))
+    });
+    let mut remaining = Vec::new();
+    let mut budget = 64usize * 1024;
+    let mut omitted = 0;
+    let mut covered = 0;
+    let mut deleted = 0;
+    for row in rows.into_values() {
+        match row["status"].as_str() {
+            Some("covered") => covered += 1,
+            Some("deleted") => deleted += 1,
+            _ => {
+                let size = row.to_string().len() + 1;
+                if let Some(left) = budget.checked_sub(size) {
+                    budget = left;
+                    remaining.push(row);
+                } else {
+                    omitted += 1;
+                }
+            }
+        }
+    }
+    Ok(json!({"status":"observed","packet_complete":complete,"listed_packet_versions_current":packet_current,
+        "attribution_complete":attribution_complete,
+        "unlisted_required":beyond,"redacted_required":redacted,
+        "all_current_versions_read":all_read && omitted == 0,
+        "files":remaining,"covered_count":covered,"deleted_count":deleted,"omitted_files":omitted,
+        "message":"Coverage of observed listed file bytes only. The runtime still checks current review binding and the verdict on submission."
+    }))
+}
+
+#[cfg(test)]
+mod review_coverage_status_tests {
+    use super::*;
+
+    #[test]
+    fn review_coverage_status_distinguishes_stale_and_bounded_requirements() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("
+            CREATE TABLE runtime_tasks(task_id TEXT, revision INTEGER, state TEXT);
+            CREATE TABLE runtime_nodes(task_id TEXT, revision INTEGER, assignment_ref TEXT, stage TEXT, status TEXT);
+            CREATE TABLE trusted_channels(task_id TEXT, assignment_id TEXT, channel_id TEXT, revoked_at TEXT);
+            CREATE TABLE runtime_events(id INTEGER PRIMARY KEY, task_id TEXT, type TEXT, payload_json TEXT);
+            CREATE TABLE runtime_requests(task_id TEXT, operation TEXT, actor TEXT, request_key TEXT, result_json TEXT);
+            INSERT INTO runtime_tasks VALUES('t',1,'REVIEWING');
+            INSERT INTO runtime_nodes VALUES('t',1,'a','review','running');
+            INSERT INTO trusted_channels VALUES('t','a','channel',NULL);
+        ").unwrap();
+        let original = "a".repeat(64);
+        let newer = "b".repeat(64);
+        let mut packet = json!({"read_scope_covers_change":true,"changed_files":{
+            "complete":true,"attribution_complete":true,"files":[{"path":"source.rs","current_sha256":original,"required":true},
+                {"path":"gone.rs","change":"deleted","required":true}]}});
+        let save = |packet: &Value| {
+            db.execute("INSERT INTO runtime_events(task_id,type,payload_json) VALUES('t','REVIEW_PACKET',?)",
+                [json!({"assignment_ref":"a","packet":packet}).to_string()]).unwrap();
+        };
+        let receipt = |sha: &str| {
+            db.execute("DELETE FROM runtime_requests", []).unwrap();
+            db.execute("INSERT INTO runtime_requests VALUES('t','native_file_read','channel',?,?)",
+                (format!("file-read:{}",crate::digest(b"source.rs")),json!({"sha256":sha,"complete":true}).to_string())).unwrap();
+        };
+        let status = |source: &str| review_coverage_status_tx(&db,"t","a",|_|true, |path| {
+            match path { "source.rs" => Some(source.into()), "gone.rs" => Some("absent".into()), _ => panic!("out-of-scope read") }
+        }).unwrap();
+        save(&packet);
+        let result = status(&original);
+        assert_eq!(result["deleted_count"],1);
+        assert_eq!(result["files"][0]["status"],"read_required");
+        assert_eq!(result["all_current_versions_read"],false);
+        receipt(&original);
+        assert_eq!(status(&original)["all_current_versions_read"],true);
+        assert_eq!(status(&newer)["files"][0]["status"],"changed_since_packet");
+        receipt(&newer);
+        assert_eq!(status(&newer)["files"][0]["current_read"],true);
+        assert_eq!(status(&newer)["files"][0]["next_step"],"submit_for_rebind");
+        assert_eq!(status(&newer)["all_current_versions_read"],true);
+        assert_eq!(status(&newer)["listed_packet_versions_current"],false);
+        packet["changed_files"]["files"][0]["current_sha256"] = json!(newer);
+        packet["changed_files"]["more"] = json!({"count":1,"required":1});
+        save(&packet);
+        assert_eq!(status(&newer)["all_current_versions_read"],false);
+        packet["changed_files"].as_object_mut().unwrap().remove("more");
+        packet["outside_read_scope"] = json!(["blocked.rs"]);
+        packet["read_scope_covers_change"] = json!(false);
+        packet["changed_files"]["files"].as_array_mut().unwrap().push(
+            json!({"path":"blocked.rs","current_sha256":original,"required":true}));
+        save(&packet);
+        assert_eq!(status(&newer)["files"][0]["status"],"outside_read_scope");
+        assert_eq!(status(&newer)["all_current_versions_read"],false);
+        packet["outside_read_scope"] = json!([]);
+        packet["read_scope_covers_change"] = json!(true);
+        packet["changed_files"]["files"].as_array_mut().unwrap().pop();
+        packet["changed_files"]["files"][0]["review_content"] = json!("binary");
+        receipt(&original);
+        save(&packet);
+        assert_eq!(status(&newer)["files"][0]["status"],"no_reviewable_text");
+        assert_eq!(status(&newer)["all_current_versions_read"],false);
+
+        // Manifest comparison succeeded, but command attribution failed. The
+        // producer marks unattributed changes as context, with zero required.
+        packet["changed_files"] = json!({"source":"execution baseline manifest and recorded writes",
+            "total":1,"required":0,"complete":true,"attribution_complete":false,
+            "attribution":{"reason":"command_evidence_incomplete"},
+            "files":[{"path":"context.rs","required":false,"current_sha256":original}]});
+        save(&packet);
+        let result = status(&newer);
+        assert_eq!(result["attribution_complete"],false);
+        assert_eq!(result["packet_complete"],false);
+        assert_eq!(result["all_current_versions_read"],false);
+
+        // Legacy records without attribution evidence are also unknown.
+        let changed = packet["changed_files"].as_object_mut().unwrap();
+        changed.remove("attribution_complete");
+        changed.remove("attribution");
+        save(&packet);
+        assert_eq!(status(&newer)["all_current_versions_read"],false);
+    }
+}
 /// Every missing item of `review_coverage_missing_tx`, each with the
 /// `(path, current_sha256)` it names when it is a listed file.
 fn coverage_gaps(
@@ -1200,6 +1427,9 @@ pub fn mark_reviewed_before(
     packet: &mut Value,
 ) -> CoreResult<()> {
     let mut marked = 0usize;
+    let mut needs_read = 0usize;
+    let outside: BTreeSet<String> = packet["outside_read_scope"].as_array().into_iter()
+        .flatten().filter_map(Value::as_str).map(str::to_owned).collect();
     if let Some(files) = packet["changed_files"]["files"].as_array_mut() {
         for file in files {
             let (Some(path), Some(sha)) = (file["path"].as_str(), file["current_sha256"].as_str())
@@ -1212,6 +1442,13 @@ pub fn mark_reviewed_before(
                 file["reviewed_before"] = json!(true);
             } else if let Some(entry) = file.as_object_mut() {
                 entry.remove("reviewed_before");
+                if entry.get("required") != Some(&Value::Bool(false))
+                    && !entry.get("path").and_then(Value::as_str).is_some_and(|path| outside.contains(path))
+                    && entry.get("change").and_then(Value::as_str) != Some("deleted")
+                    && !entry.get("review_content").and_then(Value::as_str).is_some_and(|kind| NO_TEXT.contains(&kind))
+                {
+                    needs_read += 1;
+                }
             }
         }
     }
@@ -1221,6 +1458,12 @@ pub fn mark_reviewed_before(
         );
     } else if let Some(changed) = packet["changed_files"].as_object_mut() {
         changed.remove("reviewed_before_guidance");
+    }
+    if packet["changed_files"]["files"].is_array() {
+        packet["changed_files"]["coverage_at_brief"] = json!({
+            "listed_reads_remaining":needs_read,
+            "guidance":"Start with required files without reviewed_before, using review_lines when present. If a file changes or you are unsure what remains, use the live review coverage mode of read_capsule before submitting."
+        });
     }
     Ok(())
 }
@@ -3124,6 +3367,10 @@ pub fn complete_tx(
     if !matches!(state, TaskState::Reconciling | TaskState::AnswerReady) {
         return refuse("completion_not_expected");
     }
+    let source = (!snapshot.metadata_only && !snapshot.cap_reached && !snapshot.incomplete)
+        .then_some(snapshot.project_digest.as_deref()).flatten();
+    super::release_qualification::require(db, task, source)?;
+    super::project_release::require(db, task, snapshot)?;
     // The original goal decides completion, not only the stage the plan reached:
     // the final result reports every goal outcome done (or, on the answer path, not
     // done by the owner's own close-as-is decision).

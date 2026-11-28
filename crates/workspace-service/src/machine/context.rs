@@ -173,7 +173,7 @@ pub async fn product(root: &Path, state: &Path, project: &str, git: &mut Git) ->
         if !record.is_object() {
             *record = json!({});
         }
-        for name in ["checkout", "settings", "baseRevision"] {
+        for name in ["checkout", "settings", "baseRevision", "projectReleaseQualification"] {
             if let Some(v) = options.get(name) {
                 record[name] = v.clone();
             }
@@ -255,7 +255,7 @@ pub async fn product(root: &Path, state: &Path, project: &str, git: &mut Git) ->
 /// reads, archives, settles its sprint and is cleaned up like one. A saved status or
 /// archive always wins; nothing here certifies the work.
 pub(super) fn owner_closed(store: &Store, project: &str, value: &mut Value) -> Result<()> {
-    let key = store.key().root().to_string_lossy().into_owned();
+    let key = store.key().checkout_root().to_string_lossy().into_owned();
     let closed = store
         .read(|db| cortex_core::projections::owner_closed(db, project, &key))
         .map_err(core)?;

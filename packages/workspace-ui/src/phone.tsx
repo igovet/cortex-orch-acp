@@ -187,7 +187,7 @@ export function PhoneApp(props: PhoneAppProps) {
   });
 
   return <div class="ph-app">
-    <Show when={state()} fallback={<Show when={readIssue()} fallback={props.logo}>{why => <Screen label="Not loaded"><div class="ph-body center"><h1>The app could not start</h1><p class="muted">{why()}</p><button class="btn btn-primary ph-wide" onClick={() => void load()}>Try again</button></div></Screen>}</Show>}>
+    <Show when={state()} fallback={<Show when={readIssue()} fallback={<div class="l-startup"><div class="l-startup-logo">{props.logo}</div></div>}>{why => <Screen label="Not loaded"><div class="ph-body center"><h1>The app could not start</h1><p class="muted">{why()}</p><button class="btn btn-primary ph-wide" onClick={() => void load()}>Try again</button></div></Screen>}</Show>}>
       <Show when={activePairing()} keyed fallback={<Show when={machines().length > 0} fallback={<Connect onScan={() => scan()} onPaste={() => paste()} />}>
         <Screen label="Machines"><Bar title="Machines" /><div class="ph-body"><MachineList machines={machines()} active={null} onPick={select} /></div>
           <div class="ph-foot"><button class="btn btn-line" onClick={() => push({ kind: "start" })}><I n="plus" s={14} />Add machine</button></div></Screen>

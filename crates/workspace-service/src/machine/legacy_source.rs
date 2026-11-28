@@ -283,8 +283,9 @@ fn scan(
     budget: &mut Budget,
     hook: &mut impl FnMut(&str, &str),
 ) -> ScanResult<(String, Vec<Vec<u8>>)> {
-    // Match the legacy fallback if Git, its metadata or the sandbox is unavailable.
-    // Never replace it with an unsandboxed command or a partial successful list.
+    // The legacy fallback cannot infer Git ignores without the index: a path
+    // matching an ignore rule may still be tracked. Keep the bounded whole-tree
+    // scan, never an unsandboxed command or a partial successful list.
     let selecting = Instant::now();
     // An oversized selection or an exhausted mask walk has no bounded successful
     // list: the source is reported unobservable, never partially identified.
@@ -590,6 +591,91 @@ mod tests {
             .unwrap();
         assert!(result.status.success(), "fixture Git failed");
     }
+    #[test]
+    fn sandboxed_git_source_selects_ignored_and_untracked_paths_correctly() {
+        let base = Root::new();
+        let repo = base.0.join("repo");
+        fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join(".gitignore"), "/target/\n/node_modules/\n").unwrap();
+        fs::create_dir(repo.join("target")).unwrap();
+        fs::write(
+            repo.join("target/tracked.txt"),
+            "force-added despite the ignore rule",
+        )
+        .unwrap();
+        git(&repo, &["add", ".gitignore"]);
+        git(&repo, &["add", "-f", "target/tracked.txt"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-m",
+                "fixture",
+            ],
+        );
+        let tree = base.0.join("tree");
+        git(&repo, &["worktree", "add", "-b", "task", tree.to_str().unwrap()]);
+
+        for root in [&repo, &tree] {
+            fs::create_dir(root.join("node_modules")).unwrap();
+            for n in 0..32 {
+                fs::write(root.join(format!("target/ignored-{n}")), "").unwrap();
+                fs::write(root.join(format!("node_modules/ignored-{n}")), "").unwrap();
+            }
+            fs::write(root.join("untracked.txt"), "untracked source").unwrap();
+        }
+
+        // Exercise both checkouts even when only one regresses. The fallback's
+        // test entry budget is smaller than the ignored tree.
+        let mut failures = Vec::new();
+        for root in [&repo, &tree] {
+            let scan_source = || {
+                let mut budget = Budget {
+                    max_files: 12,
+                    ..Budget::default()
+                };
+                let result = scan(root, &mut budget, &mut |_, _| {});
+                (result, budget.listing_fallback)
+            };
+            let ((initial, records), fallback) = match scan_source() {
+                (Ok(witness), fallback) => (witness, fallback),
+                (Err(error), fallback) => {
+                    failures.push(format!("{:?}: {error:?}, {fallback:?}", root.file_name()));
+                    continue;
+                }
+            };
+            assert_eq!(fallback, None);
+            let mut paths = records
+                .iter()
+                .map(|record| record.split(|b| *b == b'\t').nth(1).unwrap())
+                .collect::<Vec<_>>();
+            paths.sort_unstable();
+            assert_eq!(
+                paths,
+                [
+                    b".gitignore".as_slice(),
+                    b"target",
+                    b"target/tracked.txt",
+                    b"untracked.txt",
+                ]
+            );
+            fs::write(root.join("target/ignored-0"), "build output changed").unwrap();
+            assert_eq!(scan_source().0.unwrap().0, initial);
+            fs::write(root.join("untracked.txt"), "untracked source changed").unwrap();
+            assert_ne!(scan_source().0.unwrap().0, initial);
+        }
+        assert!(failures.is_empty(), "{}", failures.join("; "));
+    }
+
     /// A folder that keeps changing is captured at most once per `RECENT` by presentation
     /// reads, one capture at a time; every other capture stays fresh.
     #[test]

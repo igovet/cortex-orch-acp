@@ -4,6 +4,18 @@ Entries record changes as they were made. Files, commands and tests they name th
 
 ## 1.0.6 (unreleased)
 
+- Fixed: An independently registered linked Git worktree can create, start, review and accept work in its own checkout. Shared history storage does not grant a sibling checkout authority over that work or move existing work.
+
+- Fixed: The desktop sidebar now uses the same negotiated connection as the Workspace store, restoring unread cues and live synchronization of read marks across connected clients.
+
+- Changed: Workspace displays worker names derived from their competencies, such as Backend developer and Frontend / UX developer, while retaining the existing roles, routing and permissions.
+
+- Changed: The narrow-layout worker picker now presents a responsive sheet with status, route, elapsed time and a short summary; the full brief is available on explicit expansion.
+
+- Changed: Workspace stores sidebar read status in the machine service's private database and synchronizes it across connected desktop and phone clients. Existing local read marks are imported when they match the current update, without clearing newer unread updates.
+
+- Fixed: Workspace Accept no longer sends ordinary Git checkouts to the bounded filesystem fallback just because Landlock hid the active `.git` directory. The read-only listing keeps repository metadata available to Git, honors ignores in ordinary checkouts and linked worktrees, and still includes tracked and non-ignored untracked source. Incomplete observations still block acceptance.
+
 - Changed: Each project/channel stores SQLite, Markdown and drafts in its private XDG state directory. Linked worktrees share that store. The checkout retains a location marker, so a checkout archive alone does not contain task history. See [storage and recovery](docs/project/storage.md#where-the-database-lives-and-how-it-moves).
 
 - Changed: A command's start no longer waits for a project walk or digest. Landlock preparation takes the project's secret files from a per-checkout service index (the last finished walk plus a fresh top-level read, refreshed in the background) and looks for none when the grant is the whole checkout. The "before" project digest and dirty-path listing run beside the launch; one still running at the payload's release is checked by an inode change-time sweep from that instant, which keeps it, drops its digest or attributes the touched paths. The digest skips Git-ignored files, which never fed it. `digest_ms` and `tree_walk_ms` are no longer launch stages; the finish observation records `before_observation`.

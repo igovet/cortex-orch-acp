@@ -346,6 +346,8 @@ impl Bridge {
         }
         let deadline = if method == "projects.activate" {
             ACTIVATION_DEADLINE
+        } else if method.starts_with("projectRelease.") {
+            Duration::from_secs(110)
         } else {
             REQUEST_DEADLINE
         };
@@ -374,6 +376,13 @@ impl Bridge {
     /// the service from here.
     pub async fn request(&self, call: crate::policy::Call) -> Result<Value, String> {
         match call.operation.as_str() {
+            "sidebar.read" | "sidebar.markSeen" => {
+                let value = self.rpc(&call.operation, call.message).await?;
+                let snapshot: workspace_protocol::sidebar::Snapshot = serde_json::from_value(value.clone())
+                    .map_err(|_| "service_invalid_response")?;
+                if !snapshot.valid() { return Err("service_invalid_response".into()); }
+                Ok(value)
+            }
             "native.query" | "native.board" => {
                 let project = call.message["projectId"]
                     .as_str()
@@ -396,6 +405,7 @@ impl Bridge {
             | "projects.list"
             | "projects.status"
             | "projects.activate"
+            | "projectRelease.propose" | "projectRelease.show" | "projectRelease.approve" | "projectRelease.run" | "projectRelease.status"
             | "executions.cancel"
             | "executions.control"
             | "executions.prompt"
@@ -730,6 +740,10 @@ pub fn incoming(message: &Value) -> Result<Incoming, Refused> {
             Ok(Incoming::Forward(event.clone()))
         }
         Some("code_lsp_resync") if *event == json!({"type":"code_lsp_resync"}) => Ok(Incoming::Forward(event.clone())),
+        Some("sidebar_seen") => {
+            let project = project_named(event).ok_or(refused("invalid_project"))?;
+            Ok(Incoming::Forward(json!({"type":"sidebar_seen","projectId":project})))
+        }
         Some("resync_required") => Ok(Incoming::Resync),
         // A click on one of the service's desktop notifications: a bounded nonce and the
         // target the service kept for it. The desktop shell checks the target's exact shape.
@@ -1001,6 +1015,18 @@ mod tests {
                 "invalid_notification"
             );
         }
+    }
+
+    #[test]
+    fn sidebar_invalidation_is_forwarded_with_its_project() {
+        use super::{incoming, Incoming};
+        use serde_json::json;
+        let notice = json!({"type":"sidebar_seen","projectId":"p"});
+        let Ok(Incoming::Forward(forwarded)) = incoming(&event(notice.clone())) else {
+            panic!("a valid sidebar invalidation is forwarded");
+        };
+        assert_eq!(forwarded, notice);
+        assert!(incoming(&event(json!({"type":"sidebar_seen"}))).is_err());
     }
 
     #[test]

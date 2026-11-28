@@ -116,3 +116,30 @@ it("worktree save refuses visibly and keeps the draft until a successful retry",
   expect(root.querySelector('[role="alert"]')?.textContent).toContain("Refused");
   expect(input.value).toBe("/mnt/Big_Storage/.cortex/worktrees");
 });
+
+it("keeps the exact branch available after the task menu closes and copying is denied", async () => {
+  const state = base();
+  state.tasks[0].checkout.branch = "feature/owner-branch";
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
+  const { root } = await open(state, "/m/local/t/t");
+  root.querySelector<HTMLButtonElement>('[aria-label="Task actions"]')!.click();
+  await settle();
+  button(root, "Copy branch").click();
+  await settle();
+  const field = root.querySelector<HTMLTextAreaElement>(".ws-branch-copy textarea")!;
+  expect(field.value).toBe("feature/owner-branch");
+  expect(document.activeElement).toBe(field);
+  expect([field.selectionStart, field.selectionEnd]).toEqual([0, field.value.length]);
+});
+
+it("copies the full selected commit SHA from history", async () => {
+  const state = base();
+  const sha = "abc12345".repeat(5);
+  state.repos[0].commits = [{ sha, message: "Fixture", author: "Fixture", when: "", branch: "main", taskId: null, tags: [], files: 0, add: 0, del: 0, pushed: false, graph: { paths: [], dot: { cls: "d1", x: 10 } } }];
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  const { root } = await open(state, "/m/local/p/p/git");
+  button(root, "Copy SHA").click();
+  await settle();
+  expect(writeText).toHaveBeenCalledExactlyOnceWith(sha);
+});

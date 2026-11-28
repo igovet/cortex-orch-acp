@@ -3506,6 +3506,7 @@ async fn engine_model_name_is_recorded_with_the_configured_session() {
 }
 async fn worker_question_answer_exact_delivery_and_native_denial() {
     let p = Project::new();
+    std::fs::write(p.0.join("record-prompts"), "").unwrap();
     let h = p.host().await;
     let o = h
         .create("t".into(), "Work".into(), "owner".into())
@@ -3603,7 +3604,7 @@ async fn worker_question_answer_exact_delivery_and_native_denial() {
             o.clone(),
             "answer".into(),
             question.clone(),
-            "custom free text".into()
+            "Сохранить исходный вариант α".into()
         )
         .await
         .unwrap()["recorded"],
@@ -3615,7 +3616,7 @@ async fn worker_question_answer_exact_delivery_and_native_denial() {
             o,
             "answer".into(),
             question,
-            "custom free text".into()
+            "Сохранить исходный вариант α".into()
         )
         .await
         .unwrap()["recorded"],
@@ -3623,6 +3624,19 @@ async fn worker_question_answer_exact_delivery_and_native_denial() {
     );
     assert!(d.continue_answer().await.unwrap());
     assert!(!d.continue_answer().await.unwrap());
+    let prompt_log = std::fs::read_to_string(p.0.join("prompt-log.jsonl")).unwrap();
+    let answer_prompts = prompt_log.lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|prompt| {
+            prompt["session"] == d.session_id()
+                && prompt["prompt"][0]["text"].as_str()
+                    .is_some_and(|text| text.contains("Сохранить исходный вариант α"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(answer_prompts.len(), 1);
+    let text = answer_prompts[0]["prompt"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("Worker communication language: English."));
+    assert!(!text.contains("Owner-selected response language:"));
     s.write(|db| {
         let waits = cortex_core::lifecycle::waits::projection_tx(db, "t")?;
         assert_eq!(waits.len(), 1);
@@ -4631,8 +4645,13 @@ async fn prompt_usage_follows_real_native_dispatches() {
 }
 
 async fn result_failure_and_review_refusal_are_not_acceptance() {
+    use sha2::{Digest, Sha256};
     for stage in ["execution", "review"] {
         let p = Project::new();
+        let path = p.0.join("work.txt");
+        let initial = "reviewed bytes";
+        let initial_hash = format!("{:x}", Sha256::digest(initial.as_bytes()));
+        std::fs::write(&path, initial).unwrap();
         let h = p.host().await;
         let o = h
             .create("t".into(), "Work".into(), "owner".into())
@@ -4644,6 +4663,12 @@ async fn result_failure_and_review_refusal_are_not_acceptance() {
                 [if stage=="review" {"REVIEWING"} else {"EXECUTING"}])?;
             db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'n',?,'Work','[]','[]',?,'running','a',NULL)",
                 (if stage=="review" {"worker-code-reviewer"} else {"worker-backend-dev"}, stage))?;
+            if stage == "review" {
+                cortex_core::lifecycle::event_tx(db, "t", "REVIEW_PACKET", json!({"assignment_ref":"a",
+                    "packet":{"read_scope_covers_change":true,"changed_files":{"complete":true,
+                        "attribution_complete":true,
+                        "files":[{"path":"work.txt","current_sha256":initial_hash,"required":true}]}}}))?;
+            }
             Ok(())
         }).unwrap();
         let d = h
@@ -4657,6 +4682,56 @@ async fn result_failure_and_review_refusal_are_not_acceptance() {
             )
             .await
             .unwrap();
+        let checked = |name: &str, arguments: Value, expected: Value| {
+            format!("call:{}", json!({"name":name,"arguments":arguments,"__fixture_expect":expected}))
+        };
+        let coverage = |expected| checked("read_capsule", json!({"review_coverage":true}), expected);
+        if stage == "review" {
+            d.prompt(&coverage(json!({
+                "/result/isError":false,
+                "/result/structuredContent/status":"observed",
+                "/result/structuredContent/all_current_versions_read":false,
+                "/result/structuredContent/listed_packet_versions_current":true,
+                "/result/structuredContent/covered_count":0,
+                "/result/structuredContent/files/0/path":"work.txt",
+                "/result/structuredContent/files/0/status":"read_required",
+                "/result/structuredContent/files/0/current_sha256":initial_hash,
+                "/result/structuredContent/files/0/current_read":false
+            }))).await.unwrap();
+            d.prompt(&checked("project_read", json!({"path":"work.txt"}), json!({
+                "/result/isError":false,
+                "/result/structuredContent/sha256":initial_hash
+            }))).await.unwrap();
+            d.prompt(&coverage(json!({
+                "/result/isError":false,
+                "/result/structuredContent/all_current_versions_read":true,
+                "/result/structuredContent/covered_count":1,
+                "/result/structuredContent/files":[]
+            }))).await.unwrap();
+
+            // The receipt belongs to exact bytes. The advisory preflight may
+            // see a new version, but cannot rebind the runtime review packet.
+            let current = "changed during review";
+            let current_hash = format!("{:x}", Sha256::digest(current.as_bytes()));
+            std::fs::write(&path, current).unwrap();
+            d.prompt(&coverage(json!({
+                "/result/isError":false,
+                "/result/structuredContent/all_current_versions_read":false,
+                "/result/structuredContent/listed_packet_versions_current":false,
+                "/result/structuredContent/files/0/path":"work.txt",
+                "/result/structuredContent/files/0/status":"changed_since_packet",
+                "/result/structuredContent/files/0/current_sha256":current_hash,
+                "/result/structuredContent/files/0/packet_sha256":initial_hash,
+                "/result/structuredContent/files/0/current_read":false
+            }))).await.unwrap();
+            d.prompt(&checked("project_write", json!({"path":"work.txt","content":"unauthorized",
+                "expected_sha256":current_hash,"request_key":"review-write"}), json!({
+                "/error/data/code":"tool_not_offered"
+            }))).await.unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), current);
+        } else {
+            d.prompt(&coverage(json!({"/error/data/code":"invalid_arguments"}))).await.unwrap();
+        }
         let mut args = with_sections(
             json!({"report":"# Retained failure","summary":"Incomplete work","checks":[],
             "request_key":"failed-result","assignment_outcome":"failed"}),
@@ -5831,7 +5906,7 @@ async fn coordinator_owner_decision_tools_bind_the_exact_failed_worker() {
             }
             if action == "retry" {
                 let mut brief = cortex_core::assignment_brief::extras(
-                    db, "decision", "blocked", "worker-backend-dev", "execution", language,
+                    db, "decision", "blocked", "worker-backend-dev", "execution",
                 )?;
                 brief["assignment_ref"] = json!("failed-worker");
                 brief["node"] = json!("blocked");
@@ -7478,6 +7553,212 @@ async fn verification_drift_blocks_the_pass() {
     close(h).await;
 }
 
+#[cfg(feature = "test-observations")]
+async fn native_read_overlap_timing() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    // This callback runs inside the real project file reader's blocking lane
+    // immediately before capture. A held read makes progress only after all
+    // three independent paths have entered that lane. The bounded wait turns
+    // a regression to serial execution into an explicit test failure.
+    struct Gate {
+        reached: Mutex<Option<usize>>,
+        all_entered: Condvar,
+        race_wake: tokio::sync::Notify,
+        race_can_finish: Mutex<bool>,
+        race_release: Condvar,
+    }
+    let gate = Arc::new(Gate {
+        reached: Mutex::new(None),
+        all_entered: Condvar::new(),
+        race_wake: tokio::sync::Notify::new(),
+        race_can_finish: Mutex::new(false),
+        race_release: Condvar::new(),
+    });
+    let p = Project::new();
+    let host = p.host().await;
+    let owner = host.create("t".into(), "Project read timing fixture".into(), "owner".into()).await.unwrap();
+    let store = p.store();
+    let paths = ["gate-one.txt", "gate-two.txt", "gate-three.txt"];
+    for path in paths {
+        std::fs::write(p.0.join(path), format!("body for {path}")).unwrap();
+    }
+    store.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'", [])?;
+        db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'n','worker-backend-dev','Read fixture','[]','[\"**\"]','execution','running','a',NULL)", [])?;
+        Ok(())
+    }).unwrap();
+    let pipeline = cortex_core::pipeline::sync(&store, "t", None).unwrap().unwrap();
+    let race_path = "revoked-in-capture.txt";
+    std::fs::write(p.0.join(race_path), "never deliver this fixture body").unwrap();
+    let observed_gate = gate.clone();
+    host.bind_project_read_observer(Arc::new(move |path| {
+        if path == race_path {
+            let release = observed_gate.race_can_finish.lock().unwrap();
+            observed_gate.race_wake.notify_one();
+            let (allowed, _) = observed_gate.race_release.wait_timeout_while(
+                release, Duration::from_secs(4), |allowed| !*allowed,
+            ).unwrap();
+            assert!(*allowed, "owner never released the revocation race");
+            return;
+        }
+        assert!(paths.contains(&path));
+        let mut reached = observed_gate.reached.lock().unwrap();
+        if let Some(count) = reached.as_mut() {
+            *count += 1;
+            if *count == paths.len() {
+                observed_gate.all_entered.notify_all();
+            } else {
+                let (end, _) = observed_gate.all_entered.wait_timeout_while(
+                    reached, Duration::from_secs(4), |current| *current != Some(paths.len()),
+                ).unwrap();
+                reached = end;
+                assert_eq!(*reached, Some(paths.len()), "the real read lane serialized independent paths");
+            }
+        }
+        drop(reached);
+        std::thread::sleep(Duration::from_millis(150));
+    }));
+    let worker = host.dispatch(
+        "t".into(), owner, SessionRole::Worker { assignment: "a".into() }, p.route(),
+    ).await.unwrap();
+    let mut separate: Vec<Value> = paths.iter().enumerate().map(|(index,path)| json!({
+        "id":format!("rpc-{index}"),"tool":"project_read","arguments":{"path":path,"line_numbers":false},
+        "expect":{"/result/structuredContent/content":format!("body for {path}")},
+    })).collect();
+    separate.push(json!({
+        "id":27,"tool":"list_reports","arguments":{"limit":5},
+        "expect":{"/result/structuredContent/reports/0/report_id":pipeline}
+    }));
+    let members = separate.iter().map(|item| json!({
+        "id":item["id"].as_str().unwrap_or("list"),"tool":item["tool"],"arguments":item["arguments"]
+    })).collect::<Vec<_>>();
+    let mut expected_batch = serde_json::Map::new();
+    expected_batch.insert("/result/structuredContent/outcome".into(), json!("complete"));
+    for (position, member) in members.iter().enumerate() {
+        expected_batch.insert(format!("/result/structuredContent/results/{position}/id"), member["id"].clone());
+        let result = if position < 3 { "content" } else { "reports/0/report_id" };
+        expected_batch.insert(format!("/result/structuredContent/results/{position}/result/{result}"),
+            if position < 3 { json!(format!("body for {}",paths[position])) } else { json!(pipeline) });
+    }
+
+    let run = |calls: Vec<Value>, sequential| call("__fixture_pipelined_calls", json!({"calls":calls,"sequential":sequential}));
+    let started = std::time::Instant::now();
+    assert_eq!(worker.prompt(&run(separate.clone(), true)).await.unwrap().stop_reason, "end_turn");
+    let sequential = started.elapsed();
+    *gate.reached.lock().unwrap() = Some(0);
+    let started = std::time::Instant::now();
+    assert_eq!(worker.prompt(&run(separate, false)).await.unwrap().stop_reason, "end_turn");
+    let pipelined = started.elapsed();
+    assert_eq!(*gate.reached.lock().unwrap(), Some(paths.len()));
+    *gate.reached.lock().unwrap() = Some(0);
+    let started = std::time::Instant::now();
+    assert_eq!(worker.prompt(&run(vec![json!({"id":"batch","tool":"read_batch",
+        "arguments":{"calls":members},"expect":expected_batch})], false)).await.unwrap().stop_reason, "end_turn");
+    let batch = started.elapsed();
+    assert_eq!(*gate.reached.lock().unwrap(), Some(paths.len()));
+    println!("native file lane, three actual files and a report listing, with a synthetic 150 ms/file delay: serial {} ms, separate pipelined MCP calls {} ms, one ordered read_batch {} ms; both concurrent modes reached all three capture barriers before release",
+        sequential.as_millis(), pipelined.as_millis(), batch.as_millis());
+    let race = run(vec![json!({"id":"revoked-batch","tool":"read_batch","arguments":{"calls":[
+        {"id":"report","tool":"list_reports","arguments":{"limit":5}},
+        {"id":"in-flight","tool":"project_read","arguments":{"path":race_path,"line_numbers":false}}
+    ]},"expect":{"/error/data/code":"channel_authority_refused"}})], false);
+    let revoke = async {
+        gate.race_wake.notified().await;
+        store.write(|db| {
+            let channel: String = db.query_row("SELECT channel_id FROM trusted_channels WHERE task_id='t' AND role='worker'", [], |r| r.get(0))?;
+            cortex_core::channels::revoke_tx(db, &channel)
+        }).unwrap();
+        *gate.race_can_finish.lock().unwrap() = true;
+        gate.race_release.notify_all();
+    };
+    let (turn, ()) = tokio::join!(worker.prompt(&race), revoke);
+    let marker = p.0.join("mcp-revocation-observed.json");
+    let evidence: Value = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match std::fs::read(&marker) {
+                Ok(bytes) => break serde_json::from_slice(&bytes).unwrap(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("unreadable MCP observation: {error}"),
+            }
+        }
+    }).await.unwrap_or_else(|_| panic!("no MCP revocation reply reached the fake peer; ACP turn: {:?}",
+        turn.as_ref().map(|turn| turn.stop_reason.as_str()).map_err(|error| error.code())));
+    assert_eq!(evidence, json!({"id":"revoked-batch","code":"channel_authority_refused","has_result":false}));
+    match turn {
+        Ok(turn) => assert_eq!(turn.stop_reason, "end_turn"),
+        Err(error) => assert_eq!(error.code(), "native_turn_outcome_unknown"),
+    }
+    use sha2::{Digest, Sha256};
+    let key = format!("file-read:{:x}", Sha256::digest(race_path));
+    let coverage: i64 = store.read(|db| Ok(db.query_row(
+        "SELECT count(*) FROM runtime_requests WHERE task_id='t' AND request_key=?", [&key], |r| r.get(0),
+    )?)).unwrap();
+    assert_eq!(coverage, 0, "revoked read must not commit coverage");
+    println!("revoked on capture lane: whole batch withheld, no sibling bodies or read coverage");
+    worker.shutdown().await.unwrap();
+    close(host).await;
+}
+
+/// One no-model ACP worker turn sends independent request frames through a
+/// single real broker relay. Pair by JSON-RPC ID and check native read coverage.
+async fn pipelined_native_read_calls() {
+    let p = Project::new();
+    let host = p.host().await;
+    let owner = host.create("t".into(), "Pipelined MCP fixture".into(), "owner".into()).await.unwrap();
+    let store = p.store();
+    store.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'", [])?;
+        db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'n','worker-backend-dev','Read fixture','[]','[\"**\"]','execution','running','a',NULL)", [])?;
+        Ok(())
+    }).unwrap();
+    for (name, body) in [("native.txt", "native-direct"), ("batch.txt", "native-batch"), ("unused.txt", "preflight-must-withhold")] {
+        std::fs::write(p.0.join(name), body).unwrap();
+    }
+    let pipeline = cortex_core::pipeline::sync(&store, "t", None).unwrap().unwrap();
+    let worker = host.dispatch(
+        "t".into(), owner, SessionRole::Worker { assignment: "a".into() }, p.route(),
+    ).await.unwrap();
+    let started = std::time::Instant::now();
+    let prompt = call("__fixture_pipelined_calls", json!({"calls":[
+        {"id":"file-A","tool":"project_read","arguments":{"path":"native.txt","line_numbers":false},
+            "expect":{"/result/structuredContent/content":"native-direct"}},
+        {"id":42,"tool":"list_reports","arguments":{"limit":5},
+            "expect":{"/result/structuredContent/reports/0/report_id":pipeline}},
+        {"id":"isolated","tool":"project_read","arguments":{"path":"../invalid.txt"},
+            "expect":{"/result/structuredContent/code":"private_or_invalid_path"}},
+        {"id":"batch","tool":"read_batch","arguments":{"calls":[
+            {"id":"first","tool":"list_reports","arguments":{"limit":5}},
+            {"id":"deny","tool":"project_read","arguments":{"path":".cortex-dev/cortex.sqlite3"}},
+            {"id":"third","tool":"project_read","arguments":{"path":"batch.txt","line_numbers":false}}
+        ]},"expect":{"/result/structuredContent/outcome":"incomplete",
+            "/result/structuredContent/results/0/id":"first","/result/structuredContent/results/0/result/reports/0/report_id":pipeline,
+            "/result/structuredContent/results/1/id":"deny","/result/structuredContent/results/1/status":"error",
+            "/result/structuredContent/results/2/id":"third","/result/structuredContent/results/2/result/content":"native-batch"}},
+        {"id":"preflight","tool":"read_batch","arguments":{"calls":[
+            {"id":"first","tool":"project_read","arguments":{"path":"unused.txt"}},
+            {"id":"duplicate","tool":"list_reports","arguments":{}},
+            {"id":"duplicate","tool":"list_reports","arguments":{}}
+        ]},"expect":{"/result/structuredContent/code":"invalid_arguments","/result/structuredContent/field":"calls[2].id"}}
+    ]}));
+    assert_eq!(worker.prompt(&prompt).await.unwrap().stop_reason, "end_turn");
+    let coverage: Vec<String> = store.read(|db| {
+        let mut q = db.prepare("SELECT request_key FROM runtime_requests
+            WHERE operation='native_file_read' ORDER BY 1")?;
+        let rows = q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        Ok(rows)
+    }).unwrap();
+    use sha2::{Digest, Sha256};
+    let mut expected = ["batch.txt", "native.txt"].map(|path| format!("file-read:{:x}", Sha256::digest(path)));
+    expected.sort();
+    assert_eq!(coverage, expected);
+    println!("native fake ACP worker: five separate MCP IDs, ordered batch, denied private reads and preflight isolation ({} ms)", started.elapsed().as_millis());
+    worker.shutdown().await.unwrap();
+    close(host).await;
+}
+
 /// Recovery reads, preflight, directory/delete/skill-link effects and the
 /// structured tool errors, all through the real gateway with the fake engine.
 async fn recovery_project_operations_and_structured_tool_errors() {
@@ -8556,6 +8837,14 @@ fn main() {
                 .expect("outside command consent acceptance exceeded deadline");
             return;
         }
+        if mode == "pipelined-native-reads" {
+            tokio::time::timeout(Duration::from_secs(20), pipelined_native_read_calls())
+                .await.expect("pipelined native reads exceeded deadline");
+            #[cfg(feature = "test-observations")]
+            tokio::time::timeout(Duration::from_secs(25), native_read_overlap_timing())
+                .await.expect("pipelined native read overlap exceeded deadline");
+            return;
+        }
         if mode == "recovery-project-operations" {
             recovery_project_operations_and_structured_tool_errors().await;
             println!("recovery project operations, including batch read coverage, passed");
@@ -8678,6 +8967,15 @@ fn main() {
                 .await
                 .expect("project and command tool scenarios exceeded deadline");
             println!("project and command tool scenarios passed");
+            return;
+        }
+        if mode == "review-coverage" {
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                result_failure_and_review_refusal_are_not_acceptance(),
+            )
+            .await
+            .expect("review coverage scenario exceeded deadline");
             return;
         }
         if mode == "result-publication" {

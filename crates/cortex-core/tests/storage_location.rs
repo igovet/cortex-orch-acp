@@ -69,6 +69,49 @@ fn each_channel_has_exactly_one_store_directory_and_database() {
 }
 
 #[test]
+fn linked_worktree_task_roots_remain_bound_without_admitting_an_unrelated_path() {
+    let p = Project::new();
+    git(&p.0, &["init", "-q", "-b", "main"]);
+    git(&p.0, &["commit", "-q", "--allow-empty", "-m", "base"]);
+    let linked = p.0.join("linked");
+    git(&p.0, &["worktree", "add", "-q", linked.to_str().unwrap()]);
+    let main = ProjectKey::new(&p.0, StoreChannel::Dev).unwrap();
+    let store = Store::open(main.clone(), OpenMode::Initialize).unwrap();
+    store.write(|db| {
+        db.execute("INSERT INTO tasks VALUES ('old',?,'now')", [main.root().to_str()])?;
+        Ok(())
+    }).unwrap();
+    drop(store);
+
+    let key = ProjectKey::new(&linked, StoreChannel::Dev).unwrap();
+    let store = Store::open(key, OpenMode::Initialize).unwrap();
+    store.write(|db| {
+        store.bind_task_checkout(db)?;
+        db.execute("INSERT INTO tasks VALUES ('linked',?,'now')", [linked.to_str()])?;
+        Ok(())
+    }).unwrap();
+    drop(store);
+    // The retained linked task does not require its checkout to be available
+    // just to open the main checkout's store.
+    fs::rename(&linked, p.0.join("offline")).unwrap();
+    let store = Store::open(main.clone(), OpenMode::RuntimeValidate).unwrap();
+    store.read(|db| {
+        for (task, path) in [("old", main.root()), ("linked", linked.as_path())] {
+            let root: String = db.query_row("SELECT project_root FROM tasks WHERE id=?", [task], |r| r.get(0))?;
+            assert_eq!(Path::new(&root), path);
+        }
+        Ok(())
+    }).unwrap();
+    store.write(|db| {
+        db.execute("INSERT INTO tasks VALUES ('foreign','/unrelated','now')", [])?;
+        Ok(())
+    }).unwrap();
+    drop(store);
+    assert_eq!(Store::open(main, OpenMode::LiveReadOnly).err().unwrap().code(),
+        "project_storage_mismatch");
+}
+
+#[test]
 fn a_linked_worktree_shares_the_one_store_of_its_logical_project() {
     let p = Project::new();
     git(&p.0, &["init", "-q", "-b", "main"]);
@@ -80,13 +123,16 @@ fn a_linked_worktree_shares_the_one_store_of_its_logical_project() {
         let main = ProjectKey::new(&p.0, channel).unwrap();
         let other = ProjectKey::new(&linked, channel).unwrap();
         assert_eq!(other.root(), main.root());
+        assert_eq!(other.checkout_root(), linked);
+        assert_eq!(main.checkout_root(), p.0);
         assert_eq!(other.database(), main.database());
         assert!(std::sync::Arc::ptr_eq(
             &other.commit_signal(),
             &main.commit_signal()
         ));
         drop(Store::open(main, OpenMode::Initialize).unwrap());
-        drop(Store::open(other, OpenMode::LiveReadOnly).unwrap());
+        let store = Store::open(other, OpenMode::LiveReadOnly).unwrap();
+        assert_eq!(store.key().checkout_root(), linked);
     }
     assert_eq!(
         databases(&p.0),

@@ -3451,6 +3451,10 @@ fn shortstat(tail: &str) -> (u64, u64, u64) {
 /// Git actions here, integration and merge finish/abort. Changes of one index and
 /// checkout set never interleave.
 pub(crate) fn repo_lock(root: &Path) -> String {
+    // Linked checkouts have separate indexes but still share branches and
+    // worktree metadata with the main checkout.
+    let key = cortex_core::ProjectKey::new(root, cortex_core::StoreChannel::Release).ok();
+    let root = key.as_ref().map_or(root, cortex_core::ProjectKey::root);
     format!(
         "git-{}.lock",
         &revision(root.as_os_str().as_encoded_bytes())[..16]

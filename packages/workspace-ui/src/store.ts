@@ -220,9 +220,9 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
   const factsCovered = new Map<string, ReadonlySet<string>>();
   const [factsInstalls, setFactsInstalls] = createSignal(0);
   const installFacts = (update: ProjectFacts) => {
-    if (registered && !registered.has(update.projectId)) return;
+    if (registered && !registered.has(update.projectId)) return false;
     const order = update.readOrder;
-    if (order !== undefined) { if (order < (factsOrder.get(update.projectId) ?? -Infinity)) return; factsOrder.set(update.projectId, order); }
+    if (order !== undefined && order < (factsOrder.get(update.projectId) ?? -Infinity)) return false;
     const scoped = update as ScopedFacts, scope = scoped.workerScope;
     let next: ProjectFacts = update;
     if (scope) {
@@ -247,7 +247,9 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
       factsCovered.set(update.projectId, new Set(current.tasks.flatMap(t => t.projectId === update.projectId ? [t.id] : [])));
       return applyFacts(current, held);
     });
+    if (order !== undefined) factsOrder.set(update.projectId, order);
     setFactsInstalls(n => n + 1);
+    return true;
   };
   /** Per project, the tasks a facts read confirmed the workers of, and the execution each was read for. */
   const [factsScoped, setFactsScoped] = createSignal<ReadonlyMap<string, ReadonlyMap<string, string | null>>>(new Map());
@@ -342,6 +344,7 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
   };
   let refreshing: Promise<void> | undefined, transientFailures = 0;
   const queuedReads = new Set<string | undefined>();
+  const freshReviewProjects = new Set<string>();
   const queuedDeltas = new Map<string, ProjectionUpdate>();
   // What the port's own follow-up reads delivered while a coherent read ran: the details of a board just read, and numbered
   // facts. They are applied after it, never answered with another read: such a reread would deliver them again during the
@@ -405,7 +408,8 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
     const full = !projectId && fullReadQueued;
     if (!projectId) fullReadQueued = false;
     coveredBy(projectId);
-    refreshing = readCoherent(projectId, full).finally(() => {
+    const freshReview = projectId !== undefined && freshReviewProjects.delete(projectId);
+    refreshing = readCoherent(projectId, full, freshReview).finally(() => {
       refreshing = undefined;
       for (const update of queuedDeltas.values()) guarded(() => install(update), false);
       queuedDeltas.clear();
@@ -426,7 +430,7 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
     });
     return refreshing;
   };
-  const readCoherent = async (projectId?: string, full = false) => {
+  const readCoherent = async (projectId?: string, full = false, freshReview = false) => {
     const epoch = actionEpoch;
     const began = awaitingSprints();
     let serviceAnswered = false;
@@ -439,18 +443,24 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
       const parameters = projectId ? { projectId } : {};
       // Facts own sprint membership, hidden planning/purged rows and owner decisions. Both are asked for at once, in this
       // order: the port binds the facts read to the task read it follows (the same projects, and the board it prepares).
-      const [snapshots, read] = await Promise.all([port.query("project.snapshot", full ? { full: true } : parameters), port.query("project.facts", parameters)]);
+      const [snapshots, read] = await Promise.all([
+        port.query("project.snapshot", full ? { full: true } : parameters),
+        port.query("project.facts", freshReview ? { ...parameters, fresh: true, git: false } : parameters),
+      ]);
       const product = read ?? [];
       if (!active) return;
-      if (epoch !== actionEpoch) { requeueRead(projectId); return; }
+      if (epoch !== actionEpoch) {
+        if (freshReview && projectId) freshReviewProjects.add(projectId);
+        requeueRead(projectId);
+        return;
+      }
       batch(() => {
         setCapabilities(offered);
         for (const update of snapshots) guarded(() => install(update, true), false);
-        for (const update of product) guarded(() => installFacts(update), undefined);
-        // A coherent board is installed without the facts held for its project (they own archived, purged and planning rows).
-        // When this read brought none for it (its facts read was still under way, or failed), the last confirmed facts stay
-        // over the new board: rows are never shown from the board alone, then hidden when the facts arrive a moment later.
-        const delivered = new Set(product.map(f => f.projectId));
+        // Facts own archived, purged and planning rows. A late, failed or older (rejected) facts read does not replace
+        // them: keep the last confirmed facts over the board in the same batch, before any sidebar selector runs.
+        const delivered = new Set<string>();
+        for (const update of product) if (guarded(() => installFacts(update), false)) delivered.add(update.projectId);
         const boards = snapshots.flatMap(u => u.scope === "workspace" ? u.state.projects.map(p => p.id) : [u.slice.project.id]);
         for (const id of new Set(boards)) {
           const held = facts.get(id);
@@ -466,7 +476,11 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
       });
     } catch (error) {
       if (!active) return;
-      if (epoch !== actionEpoch) { requeueRead(projectId); return; }
+      if (epoch !== actionEpoch) {
+        if (freshReview && projectId) freshReviewProjects.add(projectId);
+        requeueRead(projectId);
+        return;
+      }
       // A slow read is never shown as a failure, however often it recurs; it is simply read again. Once a view is confirmed,
       // a failed read keeps it silently: only a failure that persists over three reads in a row is shown.
       const quiet = slowRead(error) || (ready() && ++transientFailures < 3);
@@ -650,6 +664,11 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
     /** The first screen's gate: the machine has answered and its settings are in, or waiting for them has run out. */
     loaded: () => ready() && machineSettled(),
     syncing, now, receipt, acceptanceIssue, connection, rejected, can, reload: () => track(reload()),
+    /** Result recovery rereads only its own board and asks for current review facts, not just the prepared board facts. */
+    refreshResult: (projectId: string) => {
+      freshReviewProjects.add(projectId);
+      void track(refresh(projectId, true));
+    },
     movingProjectHistory: (projectId: string) => movingHistory().has(projectId),
     /** Opening a project's screen, or its manual refresh, keeps the confirmed display and asks only for this project's moving
      *  facts; with `git`, its repository too, read afresh. */
@@ -785,6 +804,8 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
     draftPushSummary: (request: Parameters<NonNullable<WorkspacePort["draftPushSummary"]>>[0]) => port.draftPushSummary?.(request).catch(() => null) ?? Promise.resolve(null),
     /** The task side chat, or undefined where this port has none. It changes nothing the store holds. */
     sideChat: port.sideChat,
+    resultQa: port.resultQa,
+    projectRelease: port.projectRelease,
     /** Bytes of one picture, video or sound; a port without them shows the file as not viewable. */
     readMedia: (checkoutId: string, file: string): Promise<FileRead> => port.readMedia?.(checkoutId, file) ?? Promise.resolve({ text: null, reason: "Viewing this file is not available here." }),
     /** The project's own skills for a composer's `/` list; null when this port has no such read or it failed. */

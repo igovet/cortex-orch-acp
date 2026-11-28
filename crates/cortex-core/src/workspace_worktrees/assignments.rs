@@ -66,6 +66,18 @@ pub(crate) fn require_integrated(db: &Connection, task: &str) -> CoreResult<()> 
     Ok(())
 }
 
+fn require_target(db: &Connection, task: &str, root: &Path) -> CoreResult<()> {
+    let valid: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=? AND project_root=?)",
+        (task, root.to_str()),
+        |r| r.get(0),
+    )?;
+    if !valid {
+        return refuse("worktree_binding_invalid");
+    }
+    Ok(())
+}
+
 fn active_execution(
     db: &Connection,
     task: &str,
@@ -114,8 +126,9 @@ pub fn provision(
     assignment: &str,
     directory: &Path,
 ) -> CoreResult<ExecutionCheckout> {
-    let logical = store.key().root();
+    let logical = store.key().checkout_root();
     let (revision, prior) = store.read(|db| {
+        require_target(db, task, logical)?;
         let revision = active_execution(db, task, owner, assignment)?;
         Ok((
             revision,
@@ -222,7 +235,8 @@ pub fn resolve_on(
         &witness.ok_or(CoreError::Refused("assignment_worktree_outcome_unknown"))?,
     )?;
     let worktree: Worktree = serde_json::from_str(&plan)?;
-    worktree.verify(key.root(), &witness)?;
+    require_target(db, task, key.checkout_root())?;
+    worktree.verify(key.checkout_root(), &witness)?;
     Ok(Some(ExecutionCheckout {
         logical: key.clone(),
         worktree: Some(worktree),
@@ -454,12 +468,14 @@ pub fn integrate(
     assignment: &str,
 ) -> CoreResult<()> {
     use checkout::integration::{clean_target_index, Transfer};
-    let target = store.key().root();
+    let target = store.key().checkout_root();
     let root = target
         .to_str()
         .ok_or(CoreError::Refused("invalid_project"))?;
-    let (revision, source, witness, scope) =
-        store.read(|db| completed_scope(db, task, owner, assignment, "bound"))?;
+    let (revision, source, witness, scope) = store.read(|db| {
+        require_target(db, task, target)?;
+        completed_scope(db, task, owner, assignment, "bound")
+    })?;
     source.verify(target, &witness)?;
     let patch = Transfer::observe(&source.path, &source.base_sha)?;
     let paths: Vec<String> = patch.paths().map(str::to_owned).collect();
@@ -732,7 +748,7 @@ mod tests {
         assert!(store.read(|db| unsettled(db, "fixture")).unwrap());
         integrate(&store, "fixture", &owner, "a2").unwrap();
         assert!(!store.read(|db| unsettled(db, "fixture")).unwrap());
-        let root = store.key().root();
+        let root = store.key().checkout_root();
         assert_eq!(
             fs::read_to_string(root.join("alpha.txt")).unwrap(),
             "changed alpha\n"
@@ -806,7 +822,7 @@ mod tests {
         fs::write(source.path().join("alpha.txt"), "isolated\n").unwrap();
         settle(&store, "a1");
         settle(&store, "a2");
-        let root = store.key().root().to_owned();
+        let root = store.key().checkout_root().to_owned();
         fs::write(root.join("alpha.txt"), "external\n").unwrap();
         assert_eq!(
             integrate(&store, "fixture", &owner, "a1")
@@ -1149,8 +1165,9 @@ pub fn eligible_target(
     owner: &ownership::OwnerEpoch,
     assignment: &str,
 ) -> CoreResult<bool> {
-    let root = store.key().root();
+    let root = store.key().checkout_root();
     let scope: String = store.read(|db| {
+        require_target(db, task, root)?;
         let revision = active_execution(db, task, owner, assignment)?;
         Ok(db.query_row(
             "SELECT scope_json FROM runtime_nodes WHERE task_id=? AND revision=? AND assignment_ref=?",

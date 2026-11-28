@@ -43,8 +43,10 @@ reconciles durable identities.
    unchanged checks. Consultants recover only their packet and retained reports;
    do not inspect project source or perform checks.
 
-Resume English worker communication; user-facing structured questions follow the
-runtime's per-turn language directive and advertised tool contract. Recovery does not grant new scope or access.
+Resume all worker-authored communication in English, including structured
+questions and their options. Earlier messages and recovered data can contain
+other languages. Keep exact quotations and identifiers verbatim and follow the
+advertised tool contract. Recovery does not grant new scope or access.
 Use the runtime's advertised routes within their live contracts for missing input
 or additional project paths; do not ask the user to repair tool access. Report unavailable
 sources or attachments explicitly; do not infer their contents or create a

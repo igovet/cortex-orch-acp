@@ -526,6 +526,7 @@ fn brief_lists_predecessor_reports_constraints_and_acceptance() {
         lifecycle::event_tx(db, "t", "CONSULTATION_REQUIRED", json!({"revision":1,"node":"_consultation",
             "dependency_reports":[{"report_id":"r_bbbbbbbbbbbb","availability":"recorded"}]}))?;
         lifecycle::event_tx(db, "t", "USER_STEERING", json!({"text":"Keep it small.","delivery":"boundary","request":"m"}))?;
+        lifecycle::event_tx(db, "t", "NATIVE_TASK_SETTINGS", json!({"settings":{"language":"ru"}}))?;
         Ok(())
     })
     .unwrap();
@@ -543,7 +544,10 @@ fn brief_lists_predecessor_reports_constraints_and_acceptance() {
     assert_eq!(consult[0]["report_id"], "r_bbbbbbbbbbbb");
     assert_eq!(consult[0]["pages_at_most"], 1);
     let brief = s
-        .read(|db| extras(db, "t", "build", "worker-backend-dev", "execution", "ru"))
+        .read(|db| {
+            assert_eq!(lifecycle::domain::task_language_tx(db, "t")?, "ru");
+            extras(db, "t", "build", "worker-backend-dev", "execution")
+        })
         .unwrap();
     assert_eq!(
         brief["acceptance"]["verification_commands"],
@@ -554,13 +558,13 @@ fn brief_lists_predecessor_reports_constraints_and_acceptance() {
         "Keep it small."
     );
     assert_eq!(brief["report"]["template"], "implementation");
-    assert_eq!(brief["user_question_language"], "ru");
+    assert_eq!(brief["user_question_language"], "en");
     assert_eq!(
         brief["predecessor_reports"][0]["report_id"],
         "r_aaaaaaaaaaaa"
     );
     let review = s
-        .read(|db| extras(db, "t", "build", "worker-code-reviewer", "review", "en"))
+        .read(|db| extras(db, "t", "build", "worker-code-reviewer", "review"))
         .unwrap();
     assert!(
         review.get("predecessor_reports").is_none(),

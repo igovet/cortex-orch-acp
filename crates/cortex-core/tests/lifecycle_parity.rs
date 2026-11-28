@@ -146,7 +146,7 @@ fn completed_consultation_report_survives_a_plan_without_consultation() {
 
     store.read(|db| {
         let snapshot = cortex_core::recovery_context::snapshot(db, "t")?;
-        let extra = cortex_core::assignment_brief::extras(db, "t", "work", "worker-backend-dev", "execution", "en")?;
+        let extra = cortex_core::assignment_brief::extras(db, "t", "work", "worker-backend-dev", "execution")?;
         for value in [snapshot, extra] {
             assert_eq!(value["previous_consultation"]["report_id"], report.report_id);
             assert_eq!(value["previous_consultation"]["sha256"], report.sha256);
@@ -500,6 +500,49 @@ fn ask(s: &Store) -> Value {
     })
     .unwrap()
 }
+#[test]
+fn mediated_question_preserves_worker_identity_and_replays_one_owner_card() {
+    use cortex_core::lifecycle::waits::{
+        answer_selected_tx, answered_question_tx, question_replay_tx, request_mediated_question_tx,
+        QuestionPresentation,
+    };
+    let (_p, s, _) = setup();
+    let source = vec![QuestionForm {
+        question: "Which output?".into(),
+        options: vec!["Detailed".into(), "Brief".into()],
+    }];
+    let shown = vec![QuestionForm {
+        question: "Какой вариант вывода выбрать?".into(),
+        options: vec!["Подробный".into(), "Краткий".into()],
+    }];
+    s.write(|db| {
+        let receipt = request_mediated_question_tx(db, "t", "c", "ask",
+            QuestionPresentation { forms: &source, topics: &[] },
+            QuestionPresentation { forms: &shown, topics: &[] })?;
+        assert_eq!(question_replay_tx(db, "t", "c", "ask", &source, &[])?, Some(receipt.clone()));
+        assert_eq!(question_replay_tx(db, "t", "c", "ask", &shown, &[]).unwrap_err().code(), "payload_conflict");
+        let id = receipt["question_id"].as_str().unwrap();
+        assert_eq!(receipt["questions"][0]["question"], shown[0].question);
+        let owner_copy: (String, String) = db.query_row(
+            "SELECT text, options_json FROM pending_questions WHERE id=?", [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(owner_copy.0, shown[0].question);
+        assert!(!owner_copy.1.contains("Brief"));
+        assert!(answer_selected_tx(db, "t", id, "Краткий\n\nДобавьте ссылку", "text", Some("owner"), Some(1))?);
+        let claim = claim_tx(db, "t", "a", "es-xa")?.unwrap();
+        assert_eq!(claim["answer"], "Brief\n\nДобавьте ссылку");
+        assert!(claim_tx(db, "t", "a", "es-xa")?.is_none());
+        let recorded: String = db.query_row(
+            "SELECT answer_text FROM pending_questions WHERE id=?", [id], |row| row.get(0),
+        )?;
+        assert_eq!(recorded, "Краткий\n\nДобавьте ссылку");
+        let related = answered_question_tx(db, "t", "Which output?", &["Detailed".into(), "Brief".into()])?.unwrap();
+        assert_eq!(related, (id.into(), "Brief\n\nДобавьте ссылку".into()));
+        Ok(())
+    }).unwrap();
+}
+
 // Mirrors tests/test_worker_wait_continuation.py::test_answer_and_single_continuation_claim_commit_atomically.
 #[test]
 fn answer_and_one_claim_are_atomic_and_assignment_local() {

@@ -10,6 +10,8 @@ use serde_json::{json, Value};
 
 pub mod automatic;
 pub mod completion;
+pub mod release_qualification;
+pub mod project_release;
 pub mod domain;
 pub mod loop_guard;
 pub mod obstacles;
@@ -159,12 +161,13 @@ impl<'a> TaskMachine<'a> {
     }
     pub fn create(&self, id: &str, goal: &str, owner: &str) -> CoreResult<OwnerEpoch> {
         self.store.write(|db| {
-            db.execute("INSERT INTO tasks VALUES (?,?,?)",(id,self.store.key().root().to_str(),crate::now()))?;
+            self.store.bind_task_checkout(db)?;
+            db.execute("INSERT INTO tasks VALUES (?,?,?)",(id,self.store.key().checkout_root().to_str(),crate::now()))?;
             db.execute("INSERT INTO runtime_tasks(task_id,state,goal,created_at,updated_at) VALUES (?,'CREATED',?,?,?)",
                 (id,goal,crate::now(),crate::now()))?;
             let owner=ownership::acquire_tx(db,id,owner,None)?;
             event_tx(db,id,"TASK_CREATED",json!({}))?;
-            crate::routing::snapshot_tx(db,id,self.store.key().root())?;
+            crate::routing::snapshot_tx(db,id,self.store.key().checkout_root())?;
             Ok(owner)
         })
     }

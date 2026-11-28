@@ -575,7 +575,8 @@ impl J {
         self.open_task("hold_task_link", hold)?;
         self.click_task("Start")?;
         self.wait("worker_live", 60, |j| {
-            Ok(j.task_state(&project)?.as_deref() == Some("EXECUTING") && j.worker_running(&project)?)
+            Ok(j.task_state(&project)?.as_deref() == Some("EXECUTING")
+                && j.worker_running(&project)?)
         })?;
         self.step("start_held_task", vec![]);
         let hold_at = self.path()?;
@@ -620,7 +621,13 @@ impl J {
         self.click("Send message now")?;
         self.wait_js("steer_recorded_during_turn", 30, "return document.body.innerText.includes('Focus on durable conversation') && document.querySelector('[aria-label=\"Message\"]').value === '' ? 'yes' : ''")?;
         self.step("steer_durable_capture_during_turn", vec![]);
-        self.wait_found_role("workers_in_the_conversation", 15, "general", "link")?;
+        let worker_label = crate::fixture_worker_label();
+        self.wait_found_role(
+            "workers_in_the_conversation",
+            15,
+            &format!("{worker_label},"),
+            "push button",
+        )?;
         self.step(
             "workers_from_the_real_store",
             vec![("through", s("service, native peer, port and screen"))],

@@ -50,8 +50,9 @@ and an owner message to a waiting, held or reopened task replan at once; a messa
 a working task interrupts nothing and reaches the coordinator at its next boundary
 (see [steering](../steering-and-questions/index.md)). Stopping an individual worker still
 cancels its wait. Cancelled and failed runs are not resumed through Resume.
-An ordinary owner message may reopen eligible finished work that has not been
-closed. To start a fresh planning cycle for closed work, including cancelled
+For an eligible current result in Workspace Conversation, a question leaves
+the execution settled. **Request changes…** explicitly starts rework while
+the task is still open. To start a fresh planning cycle for closed work, including cancelled
 and failed work, the owner uses Workspace's explicit
 [Return for rework](../../cortex-workspace/local-task-execution.md#return-for-rework)
 action. This preserves history without carrying the previous acceptance into

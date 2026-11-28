@@ -23,6 +23,11 @@ competencies. Retained role identities continue to determine permissions,
 per-role route settings and report structure. See
 [adaptive worker profiles](../../project/adaptive-profiles.md).
 
+Workspace shows competency-based names such as “Backend developer” and
+“Security investigator” in its plan preview and worker activity. These are
+labels only; permissions, route pins, and the five profiles do not change.
+See [Worker list and activity](../../cortex-workspace/SCREENS.md#task-workers-desktop).
+
 The developer generator renders the `agent-sources/` base profiles, specializations
 and shared protocols into the canonical `skills/worker-*/SKILL.md` files and their
 `references/` copies. Its `check` action (`scripts/cortex-xtask.sh profiles check`)
@@ -61,20 +66,17 @@ not required: the packet lists it in `unavailable_reports`, and the accepted
 review result keeps it in `predecessor_reports_unreadable` with its reason, so
 the refusal can always be cleared.
 
-Language: everything another worker or the coordinator reads is English (worker
-reports and their headings, summaries, briefs, worker messages and the
-coordinator's instructions to workers). Everything the owner reads directly is in
-the owner's language: the coordinator's messages and questions to the owner, the
-final result text and its not-verified list, a worker's question to the owner
-(question text and option labels) and the runtime's own stop questions. The owner's
-language is the task's `en`/`ru` setting, otherwise the language of the task's
-goal; the runtime records it in `task_language` at task start and at every turn,
-states it in every turn's route instructions per role, and gives workers
-`user_question_language`. The coordinator composes the owner-facing text from the
-English reports in the owner's language, including owner-facing report prose.
-Submitting a plan or reading English tool output is not a reason to repeat the
-plan or switch languages. The runtime relays model-authored strings verbatim and
-does not translate or deterministically verify their natural language.
+Workers write their messages, analysis, questions, reports and summaries in
+English, including after recovery or an answer. Worker briefs carry
+`user_question_language: en`. The coordinator also writes plans, objectives and
+worker instructions in English. For text addressed to the owner, the
+coordinator follows the current English or Russian chat setting. Automatic
+uses the original request's language. This applies to questions, clarifications,
+results and explanations of verification limits. Commands, paths, identifiers,
+source quotations, and requested artifact languages are preserved. Runtime
+notices and the owner-facing rendering of a worker question follow the owner’s
+resolved chat language. When a localized question cannot be prepared, the
+worker receives a refusal and the question is withheld.
 
 The profile catalogue (`profiles.json`) declares `access_class` as `write`,
 `read_only` or `consultant` for each profile. The generator selects the matching

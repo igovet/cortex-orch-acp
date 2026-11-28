@@ -118,7 +118,7 @@ export function createLocalInput(store: LocalDrafts | undefined, scope: Accessor
     snapshot() {
       const key = id(), version = record()?.version;
       if (!key || !version || !store) return undefined;
-      return { park: () => park(version), confirm: () => store.confirmed(key, version) };
+      return { version, park: () => park(version), confirm: () => store.confirmed(key, version) };
     },
   };
 }

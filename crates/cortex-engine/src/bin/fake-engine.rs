@@ -378,7 +378,13 @@ fn reconciliation_fixture(mode: &str, scenario: &str, context: &Value) -> Option
 }
 #[tokio::main]
 pub async fn main() {
-    let mode = std::env::args().nth(1).unwrap_or_default();
+    let mode = std::env::args().nth(1).unwrap_or_else(|| {
+        if std::env::var_os("CORTEX_EXTERNAL_OVERLAP_FIXTURE").is_some() {
+            "external-overlap".into()
+        } else {
+            String::new()
+        }
+    });
     if mode.starts_with('/') {
         cortex_engine::broker::relay(std::path::Path::new(&mode))
             .await
@@ -392,6 +398,7 @@ pub async fn main() {
     let mut session_cwds: HashMap<String, String> = HashMap::new();
     let mut input = BufReader::new(tokio::io::stdin());
     let mut output = tokio::io::stdout();
+    let mut external_graph = None;
     let mut count = 0;
     let mut permissions: HashMap<String, (Value, String)> = HashMap::new();
     let mut held = HashMap::new();
@@ -477,6 +484,45 @@ pub async fn main() {
                 .await
                 .unwrap();
             }
+            continue;
+        }
+        if mode == "external-overlap" {
+            if method.starts_with("notifications/") {
+                continue;
+            }
+            let tool = r["params"]["name"].as_str().unwrap_or("");
+            let args = &r["params"]["arguments"];
+            let result = match method {
+                "initialize" => json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}},
+                    "serverInfo":{"name":"codebase-memory-mcp","version":"0.10.8"}}),
+                "tools/list" => {
+                    let tools = ["search_graph", "search_code", "get_code_snippet", "trace_path", "unknown_read", "mutate"].map(|name|
+                        json!({"name":name,"inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}));
+                    json!({"tools":tools})
+                }
+                "tools/call" if tool == "search_graph" && args["pair"] == true => {
+                    assert!(external_graph.replace(id).is_none());
+                    continue;
+                }
+                "tools/call" if tool == "search_code" && args["pair"] == true => {
+                    let graph_id = external_graph.take().expect("graph did not reach the peer first");
+                    wire::write_frame(&mut output, &json!({"jsonrpc":"2.0","id":id,"result":{"tool":"search_code"}}))
+                        .await.unwrap();
+                    wire::write_frame(&mut output, &json!({"jsonrpc":"2.0","id":graph_id,"result":{"tool":"search_graph"}}))
+                        .await.unwrap();
+                    continue;
+                }
+                "tools/call" if args["hold"] == true => {
+                    std::fs::write("entered", b"ready").unwrap();
+                    while !std::path::Path::new("release").is_file() {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    json!({"tool":tool})
+                }
+                "tools/call" => json!({"tool":tool}),
+                _ => json!({}),
+            };
+            wire::write_frame(&mut output, &json!({"jsonrpc":"2.0","id":id,"result":result})).await.unwrap();
             continue;
         }
         if mode == "external" || mode == "mismatch" {
@@ -676,7 +722,7 @@ pub async fn main() {
                         let _ = writeln!(
                             log,
                             "{}",
-                            json!({"session":sid,"prompt":r["params"]["prompt"]})
+                            json!({"session":sid,"mode":mode,"prompt":r["params"]["prompt"]})
                         );
                     }
                 }
@@ -907,9 +953,16 @@ pub async fn main() {
                         held.insert(sid, id);
                         continue;
                     }
-                    wire::write_frame(&mut output, &json!({"jsonrpc":"2.0","method":"session/update",
-                        "params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk",
-                            "content":{"type":"text","text":observation}}}})).await.unwrap();
+                    // Record the actual prompt before deliberately holding the first worker.
+                    // These fixture observations are separate from owner-facing narration.
+                    use std::io::Write as _;
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(".git/owner-language-observed")
+                        .unwrap()
+                        .write_all(format!("{observation}\n").as_bytes())
+                        .unwrap();
                     if mode == "desktop-worker" && assignment["node"] == "first" {
                         releasable.insert(sid.clone(), r.clone());
                         held.insert(sid, id);
@@ -962,9 +1015,10 @@ pub async fn main() {
                         assert_eq!(snapshot["owner_messages"][0]["text"], "Language fixture steering");
                         "Steering reply observed.".to_owned()
                     } else if full_scenario.trim() == "settings-ru" {
-                        assert!(base.contains("Owner-selected response language: ru."));
+                        assert!(raw.contains("Owner-selected response language: ru."));
+                        assert!(!base.contains("Owner-selected response language:"));
                         assert_eq!(models.get(&sid).map(String::as_str), Some("fixture-other"));
-                        "Observed owner task model and language.".to_owned()
+                        "Подтверждены модель и язык общения.".to_owned()
                     } else {
                         steering_fixture(&servers[&sid], &snapshot).await
                     };
@@ -1008,12 +1062,15 @@ pub async fn main() {
                         .unwrap();
                     writeln!(log, "delivered").unwrap();
                 }
-                // Reports whether this worker or reviewer session was given the owner's
-                // task language, in words the test can find in the retained transcript.
+                // Record the worker language on the actual ACP prompt and confirm
+                // that neither channel introduces a conflicting owner-language directive.
                 if full_scenario.trim() == "language-ru"
                     && matches!(mode, "desktop-worker" | "desktop-reviewer")
                 {
-                    let observed = base.contains("Owner-selected response language: ru.");
+                    let observed = raw.starts_with("Worker communication language: English.")
+                        && raw.contains("This applies after every continuation.")
+                        && !raw.contains("Owner-selected response language:")
+                        && !base.contains("Owner-selected response language:");
                     wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":format!("{mode} language observed: {observed}.")}}}})).await.unwrap();
                 }
                 let context = raw
@@ -1176,7 +1233,8 @@ pub async fn main() {
                     std::fs::write(
                         "observed-settings.json",
                         json!({"model":models.get(&sid),"effort":efforts.get(&sid),"option":effort_option(),
-                            "language":base.contains("Owner-selected response language: ru.")})
+                            "language":raw.contains("Owner-selected response language: ru.")
+                                && !base.contains("Owner-selected response language:")})
                         .to_string(),
                     )
                     .unwrap();
@@ -1245,6 +1303,20 @@ pub async fn main() {
                             }
                             _ => panic!("unexpected language fixture phase: {context}"),
                         }
+                    } else if mode == "desktop-coordinator"
+                        && full_scenario.starts_with("incoming-language-")
+                        && context["state"] == "RECONCILING"
+                    {
+                        let (summary, description, blocker) = if full_scenario == "incoming-language-ru" {
+                            ("Работа завершена и проверена.", "Работа в реальной среде",
+                                "Владелец не запрашивал платную проверку")
+                        } else {
+                            ("Verified work reconciled.", "Live behavior",
+                                "paid live check not requested by the owner")
+                        };
+                        json!({"name":"synthesis_submit","arguments":{"text":summary,
+                            "not_verified":[{"item":"Live behavior","description":description,"blocker":blocker}]},
+                            "__fixture_expect":{"/result/structuredContent/recorded":true}})
                     } else if let Some(params) =
                         reconciliation_fixture(mode, &full_scenario, &context)
                     {
@@ -1313,9 +1385,10 @@ pub async fn main() {
                             .trim()
                             == "settings-ru"
                         {
-                            assert!(base.contains("Owner-selected response language: ru."));
+                            assert!(raw.contains("Owner-selected response language: ru."));
+                            assert!(!base.contains("Owner-selected response language:"));
                             assert_eq!(models.get(&sid).map(String::as_str), Some("fixture-other"));
-                            wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Observed owner task model and language."}}}})).await.unwrap();
+                            wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Подтверждены модель и язык общения."}}}})).await.unwrap();
                         }
                         let slow = std::fs::read_to_string("scenario.txt")
                             .unwrap_or_default()
@@ -1377,6 +1450,7 @@ pub async fn main() {
                             "timeout_seconds":120,"request_key":"scratch-command-control"}})
                     } else if mode == "desktop-worker"
                         && scenario.starts_with("command-restart-")
+                        && scenario != "command-restart-wait"
                         && *n == 1
                     {
                         json!({"name":"command_run","arguments":{"argv":["/bin/sh","-c",
@@ -1508,7 +1582,8 @@ pub async fn main() {
                         }
                         let mut arguments = json!({"report":report,"summary":"Fixture result.","checks":[],"request_key":"result"});
                         if mode == "desktop-worker"
-                            && full_scenario.starts_with("reconcile-")
+                            && (full_scenario.starts_with("reconcile-")
+                                || full_scenario.starts_with("incoming-language-"))
                             && !consultant
                         {
                             arguments["checks"] = json!([{"name":"Live behavior","outcome":"not_run","blocker":"paid live check not requested by the owner"}]);
@@ -1672,6 +1747,8 @@ pub async fn main() {
                         "project_git",
                         "command_run",
                         "command_status",
+                        "command_wait",
+                        "external_job_wait",
                         "read_large_output",
                         "access_request",
                         "project_mkdir",
@@ -1686,6 +1763,65 @@ pub async fn main() {
                         "read_batch"
                     ]
                     .contains(&v["name"].as_str().unwrap())));
+                    if mode == "native-host" && params["name"] == "__fixture_pipelined_calls" {
+                        // Distinct newline-delimited MCP requests on one relay during
+                        // this one ACP prompt. Deliberately send every frame before any
+                        // response is read, then verify by ID instead of by arrival order.
+                        let (calls, sequential) = (&params["arguments"]["calls"], params["arguments"]["sequential"] == true);
+                        let mut pending = std::collections::BTreeMap::new();
+                        fn check_reply(pending: &mut std::collections::BTreeMap<String, Value>, reply: Value) {
+                            let expected = pending.remove(&reply["id"].to_string()).expect("unexpected or duplicate reply ID");
+                            assert_eq!(reply["jsonrpc"], "2.0");
+                            if reply["id"] == "revoked-batch" {
+                                let metadata = json!({"id":reply["id"],"code":reply["error"]["data"]["code"],
+                                    "has_result":reply.get("result").is_some()});
+                                std::fs::write("mcp-revocation-observed.tmp", metadata.to_string()).unwrap();
+                                std::fs::rename("mcp-revocation-observed.tmp", "mcp-revocation-observed.json").unwrap();
+                            }
+                            for (pointer, value) in expected.as_object().unwrap() {
+                                assert_eq!(reply.pointer(pointer), Some(value), "{pointer}: {reply}");
+                                if pointer.starts_with("/error/") {
+                                    assert!(reply.get("result").is_none(), "refusal leaked a result body");
+                                }
+                            }
+                        }
+                        for item in calls.as_array().unwrap() {
+                            let rpc_id = item["id"].clone();
+                            assert!(pending.insert(rpc_id.to_string(), item["expect"].clone()).is_none());
+                            wire::write_frame(&mut stdin, &json!({"jsonrpc":"2.0","id":rpc_id,
+                                "method":"tools/call","params":{"name":item["tool"],"arguments":item["arguments"]}}))
+                                .await.unwrap();
+                            if sequential {
+                                check_reply(&mut pending, wire::read_frame(&mut stdout).await.unwrap().unwrap());
+                            }
+                        }
+                        while !pending.is_empty() {
+                            check_reply(&mut pending, wire::read_frame(&mut stdout).await.unwrap().unwrap());
+                        }
+                        drop(stdin);
+                        assert!(relay.wait().await.unwrap().success());
+                        wire::write_frame(&mut output, &json!({"jsonrpc":"2.0","id":id,
+                            "result":{"stopReason":"end_turn"}})).await.unwrap();
+                        continue;
+                    }
+                    if *n == 1 && std::path::Path::new(".git/language-stream").exists()
+                        && matches!(mode, "desktop-coordinator" | "desktop-worker")
+                    {
+                        let chunks = if mode == "desktop-coordinator" {
+                            ["The import was sche", "duled after the checks finished and ",
+                             "the dashboard is ready.\n", "Проверка завершена, и отчёт готов. `report.json`\n"]
+                        } else {
+                            ["Проверка завер", "шена, и все полученные данные ",
+                             "находятся в опубликованном отчёте.\n",
+                             "The fixture passed its check and recorded the result in `work.txt`.\n"]
+                        };
+                        for text in chunks {
+                            wire::write_frame(&mut output, &json!({"jsonrpc":"2.0","method":"session/update",
+                                "params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk",
+                                "messageId":"fixture-language-stream","content":{"type":"text","text":text}}}}))
+                                .await.unwrap();
+                        }
+                    }
                     if mode == "desktop-coordinator" && scenario.trim() == "routing-menu" {
                         assert!(tools.iter().any(|t| t["name"] == "list_route_options"));
                         wire::write_frame(
@@ -1774,6 +1910,52 @@ pub async fn main() {
                     if mode == "desktop-worker" || mode == "desktop-reviewer" {
                         assert!(!tools.iter().any(|t| t["name"] == "list_route_options"));
                     }
+                    if mode == "desktop-worker" && scenario.starts_with("external-job-wait-")
+                        && params["name"] == "result_submit"
+                    {
+                        if *n == 1 {
+                            let call = async |input: &mut tokio::process::ChildStdin,
+                                              output: &mut BufReader<tokio::process::ChildStdout>,
+                                              id: u64, name: &str, arguments: Value| {
+                                wire::write_frame(input, &json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                                    "params":{"name":name,"arguments":arguments}})).await.unwrap();
+                                let reply = wire::read_frame(output).await.unwrap().unwrap();
+                                assert_eq!(reply["id"], id);
+                                reply
+                            };
+                            let blocked = call(&mut stdin, &mut stdout, 21, "external_job_wait",
+                                json!({"path":".git/job.json","run_id":"fixture-run","request_key":"private-job"})).await;
+                            assert!(blocked.to_string().contains("external_job_path_refused"), "{blocked}");
+                            assert!(!blocked.to_string().contains("wait_id"), "{blocked}");
+                            let path = if scenario == "external-job-wait-failure" { "external-job.jsonl" } else { "external-job.json" };
+                            let timeout = if scenario == "external-job-wait-deadline" { 3 } else { 20 };
+                            let args = json!({"path":path,"run_id":"fixture-run","request_key":"watch-existing-job","timeout_seconds":timeout});
+                            let waiting = call(&mut stdin, &mut stdout, 22, "external_job_wait", args.clone()).await;
+                            assert_eq!(waiting["result"]["structuredContent"]["state"], "waiting", "{waiting}");
+                            let replay = call(&mut stdin, &mut stdout, 23, "external_job_wait", args).await;
+                            assert_eq!(replay["result"]["structuredContent"], waiting["result"]["structuredContent"]);
+                            let effect = call(&mut stdin, &mut stdout, 24, "project_write",
+                                json!({"path":"escaped-while-waiting","content":"unexpected","expected_sha256":"absent",
+                                    "request_key":"try-write-while-monitor-waits"})).await;
+                            assert!(effect.to_string().contains("worker_waiting_for_external_job"), "{effect}");
+                            wire::write_frame(&mut output, &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})).await.unwrap();
+                            relay.kill().await.unwrap();
+                            relay.wait().await.unwrap();
+                            continue;
+                        }
+                        assert_eq!(*n, 2, "only the original session may receive one delivery");
+                        let expected = match scenario.as_str() {
+                            "external-job-wait-success" => "success",
+                            "external-job-wait-failure" | "external-job-wait-mismatch" => "failure",
+                            "external-job-wait-error" => "error",
+                            "external-job-wait-deadline" => "deadline",
+                            _ => panic!("unexpected continuation for {scenario}"),
+                        };
+                        assert!(raw.contains("Cortex continued this assignment after observing an existing external job"), "{raw}");
+                        assert!(raw.contains(&format!("\"state\":\"{expected}\"")), "{raw}");
+                        std::fs::write("external-job-fixture.delivery.tmp", expected).unwrap();
+                        std::fs::rename("external-job-fixture.delivery.tmp", "external-job-fixture.delivery").unwrap();
+                    }
                     if checkpoint && checkpoint_answer {
                         assert_eq!(mode, "desktop-worker");
                         assert_eq!(*n, 2, "answer must continue the original worker");
@@ -1803,6 +1985,49 @@ pub async fn main() {
                         assert_eq!(receipt["settled"], true, "{receipt}");
                         assert_eq!(receipt["exit_code"], 0, "{receipt}");
                         assert_eq!(receipt["output"], format!("{CHECKPOINT_COMMAND}\n"), "{receipt}");
+                    }
+                    let restart_wait = scenario == "command-restart-wait";
+                    if (scenario.starts_with("command-wait-") || restart_wait)
+                        && params["name"] == "result_submit"
+                    {
+                        assert!(tools.iter().any(|tool| tool["name"] == "command_wait"));
+                        let outside = scenario == "command-wait-outside";
+                        let code = if outside { 7 } else { 0 };
+                        if *n == 1 {
+                            assert!(!raw.contains("Cortex continued this assignment"));
+                            let operation = if outside { "outside_command" } else { "command_run" };
+                            let argv = ["/bin/sh", "-ec", if outside {
+                                "echo launch >> ../outside-launch-count; while [ ! -f release-command ]; do sleep 0.1; done; echo terminal-outside; exit 7"
+                            } else if restart_wait {
+                                "printf 'launch\\n' >> command-launches; printf 'before\\n'; head -c 70000 /dev/zero; touch command-entered; while [ ! -f command-release ]; do sleep 0.1; done; printf 'after\\n'; exit 7"
+                            } else {
+                                "while [ ! -f release-command ]; do sleep 0.1; done; echo terminal-project"
+                            }];
+                            wire::write_frame(&mut stdin, &json!({"jsonrpc":"2.0","id":41,"method":"tools/call",
+                                "params":{"name":operation,"arguments":{"argv":argv,"timeout_seconds":if restart_wait { 60 } else { 25 },
+                                    "request_key":"wait-launch","allow_wait":true}}})).await.unwrap();
+                            let pending = wire::read_frame(&mut stdout).await.unwrap().unwrap();
+                            let receipt = &pending["result"]["structuredContent"];
+                            assert_eq!(receipt["settled"], false, "{pending}");
+                            let reference = receipt["tool_call_ref"].as_str().expect("running command reference");
+                            wire::write_frame(&mut stdin, &json!({"jsonrpc":"2.0","id":42,"method":"tools/call",
+                                "params":{"name":"command_wait","arguments":{"tool_call_ref":reference,"request_key":"wait-register"}}})).await.unwrap();
+                            let reply = wire::read_frame(&mut stdout).await.unwrap().unwrap();
+                            assert_eq!(reply["result"]["structuredContent"]["state"], "waiting", "{reply}");
+                            assert_eq!(reply["result"]["structuredContent"]["tool_call_ref"], reference);
+                            // The same channel must not gain write or launch authority during a wait.
+                            wire::write_frame(&mut stdin, &json!({"jsonrpc":"2.0","id":43,"method":"tools/call",
+                                "params":{"name":"project_write","arguments":{"path":"wait-escaped","content":"unexpected","expected_sha256":"absent","request_key":"wait-extra-write"}}})).await.unwrap();
+                            let blocked = wire::read_frame(&mut stdout).await.unwrap().unwrap();
+                            assert!(blocked.to_string().contains("worker_waiting_for_command"), "{blocked}");
+                            wire::write_frame(&mut output, &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})).await.unwrap();
+                            relay.kill().await.unwrap();
+                            relay.wait().await.unwrap();
+                            continue;
+                        }
+                        assert_eq!(*n, 2, "the worker must resume exactly once on its original session");
+                        assert!(raw.contains("Cortex continued this assignment after the command you selected"), "{raw}");
+                        assert!(raw.contains(&format!("\"exit_code\":{code}")) && raw.contains("\"state\":\"exited\""), "{raw}");
                     }
                     let plain_pending_turn = scenario.trim() == "pending-end-turn"
                         && params["name"] == "result_submit"

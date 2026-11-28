@@ -1,4 +1,4 @@
-import type { SideChatEntry, SideChatPort } from "@cortex/workspace-domain";
+import type { SideChatEntry, SideChatPort, ResultQaPort } from "@cortex/workspace-domain";
 
 /** One `machine.call` envelope as the service answers it. */
 export type MachineReply = { ok?: boolean; result?: Record<string, unknown>; code?: string; message?: string } | null | undefined;
@@ -52,6 +52,35 @@ export function createSideChatPort(call: (projectId: string, params: Record<stri
     async clear(taskId) {
       const reply = await ask(taskId, { action: "side_chat_clear" });
       return reply?.ok === true;
+    },
+  };
+}
+
+/** The result reader uses its own version-bound history. Refused reads must not look like an empty history. */
+export function createResultQaPort(call: (projectId: string, params: Record<string, unknown>) => Promise<MachineReply>, projectOf: (taskId: string) => string | null): ResultQaPort {
+  const read = async (action: string, request: { taskId: string }) => {
+    const projectId = projectOf(request.taskId);
+    if (!projectId) throw new Error("The machine service is unavailable.");
+    const reply = await call(projectId, { action, ...request });
+    if (!reply?.ok) throw new Error(reply?.message ?? reply?.code ?? "The machine did not answer.");
+    return reply.result;
+  };
+  return {
+    async history(binding) {
+      const reply = await read("result_qa_history", binding);
+      if (!Array.isArray(reply?.entries)) throw new Error("Result questions are unavailable on this machine.");
+      return reply.entries.map(sideChatEntry).filter((entry): entry is SideChatEntry => !!entry);
+    },
+    async ask(request) {
+      try {
+        const entry = sideChatEntry((await read("result_question", request))?.entry);
+        if (entry) return { ok: true, entry };
+        throw new Error("The machine did not confirm the question.");
+      } catch (error) { return { ok: false, code: "unavailable", message: error instanceof Error ? error.message : "Could not send the question." }; }
+    },
+    async poll(binding, entryId) {
+      const request = { ...binding, entryId };
+      return sideChatEntry((await read("result_qa_poll", request))?.entry);
     },
   };
 }

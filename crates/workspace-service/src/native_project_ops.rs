@@ -568,7 +568,7 @@ pub(super) async fn execute(
     );
     let initial_root = root.clone();
     let (identity, saved, mode, session, rule, binding, ru) = recv(executor.publication(move |store| {
-        let binding = if scoped && initial_root != store.key().root() {
+        let binding = if scoped && initial_root != store.key().checkout_root() {
             let i = store.read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true))?;
             let binding = super::native_project::checkout_binding(store, &i)?
                 .ok_or(CoreError::Refused("worktree_binding_invalid"))?;

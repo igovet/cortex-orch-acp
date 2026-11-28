@@ -1,4 +1,4 @@
-//! Reusable Core projections served to owner reads, one reader per logical project/channel.
+//! Reusable Core projections served to owner reads, one reader per registered checkout.
 use crate::{actor, failure, local::core_failure as err, project_guard, Service};
 use cortex_core::{
     events::StreamFrame, projections::ProjectionReader, store::CommitSignal, OpenMode, ProjectKey,
@@ -66,7 +66,9 @@ pub(crate) struct Registry {
 struct Readers {
     closed: bool,
     registrations: BTreeMap<String, Arc<ProjectRegistration>>,
-    slots: BTreeMap<ProjectKey, Slot>,
+    // A logical ProjectKey alone aliases sibling checkouts. They share a
+    // commit signal, but never a project-scoped reader or subscription.
+    slots: BTreeMap<(ProjectKey, PathBuf), Slot>,
 }
 
 pub(crate) struct ProjectRegistration(watch::Sender<bool>);
@@ -153,6 +155,10 @@ fn consistent_read<T>(
 fn key(root: &std::path::Path) -> io::Result<ProjectKey> {
     crate::native_runtime::key(root).map_err(err)
 }
+
+fn reader_key(key: &ProjectKey) -> (ProjectKey, PathBuf) {
+    (key.clone(), key.checkout_root().to_owned())
+}
 impl Registry {
     // Call under Service::state so removal invalidates even a queued initial query.
     fn registration(&self, project: &str) -> io::Result<Arc<ProjectRegistration>> {
@@ -214,10 +220,11 @@ impl Registry {
         let _disk = cortex_core::io_priority::raised();
         project_guard::check(&root)?;
         let key = key(&root)?;
+        let slot_key = reader_key(&key);
         let slot = {
             let mut readers = self.readers.lock().unwrap();
             readers.check(&project, &registration)?;
-            readers.slots.entry(key.clone()).or_default().entry()
+            readers.slots.entry(slot_key.clone()).or_default().entry()
         };
         let result = (|| {
             let mut entry = slot.blocking_lock();
@@ -247,7 +254,7 @@ impl Registry {
             // Removal can evict that slot while the replacement snapshot is opening.
             if !readers
                 .slots
-                .get(&key)
+                .get(&slot_key)
                 .is_some_and(|current| std::ptr::eq(current.entry.as_ptr(), Arc::as_ptr(&slot)))
             {
                 return Err(failure("snapshot_expired"));
@@ -255,14 +262,14 @@ impl Registry {
             // If the logical store at this path changed, retire the old poller before
             // installing the new generation. Stop never has to acquire a reader lock.
             readers.slots.retain(|old_key, old| {
-                if old_key != &key && old.running.as_ref().is_some_and(|r| r.project == project) {
+                if old_key != &slot_key && old.running.as_ref().is_some_and(|r| r.project == project) {
                     old.running.take().unwrap().stop();
                     false
                 } else {
                     true
                 }
             });
-            let running = &mut readers.slots.get_mut(&key).unwrap().running;
+            let running = &mut readers.slots.get_mut(&slot_key).unwrap().running;
             // A new snapshot can replace a stale reader at the same logical key,
             // including a formerly checkout-local store that has moved home.
             if let Some(previous) = running.take() {
@@ -290,10 +297,10 @@ impl Registry {
         let mut readers = self.readers.lock().unwrap();
         if readers
             .slots
-            .get(&key)
+            .get(&slot_key)
             .is_some_and(|s| s.running.is_none() && s.entry.strong_count() == 0)
         {
-            readers.slots.remove(&key);
+            readers.slots.remove(&slot_key);
         }
         result
     }

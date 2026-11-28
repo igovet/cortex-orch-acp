@@ -41,9 +41,9 @@ pub fn require_startup_health(nodes: &[Node]) -> Res<()> {
     require(!bad, "startup showed a connection failure before readiness")
 }
 
-fn require_full_worker(input: &Input) -> Res<()> {
+fn require_full_worker(input: &Input, activity: &str) -> Res<()> {
     require(
-        input.has("general activity", &["landmark"])?,
+        input.has(activity, &["landmark"])?,
         "worker activity pane missing",
     )?;
     // The worker stream has no search or Follow strip: following resumes at the end on its own.
@@ -269,7 +269,11 @@ pub fn run(channel: &Channel, backend: &str, phase: &str, close_cycles: u32) -> 
             );
         }
         let renamed = matches!(phase, "large-board" | "cached-board");
-        let machine_label = if renamed { "Local Connected" } else { "This machine Connected" };
+        let machine_label = if renamed {
+            "Local Connected"
+        } else {
+            "This machine Connected"
+        };
         let startup_samples = std::cell::Cell::new(0i64);
         let startup_ready = |window_only: bool| -> Res<bool> {
             let nodes = input.nodes()?;
@@ -305,7 +309,10 @@ pub fn run(channel: &Channel, backend: &str, phase: &str, close_cycles: u32) -> 
         sleep_ms(1000);
         wait("healthy connected machine", || startup_ready(false))?;
         if renamed {
-            emit("saved_machine_name_visible_on_startup", vec![("backend", s(backend)), ("phase", s(phase))]);
+            emit(
+                "saved_machine_name_visible_on_startup",
+                vec![("backend", s(backend)), ("phase", s(phase))],
+            );
         }
         wait("maximized native frame", || {
             Ok(input
@@ -736,8 +743,8 @@ fn journey_phase(
     wait("task conversation opened", || {
         input.has("Task progress and details", &["panel"])
     })?;
-    // The native coordinator plans one backend worker; after verification it asks the owner how to
-    // finish (the no-paid peer's `reconcile-question` scenario). Choosing an option only selects it.
+    // The no-paid peer's `reconcile-question` scenario plans a general worker without
+    // competencies, then asks how to finish after verification. Choosing an option only selects it.
     let root = Path::new(JOURNEY);
     let home = Path::new("/home/acceptance");
     // Start is the task composer's action button; the title band has no Start.
@@ -810,14 +817,16 @@ fn journey_phase(
     })?;
     wait_secs("answer delivered", 60, || Ok(answers(root)? >= 1))?;
     emit("fixture_worker_ready", vec![("backend", s(backend))]);
-    click("Work details", "general", &["link"], true)?;
+    let worker_label = crate::fixture_worker_label();
+    let worker_activity = format!("{worker_label} activity");
+    click("Work details", &worker_label, &["link"], true)?;
     input.click("Coordinator", &["page tab"], true)?;
     // The coordinator feed is selected first; the worker's full activity stream follows.
     wait("coordinator feed selected", || {
         input.has("Coordinator activity", &["landmark"])
     })?;
-    click("general", "general activity", &["page tab"], true)?;
-    require_full_worker(input)?;
+    click(&worker_label, &worker_activity, &["page tab"], true)?;
+    require_full_worker(input, &worker_activity)?;
     input.click("Conversation", &["link"], false)?;
     // Stop/Resume exactness and runtime-certified completion are asserted by the native journey
     // (second task); this task runs to its certified result.

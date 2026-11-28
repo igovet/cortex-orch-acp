@@ -821,6 +821,10 @@ fn every_request_the_real_port_sends_is_allowed() {
             "remote.devices.revoke" => json!({"deviceId":"d1"}),
             "remote.relay.set" => json!({"url":"https://relay.example"}),
             "remote.sudo.set" => json!({"allowed":false}),
+            "sidebar.read" => json!({"projectId":"wp_1"}),
+            "sidebar.markSeen" => json!({
+                "projectId":"wp_1","marks":[{"row":"t:wt_1","code":"0123456789abcdef"}]
+            }),
             "askpass.list" => json!({}),
             "askpass.answer" => json!({"promptId":"ab12","cancel":true}),
             "owner_actions.list" => json!({}),

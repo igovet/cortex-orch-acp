@@ -16,6 +16,7 @@ pub(crate) fn error(code: &'static str) -> Refused {
     let message = match code {
         "task_archived" => "Restore the task first.",
         "task_not_closed" => "Only a closed task can be returned for rework.",
+        "stale_result" => "This result changed. Refresh it before requesting changes.",
         "stale_version" | "stale_epoch" => "The task changed. Refresh it before sending.",
         "merge_in_progress" => "Finish or abort the current merge first.",
         "rework_pending" => "A task returned for rework is not closed yet.",
@@ -100,6 +101,7 @@ fn normalize(record: &mut Value, event: Option<i64>) -> bool {
         "comparisonBaseRevision",
         "baseRevision",
         "reworkAvailable",
+        "resultReworkAvailable",
         "reworkUnavailableReason",
         "reworkWarnings",
         "reworkVersion",
@@ -173,7 +175,7 @@ pub(super) fn project(
     product: &mut Value,
     decorate: bool,
 ) -> Result<()> {
-    let root = store.key().root().to_string_lossy();
+    let root = store.key().checkout_root().to_string_lossy();
     store.read(|db| {
         let mut query = db.prepare(
             "SELECT t.task_id,t.version,t.execution_id,e.runtime_task_id,r.state FROM workspace_tasks t
@@ -207,6 +209,22 @@ pub(super) fn project(
                 (Some(state), Some(runtime)) if state == "COMPLETED" => control::owner_resolution_current(db, runtime)?,
                 _ => false,
             };
+            if !closed && !resolved && state.as_deref() == Some("COMPLETED") {
+                if let (Some(execution), Some(runtime)) = (&execution, &runtime) {
+                    if !archived(record) && record["purged"] != true && !active_merge(record) {
+                        let promotion = control::rework_binding_for_execution(db, &root, project, &crate::actor(), execution)
+                            .and_then(|b| control::rework_allowed(db, runtime, true, false).map(|_| b.owner.epoch));
+                        if let Ok(epoch) = promotion {
+                            let record = &mut product["tasks"][&task];
+                            record["resultReworkAvailable"] = json!(true);
+                            record["reworkVersion"] = json!(version.to_string());
+                            record["reworkOwnerEpoch"] = json!(epoch.to_string());
+                            record["reworkExecutionId"] = json!(execution);
+                        }
+                    }
+                }
+                continue;
+            }
             if !closed && !archived(record) && record["reworkEvent"].is_null() && !resolved
                 && !matches!(state.as_deref(), Some("CANCELLED" | "FAILED"))
             {
@@ -325,7 +343,7 @@ pub(crate) fn with_plain_prompt_guard<T>(
     };
     let mut product = product(state, project).map_err(|e| CoreError::Refused(e.code))?;
     store.read(|db| {
-        let root = store.key().root().to_string_lossy();
+        let root = store.key().checkout_root().to_string_lossy();
         let b =
             control::rework_binding_for_execution(db, &root, project, &crate::actor(), execution)?;
         if let Some(planning) = planning {
@@ -409,7 +427,7 @@ pub(crate) fn preflight(
 ) -> CoreResult<(Option<Binding>, Option<Value>)> {
     let _lock = Lock::new(state, "machine.lock").map_err(|e| CoreError::Refused(e.code))?;
     let mut product = product(state, project).map_err(|e| CoreError::Refused(e.code))?;
-    let root = store.key().root().to_string_lossy();
+    let root = store.key().checkout_root().to_string_lossy();
     let task = request["taskId"]
         .as_str()
         .ok_or(CoreError::Refused("invalid_task"))?;
@@ -451,6 +469,7 @@ pub(crate) fn preflight(
         if replay.is_none() {
             normalize_on(db, project, &mut product, &b.draft, &b.task)?;
             let record = &product["tasks"][&b.draft];
+            let result_bound = control::rework_result_current(db, &b.task, request)?;
             if b.version.to_string() != request["expectedVersion"] {
                 return Err(CoreError::Refused("stale_version"));
             }
@@ -468,7 +487,7 @@ pub(crate) fn preflight(
                     &b.draft,
                     request["executionId"].as_str().unwrap(),
                 )?;
-            control::rework_allowed(db, &b.task, closed, archived(record))?;
+            control::rework_allowed(db, &b.task, closed || result_bound, archived(record))?;
         }
         Ok((Some(b), replay))
     })
@@ -480,16 +499,17 @@ pub(crate) fn admit(
     project: &str,
     request: &Value,
     capture: Option<&cortex_core::input::Capture>,
+    result_witness: Option<&super::side_chat::ResultWitness>,
 ) -> Result<(Value, Option<Binding>)> {
     let _repo = Lock::long(
         state,
-        &git::repo_lock(store.key().root()),
+        &git::repo_lock(store.key().checkout_root()),
         "git_in_progress",
         "Cortex is preparing the checkout for rework.",
     )?;
     let lock = Lock::new(state, "machine.lock")?;
     let mut product = product(state, project)?;
-    let root = store.key().root().to_string_lossy();
+    let root = store.key().checkout_root().to_string_lossy();
     let task = string(request, "taskId")?;
     let actor = crate::actor();
     settings::idle(state, project, task, &lock)?;
@@ -543,6 +563,12 @@ pub(crate) fn admit(
         } else {
             std::path::PathBuf::new()
         };
+        if let Some(witness) = result_witness {
+            super::side_chat::verify_promotion(store, project, task, request, record, witness)
+                .map_err(|_| error("stale_result"))?;
+        } else if request.get("resultVersion").is_some() {
+            return Err(error("stale_result"));
+        }
         let receipt = control::rework(
             store,
             project,

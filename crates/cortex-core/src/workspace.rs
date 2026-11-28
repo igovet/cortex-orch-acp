@@ -32,7 +32,7 @@ fn bind_native_execution_tx(
     owner: &crate::ownership::OwnerEpoch,
 ) -> CoreResult<String> {
     crate::ownership::check_tx(db, task, owner)?;
-    let root = store.key().root().to_string_lossy();
+    let root = store.key().checkout_root().to_string_lossy();
     let row: Option<(Option<String>, i64)> = db
         .query_row(
             "SELECT t.execution_id,t.version FROM workspace_tasks t
@@ -148,7 +148,7 @@ pub fn replay_native_start_with_policy(
         let binding: Option<(String,String)> = db.query_row(
             "SELECT project_root,activated_by FROM workspace_projects WHERE project_id=?",
             [project], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
-        if binding != Some((store.key().root().to_string_lossy().into_owned(),actor.into())) {
+        if binding != Some((store.key().checkout_root().to_string_lossy().into_owned(),actor.into())) {
             return refuse("unauthorized");
         }
         let request = command["requestId"].as_str().ok_or(CoreError::Refused("invalid_request"))?;
@@ -181,7 +181,7 @@ pub fn draft_attachments(
                 (
                     task,
                     project,
-                    store.key().root().to_string_lossy().as_ref(),
+                    store.key().checkout_root().to_string_lossy().as_ref(),
                     actor,
                 ),
                 |r| r.get(0),
@@ -231,7 +231,7 @@ pub fn draft_settings(
                 (
                     task,
                     project,
-                    store.key().root().to_string_lossy().as_ref(),
+                    store.key().checkout_root().to_string_lossy().as_ref(),
                     actor,
                 ),
                 |r| r.get(0),
@@ -252,7 +252,7 @@ pub fn draft_worktree_selected(store: &Store, project: &str, actor: &str, task: 
          FROM workspace_task_options o JOIN workspace_tasks t USING(task_id)
          JOIN workspace_projects p USING(project_id)
          WHERE t.task_id=? AND p.project_id=? AND p.project_root=? AND p.activated_by=?",
-        (task,project,store.key().root().to_str(),actor), |r| r.get(0),
+        (task,project,store.key().checkout_root().to_str(),actor), |r| r.get(0),
     ).optional()?.unwrap_or(false)))
 }
 
@@ -345,7 +345,7 @@ fn start_rework_digest(request: &Value) -> CoreResult<String> {
 pub fn initial_rework_replay(
     store: &Store, project: &str, actor: &str, request: &Value,
 ) -> CoreResult<Option<Value>> {
-    let root = store.key().root().to_string_lossy();
+    let root = store.key().checkout_root().to_string_lossy();
     store.read(|db| {
         let prior: Option<(String,String)> = db.query_row(
             "SELECT r.digest,r.receipt_json FROM workspace_requests r JOIN workspace_projects p USING(project_id)
@@ -456,7 +456,7 @@ fn start_worktree_with(
     let replay = store.read(|db| {
         let authorized: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM workspace_projects WHERE project_id=? AND project_root=? AND activated_by=?)",
-            (project, store.key().root().to_string_lossy().as_ref(), actor),
+            (project, store.key().checkout_root().to_string_lossy().as_ref(), actor),
             |row| row.get(0),
         )?;
         if !authorized {
@@ -486,7 +486,7 @@ fn start_worktree_with(
         Replay(receipt) => return Ok(json!({"receipt":receipt,"fresh":false})),
         Refused(error) => return refuse(error),
         Observed(plan, witness) => {
-            if plan.verify_initial(store.key().root(), &witness).is_err() {
+            if plan.verify_initial(store.key().checkout_root(), &witness).is_err() {
                 worktrees::mark(store, project, actor, request, "uncertain", "worktree_uncertain")?;
                 return refuse("worktree_uncertain");
             }
@@ -503,7 +503,7 @@ fn start_worktree_with(
             }
             if let Some((sprint, _)) = &shared {
                 if let Some((plan, witness)) = worktrees::shared_binding(store, project, sprint, draft)? {
-                    if plan.verify(store.key().root(), &witness).is_err() {
+                    if plan.verify(store.key().checkout_root(), &witness).is_err() {
                         worktrees::mark(store, project, actor, request, "failed-known", "worktree_unavailable")?;
                         return refuse("worktree_unavailable");
                     }
@@ -516,7 +516,7 @@ fn start_worktree_with(
                 Some((sprint, title)) => (sprint.as_str(), title.as_str()),
                 None => (draft, title.as_str()),
             };
-            let plan = match worktrees::plan(store.key().root(), machine_root, project, plan_key, plan_title) {
+            let plan = match worktrees::plan(store.key().checkout_root(), machine_root, project, plan_key, plan_title) {
                 Ok(plan) => plan,
                 Err(error) => {
                     worktrees::mark(store, project, actor, request, "failed-known", error.code())?;
@@ -525,7 +525,7 @@ fn start_worktree_with(
             };
             worktrees::save_plan(store, project, actor, request, &plan)?;
             let started = std::time::Instant::now();
-            let witness = match plan.provision(store.key().root()) {
+            let witness = match plan.provision(store.key().checkout_root()) {
                 Ok(witness) => witness,
                 Err(_) => {
                     worktrees::mark(store, project, actor, request, "uncertain", "worktree_uncertain")?;
@@ -575,7 +575,7 @@ fn admit_native_start(
         let binding: Option<(String,String)> = db.query_row(
             "SELECT project_root,activated_by FROM workspace_projects WHERE project_id=?",
             [project], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
-        if binding != Some((store.key().root().to_string_lossy().into_owned(), actor.into())) {
+        if binding != Some((store.key().checkout_root().to_string_lossy().into_owned(), actor.into())) {
             return refuse("unauthorized");
         }
         let prior: Option<(String,String)> = db.query_row(
@@ -633,18 +633,30 @@ fn admit_native_start(
         // File bodies stay in private retention; the event keeps only their descriptors.
         let mut event_options = options.clone();
         if let Some(m) = event_options.as_object_mut() { m.remove("attachments"); }
-        db.execute("INSERT INTO tasks VALUES (?,?,?)", (&task,store.key().root().to_str(),crate::now()))?;
+        store.bind_task_checkout(db)?;
+        db.execute("INSERT INTO tasks VALUES (?,?,?)", (&task,store.key().checkout_root().to_str(),crate::now()))?;
         db.execute("INSERT INTO runtime_tasks(task_id,state,goal,created_at,updated_at) VALUES (?,'PLANNING',?,?,?)",
             (&task,&goal,crate::now(),crate::now()))?;
         let owner = crate::ownership::acquire_tx(db,&task,actor,None)?;
         crate::lifecycle::event_tx(db,&task,"TASK_CREATED",json!({"execution_host":"rust"}))?;
+        if let Some(designation) = options.get("projectReleaseQualification") {
+            if options.get("releaseQualification").is_some() {
+                return refuse("ambiguous_release_qualification");
+            }
+            let designation = serde_json::from_value(designation.clone())?;
+            crate::lifecycle::project_release::bind_task_tx(db, project, &task, &designation)?;
+        }
+        if let Some(designation) = options.get("releaseQualification") {
+            let policy = serde_json::from_value(designation.clone())?;
+            crate::lifecycle::release_qualification::bind_tx(db, &task, policy)?;
+        }
         if policy == Some(NativeExecutionPolicy::AutomaticContinuation) {
             crate::lifecycle::automatic::bind_tx(db, &task)?;
         }
         if policy == Some(NativeExecutionPolicy::SprintPlanning) {
             crate::lifecycle::sprint_planning::bind_tx(db, &task)?;
         }
-        crate::routing::snapshot_tx(db, &task, store.key().root())?;
+        crate::routing::snapshot_tx(db, &task, store.key().checkout_root())?;
         crate::lifecycle::event_tx(db,&task,"TASK_STATE_CHANGED",json!({"previous":"CREATED","state":"PLANNING"}))?;
         crate::lifecycle::event_tx(db,&task,"NATIVE_START_ADMITTED",json!({"draft":draft,"request":request,"goal":goal,"options":event_options}))?;
         if !inputs.is_empty() {
@@ -679,7 +691,7 @@ fn admit_native_start(
             let changed = db.execute(
                 "UPDATE acp_host_sessions SET task_id=? WHERE session_id=? AND project_root=?
                  AND task_id IS NULL AND json_extract(client_info,'$.name')='cortex-rust-acp'",
-                (&task,session,store.key().root().to_str()))?;
+                (&task,session,store.key().checkout_root().to_str()))?;
             if changed != 1 { return refuse("incoming_session_binding_conflict"); }
             let mode = crate::access::session(db, session)?;
             let explicit: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM acp_session_access_defaults WHERE session_id=? AND selected_mode IS NOT NULL)",
@@ -702,7 +714,7 @@ fn admit_native_start(
             (&execution,draft,project,actor,request,"native-desktop",format!("native:{execution}"),crate::now()))?;
         let mut reply = receipt(command,"recorded",&execution,1);
         if let Some(rework) = rework {
-            let b = control::binding(db, &store.key().root().to_string_lossy(), project, actor, &execution)?;
+            let b = control::binding(db, &store.key().checkout_root().to_string_lossy(), project, actor, &execution)?;
             let event = crate::lifecycle::event_tx(db, &task, "TASK_REOPENED", json!({
                 "origin":"owner_rework","previous":"NOT_STARTED","revision":0,
                 "request":request,"closed":rework.history,"baseRevision":options["baseRevision"]
@@ -793,7 +805,7 @@ fn create_draft_with_planner(
         let binding: Option<(String,String)> = db.query_row(
             "SELECT project_root,activated_by FROM workspace_projects WHERE project_id=?",
             [project], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
-        if binding != Some((store.key().root().to_string_lossy().into_owned(), actor.into())) {
+        if binding != Some((store.key().checkout_root().to_string_lossy().into_owned(), actor.into())) {
             return refuse("unauthorized");
         }
         let prior: Option<(String,String)> = db.query_row(
@@ -806,6 +818,13 @@ fn create_draft_with_planner(
                     old["entityVersion"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0))
             };
             return Ok(DraftReply {receipt:value,fresh:false});
+        }
+        if let Some(declared) = command["payload"].get("projectReleaseQualification") {
+            if command["payload"].get("releaseQualification").is_some() {
+                return refuse("ambiguous_release_qualification");
+            }
+            let designation = serde_json::from_value(declared.clone())?;
+            crate::lifecycle::project_release::validate_designation(db, project, &designation)?;
         }
         let result = if command["target"] != project || !command["ownerEpoch"].is_null() {
             receipt(command,"invalid_request",command["target"].as_str().unwrap_or(project),0)

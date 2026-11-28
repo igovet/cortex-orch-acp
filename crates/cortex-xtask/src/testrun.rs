@@ -46,6 +46,21 @@ struct Step {
     needs_modules: bool,
 }
 
+/// Emit a bounded, machine-readable record for the owner verifier.
+fn report_failure(index: usize, stage: &str, code: i32) {
+    let stage = if !stage.is_empty()
+        && stage.len() <= 80
+        && stage
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        stage
+    } else {
+        "[unlabelled]"
+    };
+    eprintln!("\ntest-fast: step={} stage={stage} exit={code}", index + 1);
+}
+
 fn cargo_step(name: &str, packages: &[&str], extra: &[&str]) -> Step {
     let mut argv = vec![
         "cargo".to_string(),
@@ -356,14 +371,16 @@ pub fn run(root: &Path, options: &Options) -> Res<i32> {
             })?;
         Some(home.join("bin/cargo")).filter(|p| p.is_file())
     });
-    for step in &selected {
+    for (index, step) in selected.iter().enumerate() {
         if step.argv[0] == "cargo" && cargo.is_none() {
             eprintln!("Requires cargo for step {}.", step.name);
+            report_failure(index, &step.name, 2);
             return Ok(2);
         }
         if step.argv[0] != "cargo" {
             if which(&step.argv[0]).is_none() {
                 eprintln!("Requires {} for step {}.", step.argv[0], step.name);
+                report_failure(index, &step.name, 2);
                 return Ok(2);
             }
             if step.needs_modules && !root.join(step.dir).join("node_modules").is_dir() {
@@ -371,6 +388,7 @@ pub fn run(root: &Path, options: &Options) -> Res<i32> {
                     "Step {} needs installed dependencies: run `npm ci` in {} first.",
                     step.name, step.dir
                 );
+                report_failure(index, &step.name, 2);
                 return Ok(2);
             }
         }
@@ -413,10 +431,16 @@ pub fn run(root: &Path, options: &Options) -> Res<i32> {
             .env("CORTEX_WORKSPACE_CHANNEL", "dev");
         // Child fixtures use the same caller-selected temporary root as the scratch account.
         command.env_remove("CORTEX_WORKSPACE_RELEASE_AUTHORIZED");
-        if step.name == "cargo" || step.name == "desktop" || step.name == "remote" {
+        if matches!(step.name.as_str(), "cargo" | "desktop" | "remote" | "ui") {
             command.env(
                 "WORKSPACE_TEST_SERVICE_BINARY",
                 target.join("debug/workspace-service"),
+            );
+        }
+        if matches!(step.name.as_str(), "paseo-store-reader" | "paseo-config") {
+            command.env(
+                "CORTEX_PASEO_TOOLS_TEST_BINARY",
+                target.join("debug/cortex-paseo-tools"),
             );
         }
         let code = command
@@ -430,20 +454,7 @@ pub fn run(root: &Path, options: &Options) -> Res<i32> {
             tick.elapsed().as_secs_f64()
         );
         if code != 0 {
-            // Keep this machine-readable record on its own line, even after a
-            // child that did not end its stderr output with a newline.
-            let stage = if !step.name.is_empty()
-                && step.name.len() <= 80
-                && step
-                    .name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            {
-                &step.name
-            } else {
-                "[unlabelled]"
-            };
-            eprintln!("\ntest-fast: step={} stage={stage} exit={code}", index + 1);
+            report_failure(index, &step.name, code);
             failed = true;
         }
     }

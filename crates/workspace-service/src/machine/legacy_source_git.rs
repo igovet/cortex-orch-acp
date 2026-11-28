@@ -109,10 +109,18 @@ fn metadata(root: &Path) -> io::Result<Vec<PathBuf>> {
 }
 struct Scratch(PathBuf);
 impl Scratch {
-    fn new() -> io::Result<Self> {
+    fn new_in(parent: &Path, root: &Path, git_dirs: &[PathBuf]) -> io::Result<Self> {
+        // The outer verifier only grants writes to its TMPDIR, not to /tmp.
+        // Resolve it before passing an absolute path to Git under a different cwd.
+        let parent = parent.canonicalize()?;
+        if parent.starts_with(root.canonicalize()?)
+            || git_dirs.iter().any(|dir| parent.starts_with(dir))
+        {
+            return Err(io::Error::other("scratch_inside_repository"));
+        }
         let id =
             crate::native_effects::identity().map_err(|_| io::Error::other("scratch_identity"))?;
-        let path = Path::new("/tmp").join(format!("cx-git-source-{id}"));
+        let path = parent.join(format!("cx-git-source-{id}"));
         fs::DirBuilder::new().mode(0o700).create(&path)?;
         Ok(Self(path))
     }
@@ -122,8 +130,44 @@ impl Drop for Scratch {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
-/// Hides every private store or Git directory name of the tree from the selection's
-/// view (`EXCLUDED_TOP` at any depth, without looking inside one). A large tree is read
+
+#[cfg(test)]
+#[test]
+fn git_listing_scratch_stays_outside_worktree_and_git_metadata() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let id = crate::native_effects::identity().unwrap();
+    let base = Scratch(std::env::temp_dir().join(format!("cx-git-scratch-test-{id}")));
+    fs::DirBuilder::new().mode(0o700).create(&base.0).unwrap();
+    let root = base.0.join("checkout");
+    let gitdir = base.0.join("linked-metadata");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&gitdir).unwrap();
+    let gitdir = gitdir.canonicalize().unwrap();
+    let alias = base.0.join("metadata-alias");
+    symlink(&gitdir, &alias).unwrap();
+    let git_dirs = [gitdir.clone()];
+    assert!(Scratch::new_in(&root, &root, &git_dirs).is_err());
+    assert!(Scratch::new_in(&alias, &root, &git_dirs).is_err());
+    assert!(fs::read_dir(&root).unwrap().next().is_none());
+    assert!(fs::read_dir(gitdir).unwrap().next().is_none());
+
+    let scratch = Scratch::new_in(&base.0, &root, &git_dirs).unwrap();
+    let path = scratch.0.clone();
+    assert_eq!(path.parent().unwrap(), base.0.canonicalize().unwrap());
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o700);
+    drop(scratch);
+    assert!(!path.exists());
+}
+// The checkout's in-place Git directory is needed by Git itself. It is
+// read-only under Landlock and still pruned from the manifest. A linked
+// worktree's .git pointer can stay hidden: Git uses the resolved GIT_DIR.
+fn hide_excluded_entry(name: &std::ffi::OsStr, kind: fs::FileType, at_root: bool) -> bool {
+    !kind.is_symlink() && !(at_root && kind.is_dir() && name == ".git")
+}
+
+/// Hides private store entries and unrelated Git metadata from the selection
+/// without walking them or the active in-place Git directory. A large tree is read
 /// by several threads and its masks are added in the order the ordered walk adds them
 /// (depth first, each directory in its read order), so the view is the same; when that
 /// walk would stop (an unreadable entry, the entry bound or the deadline) it is the
@@ -132,7 +176,7 @@ impl Drop for Scratch {
 fn mask(root: &Path, remaining: &mut usize, deadline: Instant) -> io::Result<Vec<PathBuf>> {
     let Some(mut found) = mask_parallel(root, *remaining, deadline, MASK_WALKERS) else {
         let mut hidden = Vec::new();
-        mask_ordered(&mut hidden, root, remaining, deadline)?;
+        mask_ordered(&mut hidden, root, remaining, deadline, true)?;
         return Ok(hidden);
     };
     found.sort_by(|a, b| a.0.cmp(&b.0));
@@ -215,10 +259,8 @@ fn mask_parallel(
                                 .iter()
                                 .any(|n| entry.file_name() == *n)
                             {
-                                if kind.is_dir() {
-                                    masks.push((place, entry.path(), true));
-                                } else if !kind.is_symlink() {
-                                    masks.push((place, entry.path(), false));
+                                if hide_excluded_entry(&entry.file_name(), kind, at.is_empty()) {
+                                    masks.push((place, entry.path(), kind.is_dir()));
                                 }
                             } else if kind.is_dir() {
                                 children.push((entry.path(), place));
@@ -249,6 +291,7 @@ fn mask_ordered(
     root: &Path,
     remaining: &mut usize,
     deadline: Instant,
+    at_root: bool,
 ) -> io::Result<()> {
     for entry in fs::read_dir(root)? {
         if *remaining == 0 || Instant::now() >= deadline {
@@ -261,11 +304,11 @@ fn mask_ordered(
             .iter()
             .any(|n| entry.file_name() == *n)
         {
-            if !kind.is_symlink() {
+            if hide_excluded_entry(&entry.file_name(), kind, at_root) {
                 hidden.push(entry.path());
             }
         } else if kind.is_dir() {
-            mask_ordered(hidden, &entry.path(), remaining, deadline)?;
+            mask_ordered(hidden, &entry.path(), remaining, deadline, false)?;
         }
     }
     Ok(())
@@ -283,7 +326,7 @@ pub(super) fn listed(root: &Path) -> Result<(Option<Listed>, Option<&'static str
     let mut fallback = "git_listing_unavailable";
     let mut run = || -> io::Result<Option<Vec<u8>>> {
         directory(root)?;
-        let scratch = Scratch::new()?;
+        let scratch = Scratch::new_in(&std::env::temp_dir(), root, &dirs)?;
         let output = scratch.0.join("stdout");
         let stdout = OpenOptions::new()
             .write(true)

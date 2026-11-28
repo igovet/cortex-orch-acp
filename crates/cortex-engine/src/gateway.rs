@@ -2,7 +2,7 @@
 //! Python oracle: src/cortex_runtime/server.py:167-213,248-345;
 //! src/cortex_runtime/tool_read_api.py:66-96.
 //! Core must revalidate and execute atomically, including receipt/read-evidence policy.
-use crate::{schema, wire, Error, FutureResult, Result};
+use crate::{broker, schema, Error, FutureResult, Result};
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Arc};
 pub struct Credentials {
@@ -58,6 +58,11 @@ pub trait GatewayCore: Send + Sync + 'static {
     fn supports_channel(&self, _channel: &Channel, _name: &str) -> bool {
         true
     }
+    /// A host has to opt in to concurrent delivery for an independent read.
+    /// Authentication, role and schema checks still run for every call.
+    fn independent_read(&self, _name: &str, _arguments: &Value) -> bool {
+        false
+    }
     fn authenticate<'a>(&'a self, credentials: &'a Credentials) -> FutureResult<'a, Channel>;
     /// A call the gateway refused before `execute` (arguments outside the advertised
     /// schema, a tool not offered). A host may count these: a model that repeats such a
@@ -91,13 +96,31 @@ pub fn refusal_hint(code: &str) -> &'static str {
         _ => "This action is refused under the runtime's authority rules; do not retry it unchanged.",
     }
 }
+#[derive(Clone)]
 pub struct Gateway {
     core: Arc<dyn GatewayCore>,
-    credentials: Credentials,
+    credentials: Arc<Credentials>,
+    lane: Arc<tokio::sync::Semaphore>,
 }
 impl Gateway {
     pub fn new(core: Arc<dyn GatewayCore>, credentials: Credentials) -> Self {
-        Self { core, credentials }
+        Self { core, credentials: Arc::new(credentials), lane: broker::request_lane() }
+    }
+    pub(crate) fn independent_read(&self, request: &Value) -> bool {
+        request["params"]["name"].as_str().is_some_and(|name| {
+            self.core.supports(name) && self.core.independent_read(name, &request["params"]["arguments"])
+        })
+    }
+    pub(crate) async fn authorize_read_reply(&self, request: &Value) -> Result<()> {
+        let channel = self.core.authenticate(&self.credentials).await?;
+        let name = request["params"]["name"].as_str().ok_or(Error::Invalid)?;
+        if !self.core.supports_channel(&channel, name)
+            || !schema::catalogue(&channel.role, channel.profile.as_deref(), channel.stage.as_deref())?
+                .iter().any(|tool| tool["name"] == name)
+        {
+            return Err(Error::Forbidden);
+        }
+        Ok(())
     }
     pub async fn handle(&self, request: Value) -> Option<Value> {
         let id = request.get("id").cloned();
@@ -203,17 +226,11 @@ impl Gateway {
             .execute(&self.credentials, &channel, name, args, id)
             .await
     }
-    pub async fn serve<R, W>(&self, read: R, mut write: W) -> Result<()>
+    pub async fn serve<R, W>(&self, read: R, write: W) -> Result<()>
     where
         R: tokio::io::AsyncRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin,
     {
-        let mut read = tokio::io::BufReader::new(read);
-        while let Some(v) = wire::read_frame(&mut read).await? {
-            if let Some(reply) = self.handle(v).await {
-                wire::write_frame(&mut write, &reply).await?
-            }
-        }
-        Ok(())
+        broker::serve_requests(read, write, Arc::new(self.clone()), self.lane.clone(), || Ok(()), |_| {}).await
     }
 }

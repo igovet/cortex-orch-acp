@@ -72,29 +72,22 @@ The final text for a session is built in
    tools when the task is Automatic; an Automatic execution worker gets the
    "Automatic sprint" note about attributable write receipts. A closing
    Claude tool-calls-only rule stays after these and the route text.
-6. **Route text** (`route.instructions`): the route's instruction string (in
-   `native_routes.rs`) plus the owner-language paragraph added in
-   `native_runtime.rs`. The coordinator is told to write what the owner reads in
-   the owner's language, including final-result prose and descriptions of
-   verification limits, and to keep worker-facing text in English. The
-   coordinator-only communication skill reinforces this after plan submission
-   and English tool output: skip the plan recap and keep direct replies,
-   questions and owner-facing report prose in the owner's language. Workers get
-   `user_question_language` and are told to write reports and every other
-   message in English. The runtime resolves Automatic using the original
-   request; it does not translate model text.
+6. **Route text** (`route.instructions`): the route's instruction string from
+   `native_routes.rs`. Worker instructions keep authored communication, briefs,
+   questions and reports in English. The coordinator-only communication skill
+   explains how to write concise owner-facing prose from the evidence.
 
-**Per-turn owner language.** For Claude and Codex, `SessionDriver::prompt_inner`
-(`native_sessions.rs`) repeats the same coordinator paragraph in the text of every
-coordinator turn, not only at session launch: after an owner answer, a worker
-result, review and verification, on recovery/reconciliation, and in active
-steering turns while workers run. The language is the task's recorded effective
-language (`assignment_brief::record_language_tx`), so an answer on a reused engine
-session still carries its own directive. OpenCode already receives the route
-instructions in front of every prompt, so it gets the paragraph exactly once.
-Worker turns, worker briefs and reports get no owner directive and stay English.
-The wording is shared with the launch instructions (`native_instructions.rs`) and
-carries no tool argument contract.
+**Per-turn chat language.** Every native coordinator prompt carries the current
+selection. This includes answer continuations in a reused process, replanning,
+reconciliation, recovery, and live steering. English or Russian is used for
+coordinator-authored chat, questions and choices, result clarifications, final
+results, and verification limits. Automatic uses the original request's
+language. The next prompt picks up setting changes. Exact command arguments,
+paths, identifiers, source quotations, and requested artifact languages are
+preserved. The material shown to the coordinator as evidence can use another
+language. A publication check catches clearly mismatched prose before durable
+submission and leaves quoted evidence and commands intact. It recognizes
+obvious mismatches and cannot certify arbitrary natural-language output.
 
 The Rust host does **not** add an attached-MCP-servers section, a
 worker-capability summary or an environment section to the system text. External

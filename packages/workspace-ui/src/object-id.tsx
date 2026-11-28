@@ -1,7 +1,7 @@
 import { createSignal, onCleanup, Show } from "solid-js";
 import { useWs } from "./ctx";
 import { I } from "./kit";
-import { writeClipboard } from "./message-copy";
+import { selectManualField, writeClipboard } from "./message-copy";
 
 export type ObjectId = { kind: "task" | "sprint" | "project"; id: string };
 
@@ -30,10 +30,10 @@ export function CopyObjectId(props: { object: ObjectId }) {
       <I n={result() === "copied" ? "check" : "copy"} s={14} />
     </button>
     <span aria-live="polite">{result() === "copied" ? ws.t("objectIdCopied") : ""}</span>
-    <Show when={result() === "manual"}><label class="ws-object-id-manual" onFocusOut={() => setResult("idle")}>
+    <Show when={result() === "manual"}><span class="ws-object-id-manual"><label>
       {ws.t("objectIdManual")}
-      <input class="inp mono" ref={field} readonly value={props.object.id} onClick={e => e.currentTarget.select()}
-        onKeyDown={e => { if (e.key === "Escape") { e.stopPropagation(); button?.focus(); } }} />
-    </label></Show>
+      <input class="inp mono" ref={field} readonly value={props.object.id} onMouseDown={e => { if (e.button === 0) { e.preventDefault(); selectManualField(e.currentTarget); } }} onClick={e => selectManualField(e.currentTarget)}
+        onKeyDown={e => { if (e.key === "Escape") { e.stopPropagation(); setResult("idle"); button?.focus(); } }} />
+    </label><button type="button" class="ib" aria-label="Close" onClick={() => { setResult("idle"); button?.focus(); }}><I n="x" s={14} /></button></span></Show>
   </span>;
 }

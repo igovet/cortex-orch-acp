@@ -1,6 +1,6 @@
 import { render } from "solid-js/web";
 import { afterEach, expect, it, vi } from "vitest";
-import { emptySession, emptyWorkspace, LOCAL_MACHINE_ID, type Decision, type Task, type TimelineEntry, type Worker, type WorkspaceState } from "@cortex/workspace-domain";
+import { emptySession, emptyWorkspace, LOCAL_MACHINE_ID, type ResultQaPort, type SideChatEntry, type Decision, type Task, type TimelineEntry, type Worker, type WorkspaceState } from "@cortex/workspace-domain";
 import { Workspace } from "../src";
 import { conversationOf } from "../src/port/history";
 import { editDiff, STEP_PREFIX, viewOfText } from "../src/tool-names";
@@ -27,8 +27,9 @@ function world(entries: TimelineEntry[], patch: Partial<Task> = {}, workers: Wor
   state.repos = [{ projectId: "p", remote: "", tree: ["README.md"], sources: {}, commits: [], branches: [], fetchedAt: null, checkouts: [{ id: "main", projectId: "p", kind: "main", path: "/fixture", branch: "main", files: [], sources: {}, taskId: null, label: null, base: "main", ahead: 0, behind: 0, behindOf: {}, draft: "", updateConflict: null }] }];
   return state;
 }
-async function mount(state: WorkspaceState, path = `/m/${LOCAL_MACHINE_ID}/t/t`) {
+async function mount(state: WorkspaceState, path = `/m/${LOCAL_MACHINE_ID}/t/t`, resultQa?: ResultQaPort) {
   const p = scriptedPort({ capabilities: { everything: true, operations: [] } });
+  p.port.resultQa = resultQa;
   p.port.readFile = async () => ({ text: "# Readme\n", revision: "fixture" });
   history.replaceState(null, "", path);
   const root = document.createElement("div"); document.body.append(root);
@@ -188,12 +189,20 @@ it("keeps the answer line in place when an option is chosen, so the page does no
   expect(css).toMatch(/\.dc-answer > \.mc-effect \{[^}]*white-space: nowrap/);
 });
 
-it("brings the owner's new message into view above the composer even after scrolling up, and nothing from elsewhere moves the reader", async () => {
+it.each(["message", "result question", "request changes"])("brings the owner's %s into view above the composer after scrolling up, and nothing from elsewhere moves the reader", async mode => {
   const observers: (() => void)[] = [];
   vi.stubGlobal("ResizeObserver", class { constructor(cb: () => void) { observers.push(cb); } observe() {} disconnect() {} });
   const entries: TimelineEntry[] = [{ id: "c1", kind: "cortex", text: "The README now has a Usage section." }];
-  const state = world(entries, { status: "review", result: { version: 1, digest: "d", summary: "Done.", checks: [] } as unknown as Task["result"] });
-  const p = await mount(state);
+  const state = mode === "message" ? world(entries) : world(entries, { status: "review", workspaceDigest: "d", result: {
+    kind: "answer", acceptanceAvailable: true, sourceVersion: "17", version: 1, digest: "d", summary: "Done.", checks: [],
+  } as Task["result"] });
+  const answers: SideChatEntry[] = [];
+  const ask = vi.fn<ResultQaPort["ask"]>(async ({ question }) => {
+    const entry: SideChatEntry = { id: "qa", at: 1, state: "done", question, answer: "One section." };
+    answers.push(entry);
+    return { ok: true, entry };
+  });
+  const p = await mount(state, undefined, { ask, history: async () => answers, poll: async () => null });
   const box = document.querySelector<HTMLElement>(".timeline")!;
   let top = 0;
   Object.defineProperties(box, { clientHeight: { get: () => 400 }, scrollHeight: { get: () => 2000 }, scrollTop: { get: () => top, set: (v: number) => { top = v; } } });
@@ -208,11 +217,25 @@ it("brings the owner's new message into view above the composer even after scrol
   p.emit(projection("2", elsewhere)); await settle();
   expect(top).toBe(300);
   expect(document.querySelector(".ws-pill")?.textContent).toBe("1 new");
-  // The owner requests changes from the composer here: the end comes back and following turns on.
-  const field = document.querySelector<HTMLTextAreaElement>('.dock [aria-label="Message"]')!;
-  field.value = "Add one line before the example."; field.dispatchEvent(new Event("input", { bubbles: true })); await settle();
-  document.querySelector<HTMLButtonElement>(".dock .c-send")!.click(); await settle();
-  expect(p.commands.at(-1)!.payload.type).toBe("request_changes");
+  const field = document.querySelector<HTMLTextAreaElement>(".dock textarea")!;
+  field.value = "What changed?"; field.dispatchEvent(new Event("input", { bubbles: true })); await settle();
+  if (mode === "request changes") {
+    [...document.querySelectorAll<HTMLButtonElement>(".dock button")].find(b => b.textContent === "Request changes…")!.click();
+    await settle();
+    expect(p.commands).toHaveLength(0);
+    expect(top).toBe(300);
+    document.querySelector<HTMLButtonElement>('dialog[open] [aria-label="Send and reopen"]')!.click();
+  } else {
+    field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  }
+  await settle();
+  if (mode === "result question") {
+    expect(p.commands).toHaveLength(0);
+    expect(ask).toHaveBeenCalledWith(expect.objectContaining({ taskId: "t", sourceVersion: "17", digest: "d", question: "What changed?" }));
+    expect(document.querySelector(".result-questions")?.textContent).toContain("One section.");
+  } else {
+    expect(p.commands.at(-1)?.payload.type).toBe(mode === "message" ? "send_message" : "request_changes");
+  }
   expect(top).toBe(1600);
   expect(document.querySelector(".ws-pill")).toBeNull();
 });

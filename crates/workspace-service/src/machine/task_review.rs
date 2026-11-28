@@ -1,6 +1,6 @@
 //! Owner acceptance is a private overlay, never a runtime completion or new check receipt.
 use super::{context, git::Git, native::*, settings, task_facts};
-use cortex_core::{OpenMode, Store};
+use cortex_core::{lifecycle::{completion::EvidenceSnapshot, project_release}, OpenMode, Store};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -336,8 +336,9 @@ fn validate(
     task: &str,
     record: &Value,
     p: &Value,
-    native: Option<&str>,
+    observation: Option<&EvidenceSnapshot>,
 ) -> Result<(Value, [u64; 3])> {
+    let native = observation.and_then(|source| source.project_digest.as_deref());
     let execution = db.query_row(
         "SELECT e.execution_id FROM workspace_tasks t
         JOIN workspace_executions e ON e.execution_id=t.execution_id AND e.task_id=t.task_id
@@ -351,6 +352,23 @@ fn validate(
         AND NOT EXISTS(SELECT 1 FROM workspace_starts WHERE execution_id=e.execution_id AND state='unknown')",
         (project, task, root.to_string_lossy().as_ref()), |r| r.get::<_, String>(0))
         .optional().map_err(|e| context::core(e.into()))?.ok_or_else(unavailable)?;
+    let runtime_task: String = db.query_row(
+        "SELECT runtime_task_id FROM workspace_executions WHERE execution_id=?", [&execution], |r| r.get(0),
+    ).map_err(|e| context::core(e.into()))?;
+    cortex_core::lifecycle::release_qualification::require(db, &runtime_task, native).map_err(|error| {
+        if error.code() == "release_qualification_required" {
+            refuse("release_qualification_required", "Run the local release qualification from the current checkout before accepting this release.")
+        } else {
+            context::core(error)
+        }
+    })?;
+    project_release::require(db, &runtime_task, observation.unwrap_or(&EvidenceSnapshot::default())).map_err(|error| {
+        if error.code() == "release_qualification_required" {
+            refuse("release_qualification_required", "Verify all required CI checks for this exact clean commit before accepting this release.")
+        } else {
+            context::core(error)
+        }
+    })?;
     let (actions, work, warnings, counts) = task_facts::result_evidence_db(
         db,
         store,
@@ -491,6 +509,21 @@ fn automatic_finish_consent(product: &Value, task: &str, p: &Value) -> Result<Op
     Ok(Some(json!({"sprintId": sprint_id, "targetBranch": target})))
 }
 
+async fn observe_acceptance(
+    path: &Path, builtin_release: bool, ci_policy: Option<&project_release::PolicyDefinition>,
+) -> cortex_core::CoreResult<EvidenceSnapshot> {
+    if let Some(policy) = ci_policy {
+        crate::project_release_owner::validate_source_policy(path, policy).await?;
+        return crate::project_release_owner::clean_snapshot(path, &policy.reference).await.map(|(_, snapshot)| snapshot);
+    }
+    let digest = if builtin_release {
+        crate::native_effects::observe_result_checkout(path.to_owned()).await?.0
+    } else {
+        crate::native_effects::observe_digest(path.to_owned()).await?
+    };
+    Ok(EvidenceSnapshot { project_digest: Some(digest), ..Default::default() })
+}
+
 async fn accept_inner(
     root: &Path,
     project: &str,
@@ -511,14 +544,28 @@ async fn accept_inner(
     let checkout = context::owned_checkout(root, project, task)?;
     if let Some(w) = &checkout { context::set_worktree(&mut record, w); }
     let source_root = checkout.as_ref().map_or(root, |w| w.path.as_path());
+    let (release_task, ci_policy) = store.read(|db| {
+        let runtime_task: Option<String> = db.query_row(
+            "SELECT e.runtime_task_id FROM workspace_tasks w JOIN workspace_executions e ON w.execution_id=e.execution_id
+             WHERE w.project_id=? AND w.task_id=?", (project,task), |row| row.get(0),
+        ).optional()?;
+        match runtime_task {
+            Some(task) => {
+                let ci = project_release::policy_for(db, &task)?;
+                let builtin = cortex_core::lifecycle::release_qualification::policy_for(db, &task)?.is_some();
+                Ok((builtin.then_some(task), ci))
+            }
+            None => Ok((None, None)),
+        }
+    }).map_err(context::core)?;
     // Native verification keeps its full-checkout identity. In the project folder,
     // also retain an exact content witness for ordinary Commit when available.
-    let initial = crate::native_effects::observe_digest(source_root.to_owned()).await;
+    let initial = observe_acceptance(source_root, release_task.is_some(), ci_policy.as_ref()).await;
     // Preserve result/version refusal order before resolving the checkout.
     let preflight = store
         .read(|db| {
             Ok(validate(
-                db, &store, root, project, task, &record, p, initial.as_deref().ok(),
+                db, &store, root, project, task, &record, p, initial.as_ref().ok(),
             ))
         })
         .map_err(context::core)?;
@@ -565,13 +612,42 @@ async fn accept_inner(
     } else {
         None
     };
-    let native = match &source {
-        Some(source) => Ok(source.digest.clone()),
-        None => crate::native_effects::observe_digest(path).await,
+    let native = if release_task.is_some() || ci_policy.is_some() {
+        observe_acceptance(&path, release_task.is_some(), ci_policy.as_ref()).await
+    } else {
+        match &source {
+            Some(source) => Ok(EvidenceSnapshot { project_digest: Some(source.digest.clone()), ..Default::default() }),
+            None => observe_acceptance(&path, false, None).await,
+        }
     };
+    let source_digest = native.as_ref().ok().and_then(|source| source.project_digest.as_deref());
+    let release_archive = if let Some(runtime_task) = &release_task {
+        let archive = store.read(|db| cortex_core::lifecycle::release_qualification::archive(
+            db, runtime_task, source_digest,
+        )).map_err(context::core)?;
+        if let Some((archive, sha)) = &archive {
+            let (state, path, sha) = (state.to_owned(), archive.clone(), sha.clone());
+            let observed = tokio::task::spawn_blocking(move ||
+                crate::native_runtime::release_qualification::hash_archive(&state, path, &sha)).await;
+            if !matches!(observed, Ok(Ok(_))) {
+                return Err(refuse("release_qualified_archive_unavailable",
+                    "The retained release archive changed or cannot be verified. Run release qualification again."));
+            }
+        }
+        archive
+    } else { None };
     let accepted: Result<Value> = store.write(|db| Ok((|| {
         // Start/owner replacement cannot race evidence validation and overlay replacement.
-        let (actions, counts) = validate(db, &store, root, project, task, &record, p, native.as_deref().ok())?;
+        let (actions, counts) = validate(db, &store, root, project, task, &record, p, native.as_ref().ok())?;
+        if let Some(runtime_task) = &release_task {
+            let current = cortex_core::lifecycle::release_qualification::archive(
+                db, runtime_task, source_digest,
+            ).map_err(context::core)?;
+            if current.is_none() || current != release_archive {
+                return Err(refuse("release_qualification_required",
+                    "The current release qualification changed. Refresh the release evidence before accepting."));
+            }
+        }
         let record = &mut product["tasks"][task];
         record["acceptedRevision"] = json!(observed);
         record["status"] = json!("ready_to_merge");
@@ -783,6 +859,181 @@ mod native_acceptance_tests {
         std::fs::create_dir(&state).unwrap();
         state
     }
+    struct OfflineRoute;
+    impl crate::native_runtime::NativeRoutes for OfflineRoute {
+        fn route(
+            &self,
+            root: &Path,
+            _: &str,
+        ) -> cortex_core::CoreResult<crate::native_sessions::SessionRoute> {
+            use cortex_engine::environment::{EngineKind, LaunchSpec};
+            // Exercise service admission with a local process that cannot call a provider.
+            Ok(crate::native_sessions::SessionRoute {
+                launch: LaunchSpec {
+                    engine: EngineKind::Codex,
+                    executable: "/usr/bin/false".into(),
+                    args: vec![],
+                    cwd: root.into(),
+                    native_home: root.into(),
+                    credential_directory: root.into(),
+                    base_environment: Default::default(),
+                    codex_launcher: None,
+                    confinement: None,
+                },
+                relay: "/usr/bin/false".into(),
+                broker_parent: context::key(root).unwrap().directory(),
+                connection: "fixture".into(),
+                connection_limit: 1,
+                model: "fixture".into(),
+                parameters: Default::default(),
+                instructions: "Offline admission fixture.".into(),
+                deadline: std::time::Duration::from_secs(2),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn registered_linked_worktree_draft_start_review_and_accept_stay_in_the_bound_checkout() {
+        use crate::{Config, LaunchSpec, Service};
+        use std::{fs, os::unix::fs::DirBuilderExt, time::Duration};
+
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let base = std::env::temp_dir().join(format!("cw-linked-{}", crate::identity().unwrap()));
+        fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
+        let _cleanup = Cleanup(base.clone());
+        let main = base.join("main");
+        let linked = base.join("linked");
+        let unrelated = base.join("unrelated");
+        fs::create_dir(&main).unwrap();
+        fs::create_dir(&unrelated).unwrap();
+        git_fixture(&main, &["init", "-qb", "main"]);
+        git_fixture(&main, &["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+            "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+            "commit", "-qm", "Main", "--allow-empty"]);
+        git_fixture(&main, &["worktree", "add", "-qb", "linked", linked.to_str().unwrap()]);
+        fs::write(main.join("main-only"), "not in the selected checkout").unwrap();
+        fs::write(linked.join("linked-only"), "only in the registered checkout").unwrap();
+
+        let state = base.join("state");
+        let service = Service::bind_native(
+            Config {
+                allowed_root: base.clone(),
+                state_dir: state.clone(),
+                runtime_dir: base.join("run"),
+                launch: LaunchSpec::bare(),
+                request_timeout: Duration::from_secs(10),
+                shutdown_timeout: Duration::from_millis(100),
+                event_capacity: 32,
+            },
+            Arc::new(OfflineRoute),
+        ).await.unwrap();
+        let registration = service.register(&linked, "Linked project").await.unwrap();
+        let project = registration["projectId"].as_str().unwrap();
+        let unrelated_registration = service.register(&unrelated, "Unrelated project").await.unwrap();
+        let foreign_id = unrelated_registration["projectId"].as_str().unwrap();
+        service.activate(project).await.unwrap();
+        let runtime = service.state.lock().await.native.get(project).unwrap().clone();
+        runtime.followers.store(false, std::sync::atomic::Ordering::Relaxed);
+        let machine = |op, params| service.machine(
+            serde_json::from_value(json!({"op":op,"projectId":project,"params":params})).unwrap(),
+        );
+        let update = machine("machine.update", json!({"patch":{"worktreeRoot":base.join("trees")}}))
+            .await.unwrap();
+        assert_eq!(update["ok"], true, "{update}");
+
+        let command = |id: &str, key: &str, operation: &str, target: &str, version: &str, payload: Value| {
+            json!({"protocol":{"major":1,"minor":8},"requestId":key,"projectId":id,
+                "actorId":actor(),"operation":operation,"target":target,"expectedVersion":version,
+                "ownerEpoch":null,"payload":payload})
+        };
+        let linked_store = context::open(&linked, OpenMode::RuntimeValidate).unwrap().unwrap();
+        let main_store = context::open(&main, OpenMode::RuntimeValidate).unwrap().unwrap();
+        assert_eq!(linked_store.key().database(), main_store.key().database());
+        assert_eq!(super::super::git::repo_lock(&main), super::super::git::repo_lock(&linked));
+        let foreign_create = command(foreign_id,"foreign","tasks.create",foreign_id,"0",
+            json!({"description":"Must not use an unrelated root"}));
+        linked_store.write(|db| {
+            db.execute("INSERT INTO workspace_projects VALUES (?,?,?,'now',1)",
+                (foreign_id, unrelated.to_str(), actor()))?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(workspace::create_draft(&linked_store, foreign_id, &actor(), &foreign_create)
+            .err().expect("unrelated path was admitted").code(), "unauthorized");
+
+        for (kind, key) in [("main", "direct"), ("worktree", "managed")] {
+            let create = command(project, &format!("create-{key}"), "tasks.create", project, "0",
+                json!({"description":"Review a finished answer","checkout":{"kind":kind}}));
+            assert_eq!(workspace::create_draft(&main_store, project, &actor(), &create)
+                .err().expect("sibling path was admitted").code(), "unauthorized");
+            let created = service.workspace(create).await.unwrap();
+            assert_eq!(created["outcome"], "recorded", "{created}");
+            let draft = created["target"].as_str().unwrap();
+            let start = command(project, &format!("start-{key}"), "tasks.start", draft,
+                created["entityVersion"].as_str().unwrap(), json!({}));
+            assert_eq!(workspace::start_native(&main_store, project, &actor(), &start)
+                .unwrap_err().code(), "unauthorized");
+            let started = service.workspace(start).await.unwrap();
+            assert_eq!(started["outcome"], "recorded", "{started}");
+            let execution = started["target"].as_str().unwrap();
+            let (task, checkout) = linked_store.read(|db| {
+                let binding = workspace::control::binding(db, linked.to_str().unwrap(), project,
+                    &actor(), execution)?;
+                let checkout = workspace::worktrees::resolve_on(
+                    db, linked_store.key(), &binding.task, &binding.owner)?;
+                assert!(workspace::worktrees::resolve_on(
+                    db, main_store.key(), &binding.task, &binding.owner).is_err());
+                Ok((binding.task, checkout.path().to_owned()))
+            }).unwrap();
+            assert_ne!(checkout, main);
+            if kind == "main" {
+                assert_eq!(checkout, linked);
+            } else {
+                assert_ne!(checkout, linked);
+                assert!(checkout.join(".git").is_file());
+                fs::write(checkout.join("managed-only"), "only in the managed checkout").unwrap();
+            }
+
+            // Supply an informational completion, not a paid agent run. Review
+            // presentation, version binding, source observation and Accept are real.
+            runtime.settle_task(&task).await.unwrap();
+            linked_store.write(|db| {
+                db.execute("UPDATE runtime_tasks SET state='COMPLETED',blocker=NULL,synthesis='Fixture answer.' WHERE task_id=?",
+                    [&task])?;
+                lifecycle::event_tx(db, &task, "ANSWER_SUBMITTED", json!({"text":"Fixture answer."}))?;
+                Ok(())
+            }).unwrap();
+            let board = service.native_query(json!({
+                "protocol":{"major":2,"mapping":2}, "requestId":"board", "projectId":project,
+                "operation":"tasks.board", "payload":{"id":project}
+            })).await.unwrap();
+            let items = board["data"]["value"]["items"].as_array().unwrap();
+            assert!(items.iter().any(|item| item["taskId"] == draft && item["phase"] == "result"), "{board}");
+            let facts = machine("product.facts", json!({"taskIds":[draft]})).await.unwrap();
+            assert_eq!(facts["ok"], true, "{facts}");
+            let card = &facts["result"]["product"]["tasks"][draft];
+            assert_eq!(card["reviewActions"]["accept"], true, "{card}");
+            let reply = machine("product.task", json!({"action":"accept","taskId":draft,
+                "version":card["result"]["sourceVersion"], "digest":card["result"]["digest"]}))
+                .await.unwrap();
+            assert_eq!(reply["ok"], true, "{reply}");
+            let product = super::super::native::product(&state, project).unwrap();
+            let accepted = &product["tasks"][draft];
+            assert_eq!(accepted["status"], "ready_to_merge", "{accepted}");
+            assert_eq!(accepted["acceptance"]["digest"], card["result"]["digest"]);
+            assert_eq!(accepted["acceptedRevision"], super::super::legacy_source::capture_for_acceptance(&checkout).unwrap());
+            assert_ne!(accepted["acceptedRevision"], super::super::legacy_source::capture_for_acceptance(&main).unwrap());
+            assert!(fs::read_to_string(main.join("main-only")).is_ok());
+        }
+        service.stop().await.unwrap();
+        drop(runtime);
+        drop(service);
+    }
+
     #[tokio::test]
     async fn automatic_acceptance_binds_the_result_and_follows_the_current_mode() {
         // (mode while the task ran and finished, mode when the result is settled)
@@ -1667,6 +1918,176 @@ mod native_acceptance_tests {
             .unwrap();
         facts["product"]["tasks"][draft].clone()
     }
+    #[tokio::test]
+    async fn local_release_run_refuses_ordinary_work_and_records_unobservable_inputs() {
+        let base = std::env::temp_dir().join(format!("release-qualification-owner-{}", crate::identity().unwrap()));
+        let root = base.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let service = crate::Service::bind_native(crate::Config {
+            allowed_root: base.clone(),
+            state_dir: base.join("state"),
+            runtime_dir: base.join("run"),
+            launch: crate::LaunchSpec::bare(),
+            request_timeout: std::time::Duration::from_secs(10),
+            shutdown_timeout: std::time::Duration::from_millis(150),
+            event_capacity: 32,
+        }, Arc::new(UnqualifiedRoutes)).await.unwrap();
+        let project = service.register(&root, "Release fixtures").await.unwrap()["projectId"].as_str().unwrap().to_owned();
+        service.activate(&project).await.unwrap();
+        let runtime = service.state.lock().await.native[&project].clone();
+        runtime.followers.store(false, std::sync::atomic::Ordering::Relaxed);
+        let project_key = project.clone();
+        let drafts = runtime.host.executor.publication(move |store| {
+            let mut drafts = Vec::new();
+            for release in [false, true] {
+                let mut payload = json!({"description":"Disposable release qualification fixture","checkout":{"kind":"main"}});
+                if release {
+                    payload["releaseQualification"] = json!({"profile":"cortex_desktop_deb_v1","channel":"dev"});
+                }
+                let draft = workspace::create_draft(store, &project_key, &actor(), &json!({
+                    "protocol":{"major":1,"minor":8},"requestId":format!("create-{release}"),"projectId":project_key,
+                    "actorId":actor(),"operation":"tasks.create","target":project_key,"expectedVersion":"0",
+                    "ownerEpoch":null,"payload":payload,
+                }))?.receipt;
+                let started = workspace::start_native(store, &project_key, &actor(), &json!({
+                    "protocol":{"major":1,"minor":8},"requestId":format!("start-{release}"),"projectId":project_key,
+                    "actorId":actor(),"operation":"tasks.start","target":draft["target"],
+                    "expectedVersion":draft["entityVersion"],"ownerEpoch":null,"payload":{},
+                }))?;
+                let task = started["task"].as_str().unwrap();
+                store.write(|db| {
+                    db.execute("UPDATE runtime_tasks SET state='RECONCILING',revision=1 WHERE task_id=?", [task])?;
+                    Ok(())
+                })?;
+                drafts.push(draft["target"].clone());
+            }
+            Ok(drafts)
+        }).unwrap().await.unwrap().unwrap();
+        let facts = |op: &str| json!({"op":op,"projectId":project,"params":{"taskIds":drafts}});
+        let board = service.machine(serde_json::from_value(facts("product.board")).unwrap()).await.unwrap();
+        let active = service.machine(serde_json::from_value(facts("product.facts")).unwrap()).await.unwrap();
+        let ordinary = drafts[0].as_str().unwrap();
+        let designated = drafts[1].as_str().unwrap();
+        let rows = &active["result"]["product"]["tasks"];
+        assert!(rows[ordinary].is_object() && rows[ordinary].get("releaseQualification").is_none());
+        let qualification = &rows[designated]["releaseQualification"];
+        assert_eq!(qualification["state"], "pending", "{qualification}");
+        assert_eq!(qualification["gates"].as_array().unwrap().len(), 6);
+        assert_eq!(qualification, &board["result"]["tasks"][designated]["releaseQualification"]);
+        let source = crate::native_effects::observe_digest(root.clone()).await.unwrap();
+        let unavailable = json!({"path":base.join("missing-input"),"sha256":"b".repeat(64)});
+        let request = |draft: &Value, key: &str| json!({"projectId":project,"taskId":draft,"requestId":key,
+            "run":{"sourceDigest":source,"channel":"dev","runner":unavailable,"fakePeer":unavailable,"priorArchive":unavailable}});
+        let method = "releaseQualification.run";
+        assert_eq!(service.dispatch(method, request(&drafts[0], "ordinary")).await.unwrap_err().to_string(),
+            "release_qualification_not_available");
+        let reply = service.dispatch(method, request(&drafts[1], "release")).await.unwrap();
+        assert_eq!(reply["diagnostic"], "release_input_identity_invalid", "{reply}");
+        assert_eq!(reply["releaseQualification"]["state"], "blocked", "{reply}");
+        assert!(reply["archivePath"].is_null());
+        assert_eq!(service.dispatch(method, request(&drafts[1], "release")).await.unwrap_err().to_string(),
+            "release_qualification_request_replayed");
+        service.stop().await.unwrap();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn owner_acceptance_requires_the_release_observation_even_with_ordinary_passes() {
+        use cortex_core::lifecycle::release_qualification::{
+            self as gate, Channel, GateOutcome, Observation, Policy, Profile,
+        };
+        let (root, runtime, draft) = completed().await;
+        let policy = Policy { profile: Profile::CortexDesktopDebV1, channel: Channel::Dev };
+        let task_key = draft.clone();
+        runtime.host.executor.publication(move |store| {
+            store.write(|db| {
+                let task: String = db.query_row(
+                    "SELECT runtime_task_id FROM workspace_executions WHERE task_id=?", [&task_key], |r| r.get(0),
+                )?;
+                gate::bind_tx(db, &task, policy)
+            })
+        }).unwrap().await.unwrap().unwrap();
+
+        let state = root.join(".cortex-dev/release-acceptance-state");
+        std::fs::create_dir(&state).unwrap();
+        let mut product = json!({"tasks":{},"sprints":[]});
+        product["tasks"][&draft] = json!({"checkout":{"kind":"main"}});
+        let params = |task: &Value| json!({"action":"accept","taskId":draft,"digest":task["result"]["digest"],
+            "version":task["result"]["sourceVersion"],"acknowledgeOpenChecks":false});
+        let blocked = presented(&runtime, &draft).await;
+        let before = product.clone();
+        let refusal = accept(&root, "project", &draft, &state, &mut product, &params(&blocked), &mut Git::new())
+            .await.err().expect("a completed task with ordinary passing verification cannot bypass release qualification");
+        assert_eq!(refusal.code, "release_qualification_required", "{}", refusal.message);
+        assert_eq!(product, before);
+
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let archive_dir = state.join("release-qualifications").join("fixture-run");
+        crate::local::private_tree(&archive_dir).unwrap();
+        let archive = archive_dir.canonicalize().unwrap().join("candidate.deb");
+        let fixture_package = b"disposable qualification evidence fixture";
+        std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600)
+            .open(&archive).unwrap().write_all(fixture_package).unwrap();
+        let archive_sha = format!("{:x}", Sha256::digest(fixture_package));
+        let observed_archive = archive.clone();
+        let digest = crate::native_effects::observe_digest(root.clone()).await.unwrap();
+        let task_key = draft.clone();
+        runtime.host.executor.publication(move |store| {
+            store.write(|db| {
+                let (task, owner, epoch): (String, String, i64) = db.query_row(
+                    "SELECT e.runtime_task_id,o.owner_ref,o.epoch FROM workspace_executions e
+                     JOIN task_owners o ON o.task_id=e.runtime_task_id WHERE e.task_id=?",
+                    [&task_key], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+                )?;
+                let owner = cortex_core::ownership::OwnerEpoch { owner, epoch };
+                // The pre-existing normal-completion fixture starts at revision
+                // zero; rebind its normal verification before minting a release intent.
+                db.execute("UPDATE runtime_tasks SET state='RECONCILING',revision=1 WHERE task_id=?", [&task])?;
+                db.execute("UPDATE runtime_nodes SET revision=1 WHERE task_id=?", [&task])?;
+                db.execute("UPDATE runtime_events SET payload_json=json_set(payload_json,'$.revision',1)
+                    WHERE task_id=? AND type='VERIFICATION_PASSED'", [&task])?;
+                db.execute("UPDATE runtime_events SET payload_json=json_set(payload_json,'$.receipt.revision',1)
+                    WHERE task_id=? AND type='NATIVE_COMMAND_FINISHED'", [&task])?;
+                let intent = gate::begin_tx(db, &task, &owner, policy, digest.clone(), "owner-qualified-fixture")?;
+                gate::record_tx(db, &task, &owner, intent, Observation {
+                    source_digest:digest,
+                    archive_sha256:Some(archive_sha),
+                    source_archive_bound:true,
+                    archive_path:Some(archive),
+                    runner_sha256:"d".repeat(64), prior_sha256:"e".repeat(64), fake_peer_sha256:"f".repeat(64),
+                    installed_cases:["x11-clean","x11-upgrade","wayland-clean","wayland-upgrade"].map(String::from).into(),
+                    gate_diagnostics: Default::default(),
+                    gates:["package_stamp","generated_contracts","pinned_dependencies","no_paid_suite","archive_build","installed_desktop"]
+                        .into_iter().map(|name| (name.to_owned(), GateOutcome::Passed)).collect(),
+                })?;
+                db.execute("UPDATE runtime_tasks SET state='COMPLETED' WHERE task_id=?", [&task])?;
+                Ok(())
+            })
+        }).unwrap().await.unwrap().unwrap();
+        let qualified = presented(&runtime, &draft).await;
+        let renamed = observed_archive.with_file_name("wrong-name.deb");
+        std::fs::rename(&observed_archive, &renamed).unwrap();
+        for replaced in [false, true] {
+            if replaced {
+                std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600)
+                    .open(&observed_archive).unwrap().write_all(b"replacement bytes").unwrap();
+            }
+            let refusal = accept(&root, "project", &draft, &state, &mut product, &params(&qualified), &mut Git::new())
+                .await.err().expect("invalid retained archive must block acceptance");
+            assert_eq!(refusal.code, "release_qualified_archive_unavailable");
+            assert_eq!(product, before);
+        }
+        std::fs::rename(&renamed, &observed_archive).unwrap();
+        let accepted = accept(&root, "project", &draft, &state, &mut product, &params(&qualified), &mut Git::new())
+            .await.unwrap_or_else(|error| panic!("{}: {}", error.code, error.message));
+        assert_eq!(accepted["done"], true);
+        assert_eq!(product["tasks"][&draft]["acceptance"]["digest"], qualified["result"]["digest"]);
+        runtime.shutdown().await;
+    }
+
     #[tokio::test]
     async fn finished_native_result_is_presented_acceptable_and_accept_records_it() {
         let (root, runtime, draft) = completed().await;

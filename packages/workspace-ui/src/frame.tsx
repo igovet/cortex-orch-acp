@@ -16,7 +16,7 @@ import { SIDEBAR_DEFAULT, SIDEBAR_MAX, SIDEBAR_MIN } from "./prefs";
 import { APP_SECTIONS, MACHINE_SECTIONS, ORCHESTRATION_LABELS, ORCHESTRATION_SECTIONS, orchestrationSection, type OrchestrationSection, type Route, type SettingsSection } from "./router";
 import { defaultCheckout, repoOf, unavailableCheckout } from "./review-model";
 import { asOf, awaitsOwner, humanStatus, checkCounts, clock, dayClock, engineLimits, limitsText, newestObserved, homeView, inboxItems, planningNeedsOwner, projectsOn, rowIcon, sameBranch, sideRows, sideWord, sprintModeLabel, sprintRoute, sprintTitle, sprintView, activeProject, type EngineLimit, type LimitWindow, type ProjectSummary, type SideRow, type TaskView } from "./selectors";
-import { workerState } from "./session-model";
+import { workerLabel, workerState } from "./session-model";
 import { same } from "./stable";
 import { SprintActions, SprintCrumb } from "./sprint";
 import { BranchChip, TaskActions, TaskInspector, TaskTitle, taskTitle, taskWhyId } from "./task-chrome";
@@ -108,7 +108,7 @@ export function WindowControls() {
   </div>}</Show>;
 }
 
-export function TitleBar() {
+export function TitleBar(props: { drawerOpen?: boolean }) {
   const ws = useWs();
   const ctx = useRouteContext();
   const route = () => ws.router.route();
@@ -118,8 +118,8 @@ export function TitleBar() {
   };
   const areaName = () => { const r = route(); return r.name !== "project" ? null : r.view === "code" ? "Code" : r.view === "git" || r.view === "worktrees" ? "Git" : null; };
   const connection = () => ws.machine().connection === "connected" ? { text: "Connected", tone: "st-ok" } : { text: "Offline", tone: "st-idle" };
-  return <header ref={revealCutIn} class="titlebar" {...bandHandlers(ws.chrome)}>
-    <button data-tooltip="Sidebar · Ctrl+B" class="ib panel-t tb-toggle" aria-label="Sidebar" aria-pressed={ws.panels.sidebarShown()} onClick={() => ws.panels.toggleSidebar()}><I n="panel-left" /></button>
+  return <header ref={revealCutIn} class="titlebar" inert={props.drawerOpen === true} {...bandHandlers(ws.chrome)}>
+    <button data-tooltip="Sidebar · Ctrl+B" class="ib panel-t tb-toggle" aria-label="Sidebar" aria-pressed={props.drawerOpen === undefined ? ws.panels.sidebarShown() : undefined} aria-expanded={props.drawerOpen} onClick={() => ws.panels.toggleSidebar()}><I n="panel-left" /></button>
     <div class="tb-side">
       <button class="machine" popovertarget="m-machine">
         <I n={ws.machine().kind === "local" ? "laptop" : "server"} /><span class="trunc">{ws.machine().name}</span>
@@ -499,7 +499,7 @@ export function TaskPanel(props: { view: TaskView; heading: string }) {
     <Show when={props.view.workers.length > 0}>
       <div class="ins-sec">
         <div class="ins-h"><span>Workers</span><span>{props.view.running} of {props.view.workers.length} running</span></div>
-        <For each={props.view.workers}>{w => <div class="wins"><I n={workerState(w).icon} s={14} class="faint" /><span class="trunc">{w.role}</span><span class="st st-idle">{workerState(w).label}</span></div>}</For>
+        <For each={props.view.workers}>{w => <div class="wins"><I n={workerState(w).icon} s={14} class="faint" /><span class="trunc">{workerLabel(w)}</span><span class="st st-idle">{workerState(w).label}</span></div>}</For>
       </div>
     </Show>
     <Show when={task().result}>
@@ -682,17 +682,18 @@ export function FrameMenus() {
 /** Pages the drawer opens from. Anywhere else the band offers Back, when there is somewhere to go back to. */
 const PHONE_TOP = new Set<Route["name"]>(["root", "home", "board", "inbox", "archive", "settings", "notfound"]);
 /**
- * The phone's title band: the menu or Back, the page's title, and its one primary action. No tabs, window controls or drag
+ * The phone's title band: the menu, Back when available, the page's title, and its primary action. No tabs, window controls or drag
  * region; everything else a desktop band holds is in the drawer or the page itself.
  */
-export function PhoneBar(props: { title: string; openDrawer: () => void }) {
+export function PhoneBar(props: { title: string; drawerOpen: boolean; openDrawer: () => void }) {
   const ws = useWs();
   const ctx = useRouteContext();
   const route = () => ws.router.route();
   const back = () => !PHONE_TOP.has(route().name) && ws.router.canBack();
   const area = () => { const r = route(); return r.name === "project" && ["code", "git", "worktrees"].includes(r.view ?? ""); };
-  return <header class="titlebar ws-phonebar">
-    <Show when={back()} fallback={<button class="ib" aria-label="Menu" onClick={() => props.openDrawer()}><I n="panel-left" /></button>}>
+  return <header class="titlebar ws-phonebar" inert={props.drawerOpen}>
+    <button class="ib" aria-label="Menu" aria-expanded={props.drawerOpen} onClick={() => props.openDrawer()}><I n="panel-left" /></button>
+    <Show when={back()}>
       <button class="ib" aria-label="Back" onClick={() => ws.router.back()}><I n="arrow-left" /></button>
     </Show>
     <span class="ws-phonebar-t trunc">{props.title}</span>

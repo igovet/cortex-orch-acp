@@ -114,6 +114,30 @@ pub(super) fn capsule(store: &Store, i: &Identity, args: &Value) -> CoreResult<V
     defer_keeping_outcomes(store, i, value)
 }
 
+pub(super) fn review_coverage(
+    db: &rusqlite::Connection, i: &Identity, root: &std::path::Path,
+) -> CoreResult<Value> {
+    if i.role != "worker" || i.stage.as_deref() != Some("review") {
+        return Err(CoreError::Refused("tool_refused"));
+    }
+    let assignment = i.assignment.as_deref().ok_or(CoreError::Refused("review_assignment_not_active"))?;
+    if crate::native_project::identity_root(db, i)? != root {
+        return Err(CoreError::Refused("worktree_binding_invalid"));
+    }
+    let allowed = |path: &str| {
+        crate::native_project::safe(path).is_ok()
+            && path != "."
+            && !crate::native_engine_policy::project_private(std::path::Path::new(path))
+            && !path.split('/').any(crate::native_engine_policy::credential_file)
+            && !crate::native_engine_policy::live_store_file(&root.join(path))
+    };
+    let mut budget = 32 * 1024 * 1024;
+    cortex_core::lifecycle::completion::review_coverage_status_tx(
+        db, &i.task, assignment, allowed,
+        |path| crate::native_project::review_file_version(root, path, &mut budget),
+    )
+}
+
 const PROGRAM_MISSING: &str = "The check program is unavailable in its execution environment. Install the required tool in an isolated project-private tools directory (for example .venv), without sudo or system changes, or choose another executable check. Probe again before depending on it. If neither is possible, ask the owner now through ask_question (workers) or user_question_request (coordinator); do not defer the decision until the result.";
 
 /// Availability only, through the same probe that plan and verification
@@ -160,7 +184,7 @@ pub(super) fn sprint_read(
         crate::native_documents::authenticate(store, credential, identity)?;
         return crate::native_commands::defer_json(store, identity, value);
     }
-    let root = store.key().root();
+    let root = store.key().checkout_root();
     let scope = store
         .read(|db| Scope::load(db, state, root, &identity.task))?
         .ok_or(CoreError::Refused("sprint_membership_required"))?;

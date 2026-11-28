@@ -2,7 +2,8 @@ import { createContext, createEffect, createMemo, createSignal, onCleanup, onMou
 import { Portal } from "solid-js/web";
 import { WsContext, type Ws } from "./ctx";
 import { keepInside, place, placeFocus, Pop } from "./kit";
-import { writeClipboard } from "./message-copy";
+import { selectManualField, writeClipboard } from "./message-copy";
+import { suppressSelectionClick } from "./link-selection";
 import { checkoutFiles, repoOf, taskCheckout } from "./review-model";
 
 export type ResultTarget = { kind: "url"; url: string } | { kind: "file"; path: string; line?: number; column?: number };
@@ -54,7 +55,18 @@ function PathPopover(props: { trigger: HTMLAnchorElement; info: PathInfo; open?:
   let copyButton!: HTMLButtonElement;
   const [status, setStatus] = createSignal("");
   const [opening, setOpening] = createSignal(false);
-  const copy = async () => setStatus(await writeClipboard(props.info.path) ? "Path copied." : "Could not copy the path. Select and copy it above.");
+  const [manualPath, setManualPath] = createSignal<string | null>(null);
+  let manualField: HTMLTextAreaElement | undefined;
+  let attempt = 0;
+  onCleanup(() => { attempt++; });
+  const copy = async () => {
+    const id = ++attempt, path = props.info.path;
+    const copied = await writeClipboard(path);
+    if (id !== attempt || path !== props.info.path) return;
+    setManualPath(copied ? null : path);
+    setStatus(copied ? "Path copied." : "Could not copy the path. Select and copy it above.");
+    if (!copied) { manualField?.focus({ preventScroll: true }); manualField?.select(); }
+  };
   const open = async () => {
     if (!props.open || opening()) return;
     setOpening(true);
@@ -90,7 +102,9 @@ function PathPopover(props: { trigger: HTMLAnchorElement; info: PathInfo; open?:
   });
   return <Portal><Pop id={`${props.trigger.id}-details`} class="ws-path-pop" role="dialog" label="File path" ref={el => { panel = el; }}>
     <div onKeyDown={e => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); props.close(); } }}>
-      <div class="mono ws-path-value">{props.info.path}</div>
+      <Show when={manualPath() === props.info.path} fallback={<div class="mono ws-path-value">{props.info.path}</div>}>
+        <textarea class="inp mono" ref={manualField} aria-label="File path" readonly value={props.info.path} onMouseDown={e => { if (e.button === 0) { e.preventDefault(); selectManualField(e.currentTarget); } }} onClick={e => selectManualField(e.currentTarget)} />
+      </Show>
       <Show when={props.info.notice}><div class="muted" aria-live="polite">{props.info.notice}</div></Show>
       <div class="ws-path-actions">
         <button ref={el => { copyButton = el; }} class="btn btn-sm" type="button" onClick={() => void copy()}>Copy path</button>
@@ -257,7 +271,7 @@ export function ResultLink(props: { href: string; reference?: FileReference; cla
   return <Show when={present()} fallback={props.children}><a id={linkId} ref={el => { trigger = el; }} class={props.class} href={props.href} rel="noreferrer" draggable={false}
     aria-busy={busy() || pathInfo()?.resolving || undefined} aria-haspopup={pathInfo() ? "dialog" : undefined} aria-expanded={pathInfo() ? true : undefined}
     aria-controls={pathInfo() && linkId ? `${linkId}-details` : undefined}
-    onClick={e => void activate(e)} onAuxClick={e => { e.preventDefault(); e.stopPropagation(); }}>{props.children}</a>
+    onClick={e => { if (!suppressSelectionClick(e, e.currentTarget)) void activate(e); }} onAuxClick={e => { e.preventDefault(); e.stopPropagation(); }}>{props.children}</a>
     <Show when={status()}><span role="status"> {status()}</span></Show>
     <Show when={pathInfo()}>{path => <PathPopover trigger={trigger} info={path()} openLabel={path().artifact ? "Open in default app" : ws!.externalLabel()} close={close}
       retry={checkoutTimedOut() && relativeArtifact() && !resolvedArtifactPath() ? retry : undefined}

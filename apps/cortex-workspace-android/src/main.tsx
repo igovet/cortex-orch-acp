@@ -26,8 +26,9 @@ void invoke<PhoneInfo>("phone_info").catch((): PhoneInfo => ({ version: "", devi
   // Android Back closes what is open, then walks history; with nothing left it leaves the app.
   void onBackButtonPress(() => { if (!app.back()) void invoke("phone_exit"); });
 });
-// The engine's page menu is not part of this app. Text fields and selectable text keep Copy and Paste.
+// Workspace handles touch link selection in capture. Otherwise text fields and selected text keep the system Copy and Paste.
 document.addEventListener("contextmenu", e => {
+  if (e.defaultPrevented) return;
   const editing = (e.target as Element).closest?.("input, textarea, [contenteditable='true']");
   if (!editing && !getSelection()?.toString()) e.preventDefault();
 });

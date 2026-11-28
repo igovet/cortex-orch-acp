@@ -1,9 +1,12 @@
 import { render } from "solid-js/web";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createDesktopTransport } from "../../../apps/cortex-workspace-desktop/src/transport";
+import { createRealPort } from "../src/port/real";
 import { emptySession, emptyWorkspace, LOCAL_MACHINE_ID, type AutomaticQueue, type Decision, type Sprint, type Task, type TaskSession, type WorkspaceState } from "@cortex/workspace-domain";
 import { Workspace, type PhoneFrame } from "../src";
+import { markId, type SidebarMark, type SidebarPort } from "../src/sidebar-seen";
 import { SEEN_CHANGES_KEY, SEEN_CHANGES_LIMIT, stateCode } from "../src/unseen";
-import { draftTask, flush, projection, scriptedPort, withTask } from "./support";
+import { capabilitiesWire, draftTask, flush, projection, scriptedPort, scriptedTransport, wireTask, withTask } from "./support";
 
 /** Sidebar rows that changed since the owner last opened them read as new until opened, across reloads. */
 let dispose: (() => void) | undefined;
@@ -46,6 +49,140 @@ const goHome = async () => { [...document.querySelectorAll<HTMLElement>(".sideba
 const asks = (text: string): Partial<Task> => ({ status: "needs_you", issue: `question: ${text}` });
 const saved = () => JSON.parse(localStorage.getItem(SEEN_CHANGES_KEY) ?? "{}") as { v?: number; seen?: string[][]; projects?: [string, string, number][] };
 const ids = () => (saved().seen ?? []).map(m => m[0]);
+
+const sharedPort = () => {
+  let initialized = false;
+  const marks = new Map<string, SidebarMark>(), listeners = new Set<(project?: string) => void>();
+  const snapshot = () => ({ initialized, marks: [...marks.values()] });
+  const requests: SidebarMark[][] = [];
+  const client = (): SidebarPort => ({
+    availability: () => "shared",
+    read: async () => snapshot(),
+    async mark(project, add, baseline) {
+      requests.push(add);
+      for (const mark of [...(!initialized ? baseline ?? [] : []), ...add]) marks.set(markId(mark), mark);
+      if (baseline) initialized = true;
+      for (const notify of listeners) notify(project);
+      return snapshot();
+    },
+    watch(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+  });
+  return { client, requests, snapshot };
+};
+
+async function sharedView(sidebar: SidebarPort, state: WorkspaceState) {
+  const s = scriptedPort({ capabilities: { everything: true, operations: [] } });
+  history.replaceState(null, "", HOME);
+  const root = document.createElement("div"); document.body.append(root);
+  const stop = render(() => <Workspace port={{ ...s.port, sidebar }} />, root);
+  const push = async (next: WorkspaceState) => { s.emit(projection(String(version++), next)); await settle(); };
+  const row = () => [...root.querySelectorAll<HTMLElement>(".sidebar .task-row")].find(r => r.querySelector(".trunc")?.textContent === "Alpha");
+  await settle();
+  await push(state);
+  return { push, row, stop: () => { stop(); root.remove(); } };
+}
+
+describe("service-backed sidebar seen marks", () => {
+  it("marks an off-screen result through the desktop transport and updates a second window", async () => {
+    const listeners = new Set<(event: unknown) => void>();
+    const marks: SidebarMark[] = [];
+    let review = false;
+    // The service already has the empty baseline, as in the desktop qualification.
+    const snapshot = () => ({ initialized: true, marks: [...marks] });
+    const fake = scriptedTransport({
+      "service.capabilities": () => ({ methods: ["native.query", "native.board", "machine.call", "sidebar.read", "sidebar.markSeen"], machine: true }),
+      "capabilities.get": () => capabilitiesWire(["capabilities.get", "project.snapshot"]),
+      "projects.list": () => [{ projectId: "p", displayName: "P", canonicalRoot: "/p", activation: {} }],
+      "native.board": () => {
+        const version = review ? "2" : "1";
+        const items = review ? [wireTask({ taskId: "t", title: "Alpha", titleAvailability: "available", version,
+          phase: "result", runtimeState: "COMPLETED", executionState: "completed", executionId: "e" })] : [];
+        return { protocol: { major: 2, mapping: 2 }, projectId: "p", generation: "g", version, highWatermark: version,
+          data: { type: "board", value: { items, nextCursor: null, highWatermark: version } } };
+      },
+      "machine.call": raw => {
+        const { op } = raw as { op: string };
+        return { ok: true, result: op === "workers" ? [] : { hasGit: true, tasks: {}, sprints: [] } };
+      },
+      "sidebar.read": () => snapshot(),
+      "sidebar.markSeen": raw => {
+        const request = raw as { projectId: string; marks: SidebarMark[] };
+        marks.push(...request.marks);
+        for (const emit of listeners) emit({ type: "sidebar_seen", projectId: request.projectId });
+        return snapshot();
+      },
+    });
+    const mountWindow = () => {
+      const native = createDesktopTransport({
+        invoke: ({ operation, message }) => fake.transport.request(operation, message),
+        listen: async emit => { listeners.add(emit); return () => { listeners.delete(emit); }; },
+      });
+      history.replaceState(null, "", HOME);
+      const root = document.createElement("div"); document.body.append(root);
+      // Like the desktop entry point, this prop is a Solid getter that constructs a port.
+      const stop = render(() => <Workspace port={createRealPort({ transport: native.transport, actorId: "owner", registry: true, localCode: true })} />, root);
+      const row = () => root.querySelector<HTMLAnchorElement>('.sidebar a.task-row[aria-label^="Alpha"]');
+      return { row, stop: () => { stop(); native.dispose(); root.remove(); } };
+    };
+    // A project first taken in before the result must not baseline the result itself.
+    const a = mountWindow();
+    let b: ReturnType<typeof mountWindow> | undefined;
+    try {
+      await vi.waitFor(() => expect(fake.calls.some(c => c.operation === "native.board")).toBe(true));
+      review = true;
+      for (const emit of listeners) emit({ type: "invalidated", projectId: "p" });
+      await vi.waitFor(() => expect(a.row()?.getAttribute("aria-label")).toBe("Alpha — Review — new update"));
+      b = mountWindow();
+      await vi.waitFor(() => expect(b?.row()?.classList.contains("unseen")).toBe(true));
+      a.row()!.click();
+      const expected = [{ row: "t:t", code: stateCode(["asks", "review", "review", "e", "", null, "none", null, null, null]) }];
+      await vi.waitFor(() => expect(marks).toEqual(expected));
+      expect(fake.calls.filter(c => c.operation === "sidebar.markSeen").map(c => c.message))
+        .toEqual([{ projectId: "p", marks: expected }]);
+      await vi.waitFor(() => expect(b?.row()?.getAttribute("aria-label")).toBe("Alpha — Review"));
+    } finally { b?.stop(); a.stop(); }
+  });
+
+  it("shares a read live with a second client without marking a new revision or a newly paired client's rows seen", async () => {
+    const machine = sharedPort();
+    const a = await sharedView(machine.client(), world([task("t", "Alpha")]));
+    let b: Awaited<ReturnType<typeof sharedView>> | undefined;
+    try {
+      const first = world([task("t", "Alpha", asks("First question"))]);
+      await a.push(first);
+      b = await sharedView(machine.client(), first);
+      expect(a.row()?.classList.contains("unseen")).toBe(true);
+      expect(b.row()?.classList.contains("unseen")).toBe(true);
+      a.row()!.click(); await settle();
+      expect(b.row()?.classList.contains("unseen")).toBe(false);
+      expect(machine.snapshot().marks).toHaveLength(1);
+      const second = world([task("t", "Alpha", asks("New question"))]);
+      await b.push(second);
+      // A still has the first revision open. Its acknowledgement cannot clear the second.
+      expect(b.row()?.classList.contains("unseen")).toBe(true);
+    } finally { b?.stop(); a.stop(); }
+  });
+
+  it("imports a matching legacy mark once without importing an older revision for the same task", async () => {
+    const machine = sharedPort();
+    await machine.client().mark("p", [], []);
+    const current = world([task("t", "Alpha", { status: "done" })]);
+    const currentCode = stateCode(["ended", "done", null, null]);
+    localStorage.setItem(SEEN_CHANGES_KEY, JSON.stringify({v: 3, seen: [["t:t", currentCode, "p"]], projects: [["p", "", 0]]}));
+    const a = await sharedView(machine.client(), current);
+    try {
+      expect(machine.snapshot().marks).toEqual([{row: "t:t", code: currentCode}]);
+      expect(a.row()?.classList.contains("unseen") ?? false).toBe(false);
+    } finally { a.stop(); }
+    const calls = machine.requests.length;
+    const newer = world([task("t", "Alpha", { status: "done", executionId: "new-run" })]);
+    const b = await sharedView(machine.client(), newer);
+    try {
+      expect(b.row()?.classList.contains("unseen")).toBe(true);
+      expect(machine.requests).toHaveLength(calls);
+    } finally { b.stop(); }
+  });
+});
 
 describe("sidebar unseen changes", () => {
   it("keeps an opened completion when a detached project returns before its board read", async () => {

@@ -10,6 +10,10 @@ use serde_json::{json, Value};
 use support::Project;
 
 fn draft(s: &Store, p: &Project) -> Value {
+    draft_with_description(s, p, "Sprint planning (read-only). Plan the sprint.")
+}
+
+fn draft_with_description(s: &Store, p: &Project, description: &str) -> Value {
     s.write(|db| {
         db.execute(
             "INSERT INTO workspace_projects VALUES ('p',?,'owner','now',1)",
@@ -25,7 +29,7 @@ fn draft(s: &Store, p: &Project) -> Value {
         &json!({
             "protocol":{"major":1,"minor":8},"requestId":"draft","projectId":"p","actorId":"owner",
             "operation":"tasks.create","target":"p","expectedVersion":"0","ownerEpoch":null,
-            "payload":{"description":"Sprint planning (read-only). Plan the sprint.","checkout":{"kind":"main"}}
+            "payload":{"description":description,"checkout":{"kind":"main"}}
         }),
     )
     .unwrap()
@@ -50,6 +54,26 @@ fn start(policy: Option<NativeExecutionPolicy>) -> (Project, Store, String, Valu
 fn plan_with(role: &str) -> Value {
     json!({"tasks":[{"id":"study","role":role,"objective":"Study the project",
         "dependencies":[],"scope":["src"]}],"verification":[["cargo","test"]]})
+}
+
+#[test]
+fn planning_language_uses_owner_description_and_explicit_selection() {
+    for (selection, policy, expected) in [
+        ("the language of the description", Some(NativeExecutionPolicy::SprintPlanning), "ru"),
+        ("English", Some(NativeExecutionPolicy::SprintPlanning), "en"),
+        ("Russian", Some(NativeExecutionPolicy::SprintPlanning), "ru"),
+        ("Russian", None, "en"),
+    ] {
+        let p = Project::new();
+        let s = p.open();
+        let prompt = format!("{} {}\n- Write in {selection}.{}Проверь работу очереди.{}Owner answer: Keep the queue working.",
+            sprint_planning::PROMPT_PREFIX, "Read the project. ".repeat(40),
+            sprint_planning::DESCRIPTION_HEADER, sprint_planning::HISTORY_HEADER);
+        let cmd = draft_with_description(&s, &p, &prompt);
+        let receipt = workspace::start_native_input_with_policy(&s, "p", "owner", &cmd, None, None, policy).unwrap();
+        let task = receipt["task"].as_str().unwrap();
+        assert_eq!(s.read(|db| cortex_core::lifecycle::domain::task_language_tx(db, task)).unwrap(), expected);
+    }
 }
 
 #[test]

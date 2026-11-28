@@ -673,6 +673,21 @@ impl<'a> Publisher<'a> {
         key: &str,
         meta: Publication<'_>,
     ) -> CoreResult<Published> {
+        self.publish_checked(task, owner, id, key, meta, |_| Ok(()))
+    }
+
+    /// Apply caller policy to the exact authored bytes, while the publication
+    /// lock is held and before writing a new edition. Settled replays retain
+    /// their original result without reconsidering the current policy.
+    pub fn publish_checked(
+        &self,
+        task: &str,
+        owner: &str,
+        id: &str,
+        key: &str,
+        meta: Publication<'_>,
+        check: impl FnOnce(&str) -> CoreResult<()>,
+    ) -> CoreResult<Published> {
         request_key(key)?;
         metadata(&meta)?;
         let _lock = self.lock(true)?;
@@ -727,6 +742,7 @@ impl<'a> Publisher<'a> {
                 return refuse("draft_guidance_remaining");
             }
         }
+        check(&markdown)?;
         let content = crate::digest(markdown.as_bytes());
         let mut journal = None;
         let result=self.store.write(|db| {

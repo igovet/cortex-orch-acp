@@ -128,6 +128,17 @@ impl Runtime {
         {
             return Ok(receipt);
         }
+        if client.is_none() {
+            let project_id = project.clone();
+            let target = request["target"].as_str().unwrap_or("").to_owned();
+            let designation = host.executor.publication(move |store| store.read(|db| {
+                cortex_core::lifecycle::project_release::draft_designation(db, &project_id, &target)
+            })).map_err(err)?.await.map_err(|_| failure("native_host_closed"))?.map_err(err)?;
+            if let Some(designation) = designation {
+                crate::project_release_owner::validate_designation(&host.root, &project, &designation)
+                    .await.map_err(err)?;
+            }
+        }
         // Candidate parsing is deliberately not authorization. Refuse before admission/effects.
         // A desktop draft's saved model/effort is qualified exactly as its coordinator
         // turns will route it (`task_route`), never against the owner default alone.

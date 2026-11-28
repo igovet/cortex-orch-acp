@@ -761,17 +761,16 @@ pub fn record_language_tx(db: &rusqlite::Transaction<'_>, task: &str) -> CoreRes
 }
 
 /// The brief fields the runtime adds to an assignment: acceptance, constraints,
-/// predecessor reports, the report skeleton and the owner's question language.
+/// predecessor reports, the report skeleton and worker question language.
 pub fn extras(
     db: &Connection,
     task: &str,
     node: &str,
     role: &str,
     stage: &str,
-    language: &str,
 ) -> CoreResult<Value> {
     let mut v = json!({"acceptance":acceptance(db, task)?,"constraints":constraints(db, task)?,
-        "report":skeleton(role, stage),"user_question_language":language});
+        "report":skeleton(role, stage),"user_question_language":"en"});
     if stage != "review" {
         if let Some(plan) = crate::lifecycle::plan::plan_in_force(db, task)? {
             if let Some(choice) = crate::lifecycle::plan::competency_decision(

@@ -1,6 +1,6 @@
 import { render } from "solid-js/web";
-import { afterEach, beforeEach, expect, it } from "vitest";
-import { emptyWorkspace, LOCAL_MACHINE_ID, type Activity, type ProjectRepo, type RepoCheckout, type TimelineEntry, type Worker, type WorkspaceState } from "@cortex/workspace-domain";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { emptyWorkspace, LOCAL_MACHINE_ID, type Activity, type ProjectFacts, type ProjectionUpdate, type ProjectRepo, type RepoCheckout, type TimelineEntry, type Worker, type WorkspaceState } from "@cortex/workspace-domain";
 import { Workspace } from "../src";
 import { clock } from "../src/selectors";
 import { conversationOf } from "../src/port/history";
@@ -106,6 +106,65 @@ it("an Accept refusal remains beside the result with a next action after the toa
   expect(document.querySelector(".ws-receipt")).toBeNull();
   expect(document.querySelector(".rv-accept-error")?.textContent).toContain(message);
   expect(button("Refresh result")).toBeDefined();
+});
+
+it("Refresh result keeps Active work on confirmed rows while older product facts trail the board", async () => {
+  const state = inReview([{ name: "Focused tests", detail: "", outcome: "passed" }]);
+  const old = { ...state.tasks[0], id: "old", title: "Unrelated old task", result: null };
+  state.tasks.push(old);
+  const p = await mount(state, taskPath + "/changes");
+  const archived: ProjectFacts = {
+    projectId: "p", openBranch: "main", defaultBranch: "main", repo: null, workers: [], reviews: [], sprints: [],
+    overlays: { old: { archive: { at: 1, previousStatus: "review" } } }, readOrder: 2,
+  };
+  p.emit({ kind: "facts", facts: archived });
+  button("Active work")!.click(); await settle();
+  button("Accept v1")!.click(); await settle();
+  p.receipt(false); await settle();
+
+  const activeRows = () => [...document.querySelectorAll('.sidebar [aria-label="Active work"] .task-row .trunc')];
+  const confirmedRows = activeRows();
+  expect(confirmedRows.map(row => row.textContent)).toEqual(["Work"]);
+  let finishBoard!: (value: ProjectionUpdate[]) => void;
+  const pendingBoard = new Promise<ProjectionUpdate[]>(resolve => { finishBoard = resolve; });
+  // Hold the board at the transport boundary, then return a prepared facts read that began before the archive.
+  const original = p.port.query;
+  const reload = vi.spyOn(p.port, "query").mockImplementation(operation => {
+    if (operation === "project.snapshot") return pendingBoard;
+    if (operation === "project.facts") return Promise.resolve([{ ...archived, overlays: {}, readOrder: 1 }]);
+    return original(operation, {});
+  });
+  const added: string[] = [];
+  const sidebar = document.querySelector(".sidebar")!;
+  const observer = new MutationObserver(records => {
+    for (const record of records) for (const node of record.addedNodes) added.push(node.textContent ?? "");
+  });
+  observer.observe(sidebar, { childList: true, subtree: true });
+  try {
+    button("Refresh result")!.click(); await settle();
+    expect(activeRows()).toEqual(confirmedRows);
+    finishBoard([{ kind: "projection", scope: "project", version: "2",
+      slice: { project: state.projects[0], tasks: state.tasks, sessions: state.sessions } }]); await settle();
+    expect(activeRows().map(row => row.textContent)).toEqual(["Work"]);
+    expect(activeRows()[0]).toBe(confirmedRows[0]);
+
+    // The full result facts can arrive after the board, as on the native port.
+    const result = { ...state.tasks[0].result!, version: 2, digest: "latest", summary: "Updated review evidence" };
+    const updatedReview = { result, workspaceDigest: "latest" };
+    p.emit({ kind: "facts", facts: {
+      ...archived, readOrder: 3, overlays: { ...archived.overlays, t: updatedReview },
+    } });
+    await settle();
+    expect(text()).toContain("Updated review evidence");
+    expect(added.join(" ")).not.toContain(old.title);
+    expect(activeRows()[0]).toBe(confirmedRows[0]);
+    expect(reload.mock.calls).toEqual([
+      ["project.snapshot", { projectId: "p" }],
+      ["project.facts", { projectId: "p", fresh: true, git: false }],
+    ]);
+    button("Accept v2")!.click(); await settle();
+    expect(p.commands.at(-1)?.payload).toMatchObject({ type: "accept_result", taskId: "t", digest: "latest" });
+  } finally { observer.disconnect(); reload.mockRestore(); }
 });
 
 it("a project without Git says so calmly and offers an empty repository", async () => {

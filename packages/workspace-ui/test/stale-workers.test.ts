@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { emptyWorkspace, type Task, type Worker, type WorkspaceState } from "@cortex/workspace-domain";
 import { buildIndex } from "../src/selectors";
-import { sessionModel, workingNow } from "../src/session-model";
+import { externalWaiters, sessionModel, workerState, workingNow } from "../src/session-model";
 import { withTask } from "./support";
 
 const worker = (patch: Partial<Worker> = {}): Worker => ({ id: "w1", taskId: "t", executionId: "e", role: "technical-writer", status: "working", lane: "execution", goal: "", now: "Writing", waitsFor: null, scope: [], route: null, attempt: null, elapsedMs: null, runningSince: 1, context: null, usage: null, activity: [], result: null, ...patch });
@@ -33,4 +33,21 @@ describe("workers kept from a read that could not be refreshed", () => {
     expect(m.workers[0].status).toBe("completed");
     expect(m.workers[0].stale).toBeUndefined();
   });
+});
+
+it("retains the observation without announcing a live wait after disconnect or execution change", () => {
+  const wait = { runId: "job", open: true, state: "running", observedAt: 100, nextCheck: 200, deadline: 300 };
+  const source = state({ status: "working", process: "live", executionId: "e" }, [worker({ externalWait: wait })]);
+  const view = () => sessionModel(buildIndex(source, 100), "t")!;
+  expect(workerState(view().workers[0]).label).toBe("Waiting for external job");
+  for (const reason of ["offline", "prior execution", "process unknown"]) {
+    source.machines[0].connection = reason === "offline" ? "disconnected" : "connected";
+    source.tasks[0].executionId = reason === "prior execution" ? "next" : "e";
+    source.tasks[0].process = reason === "process unknown" ? "unknown" : "live";
+    const m = view();
+    expect(externalWaiters(m)).toEqual([]);
+    expect(m.workers[0].externalWait).toEqual({ ...wait, historical: true });
+    expect(workerState(m.workers[0]).label).toBe("Last recorded external wait");
+  }
+  expect(source.workers[0].externalWait).toBe(wait);
 });

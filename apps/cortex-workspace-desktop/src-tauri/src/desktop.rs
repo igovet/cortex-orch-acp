@@ -429,8 +429,15 @@ pub fn run() {
                 bridge: Mutex::new(qualified_bridge),
                 ..Native::default()
             });
+            use gtk::glib::prelude::ObjectExt;
+            let double_click_ms = gtk::Settings::default().map_or(400, |settings| {
+                settings.property::<i32>("gtk-double-click-time")
+            });
             let window =
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                    .initialization_script(format!(
+                        "window.__CW_DOUBLE_CLICK_MS__ = {double_click_ms};"
+                    ))
                     .title(&workspace_protocol::channel::current().title)
                     .inner_size(1440.0, 900.0)
                     .min_inner_size(960.0, 540.0)

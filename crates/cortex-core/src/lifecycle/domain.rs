@@ -207,8 +207,19 @@ pub fn task_language_tx(db: &Connection, task: &str) -> CoreResult<&'static str>
             _ => {}
         }
     }
+    let goal = goal.as_deref().unwrap_or_default();
+    if goal.starts_with(super::sprint_planning::PROMPT_PREFIX)
+        && super::sprint_planning::enabled(db, task)?
+    {
+        if let Some(language) = super::sprint_planning::prompt_language(goal) {
+            return Ok(language);
+        }
+    }
+    Ok(infer_language(goal))
+}
+
+pub(super) fn infer_language(goal: &str) -> &'static str {
     let cyrillic = goal
-        .unwrap_or_default()
         .chars()
         .filter(|c| c.is_alphabetic())
         .take(400)
@@ -218,11 +229,11 @@ pub fn task_language_tx(db: &Connection, task: &str) -> CoreResult<&'static str>
                 all + 1,
             )
         });
-    Ok(if cyrillic.1 > 0 && cyrillic.0 * 2 >= cyrillic.1 {
+    if cyrillic.1 > 0 && cyrillic.0 * 2 >= cyrillic.1 {
         "ru"
     } else {
         "en"
-    })
+    }
 }
 /// Plain-language form of runtime blockers whose raw code would otherwise reach
 /// an owner question, in the task's language. An unknown blocker is named as an

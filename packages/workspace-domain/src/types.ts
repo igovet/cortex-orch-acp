@@ -144,7 +144,21 @@ export type AutomaticContinuation = {
   /** An item the reviewer reported it cannot reach with its tools in at least two dead-end reviews, the newest still naming it. */
   reviewDeadEnd?: { item: string; count: number };
 };
+export type ReleaseQualificationIntent = { profile: "cortex_desktop_deb_v1"; channel: "dev" | "release" };
+export type ReleaseGateId = "package_stamp" | "generated_contracts" | "pinned_dependencies" | "no_paid_suite" | "archive_build" | "installed_desktop";
+export type ReleaseQualification = ReleaseQualificationIntent & {
+  state: "pending" | "blocked" | "qualified";
+  reason?: "not_run" | "binding_changed" | "source_unobservable" | "source_changed" | "source_archive_unbound" | "checks_required" | null;
+  checkoutSourceDigest?: string | null;
+  sourceDigest?: string | null;
+  archiveSha256?: string | null;
+  gates: { id: ReleaseGateId; status: "passed" | "failed" | "incomplete" | "not_run" }[];
+};
 export type Task = {
+  projectReleaseQualification?: import("./project-release").ProjectReleaseDesignation;
+  releaseQualification?: ReleaseQualification;
+  /** Current accepted plan for the bound execution, when supplied by the service. */
+  workerPlan?: TaskSession["plan"];
   id: string; projectId: string; sprintId: string | null; description: string;
   /** Service-created sprint planner, even before planningTaskId is linked. Not sprint membership. */
   planningSprintId?: string;
@@ -152,6 +166,7 @@ export type Task = {
   retiredPlanner?: boolean;
   sourceVersion?: string;
   reworkAvailable?: boolean;
+  resultReworkAvailable?: boolean;
   reworkUnavailableReason?: string | null;
   reworkWarnings?: string[];
   reworkVersion?: string;
@@ -351,8 +366,16 @@ export type WorkerReview = {
 /** `why`: for a reviewer, why it got this route, as the runtime recorded it. */
 /** `modelLabel`: the engine's own display name for the model, recorded when the session was configured (absent in older records). */
 export type WorkerRoute = { model: string; effort: string; engine?: string; why?: string; modelLabel?: string };
+export type ExternalJobWait = {
+  /** Set by the view when the recorded open wait can no longer speak for the current execution. */
+  historical?: true;
+  runId: string; open: boolean; state: string | null; observedAt: number | null; nextCheck: number | null; deadline: number | null;
+};
 export type Worker = {
+  externalWait?: ExternalJobWait;
   id: string; taskId: string; executionId: string; role: string; status: WorkerStatus;
+  /** Owner-facing metadata from the service; role remains the stable machine identity. */
+  roleLabel?: string; competencies?: string[];
   lane: "execution" | "review"; goal: string;
   /** What it is doing now, one line. Null when nothing has been reported. */
   now: string | null; waitsFor: string | null; scope: string[];
@@ -395,7 +418,7 @@ export type Message = {
   /** File names only. Nothing here reads a file. */
   attachments?: AttachmentInput[]; mock?: true;
 };
-export type PlanNode = { id: string; title: string; who: string; workerId: string | null };
+export type PlanNode = { id: string; title: string; who: string; roleLabel?: string; competencies?: string[]; workerId: string | null };
 /** What the runtime's stop question names that the desktop can open: the task holding the files, the review report, the denied path. */
 export type DecisionTarget = { kind: "task"; taskId: string; title: string } | { kind: "report"; reportId: string; role: string } | { kind: "rule"; path: string };
 export type Decision = {
@@ -502,7 +525,7 @@ export type WorkspaceState = {
   purged: { taskId: string; at: number; mock?: true }[];
   repos: ProjectRepo[]; reviews: TaskChanges[];
 };
-export type NewTask = { projectId: string; description: string; attachments?: AttachmentInput[]; checkout: CheckoutChoice; sprintId?: string; settings?: TaskSettings };
+export type NewTask = { projectReleaseQualification?: import("./project-release").ProjectReleaseDesignation; releaseQualification?: ReleaseQualificationIntent; projectId: string; description: string; attachments?: AttachmentInput[]; checkout: CheckoutChoice; sprintId?: string; settings?: TaskSettings };
 /**
  * One answer of questions asked together. An answer command that carries `answers` sends every one of them at once, as the
  * one answer of their batch; its own `decisionId` and `answer` name the first of them.
@@ -570,7 +593,7 @@ export type WorkspaceCommand =
   | { type: "accept_result"; taskId: string; digest: string; sourceVersion?: string; openChecks?: boolean; automaticFinish?: { sprintId: string; targetBranch: string }; now?: number }
   | { type: "integrate"; taskId: string; method: "squash" | "pr" | "commit"; confirmed: boolean; digest: string; targetBranch: string; now: number; message?: string; title?: string; draft?: boolean; deleteWorktree?: boolean }
   | { type: "request_changes"; taskId: string; text: string; attachments?: AttachmentInput[]; now?: number }
-  | { type: "rework_task"; taskId: string; expectedVersion: string; ownerEpoch: string | null; executionId: string | null; text: string; attachments?: AttachmentInput[] }
+  | { type: "rework_task"; taskId: string; resultVersion?: string; resultDigest?: string; expectedVersion: string; ownerEpoch: string | null; executionId: string | null; text: string; attachments?: AttachmentInput[] }
   | { type: "add_comment"; taskId: string; path: string; line: number; text: string; attachments?: AttachmentInput[] }
   | { type: "edit_comment"; taskId: string; commentId: string; text: string; attachments?: AttachmentInput[] }
   | { type: "remove_comment"; taskId: string; commentId: string }

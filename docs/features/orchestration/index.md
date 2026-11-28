@@ -690,6 +690,13 @@ work. The loop never treats an ordinary final model message as a worker result.
 
 ### Reviewer handoff
 
+The reviewer can ask `read_capsule` for current file-coverage status before
+submitting a verdict. It distinguishes covered files, outstanding reads,
+changes since packet preparation, unavailable content, deletions and scope
+limits. A partial or truncated packet cannot establish complete coverage. The
+view only compares evidence. The runtime rechecks current bytes and the review
+binding independently when it receives the verdict.
+
 Reviewers default to publishing their complete Markdown report inline with
 `result_submit`. The same immutable publication and shared decision brief apply;
 verdicts remain APPROVE, REQUEST_CHANGES or BLOCK. Draft publication stays
@@ -1397,15 +1404,12 @@ rechecked as before, any other host gets a time-only wait (`probe: timer`) that 
 after its backoff (`EXTERNAL_WAIT_ENDED` reason `backoff_elapsed`) and retries the
 node without contacting the host. "Disk quota exceeded" is not a rate limit.
 
-Each worker turn receives `user_question_language` (`en` or `ru`) derived
-from the same selected language/automatic language resolution used by the
-coordinator. The advertised question contract requires the question and every
-option, including batch members, in that language. Worker-facing briefs,
-reports and other communication remain English. Ordinary, recovery, answer and
-fallback turns refresh this directive. Strings are relayed verbatim to structured
-forms or text fallback; there is no runtime translation or deterministic
-natural-language validation. Automated scripted tests prove directive delivery
-and string transport, not arbitrary model compliance.
+Every worker brief carries `user_question_language: en`. The worker writes
+questions, options, explanations and all other authored messages in English.
+The owner-facing question uses the current chat language and retains the
+meaning and option order of the worker's original question. The coordinator's
+own questions use the selected chat language directly. Exact commands, paths,
+identifiers and source quotations retain their original text.
 
 The route registers an assignment-local wait and returns promptly. The worker ends its turn without publishing an incomplete
 result. Once a real answer is recorded, the runtime sends it as the next prompt

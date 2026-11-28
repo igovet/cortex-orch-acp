@@ -537,7 +537,8 @@ pub(super) fn execute(
                     |r| r.get(0),
                 )?)
             })?);
-            serde_json::to_value(publisher.publish(
+            let language = store.read(|db| crate::native_publication_language::authored_language(db, i))?;
+            serde_json::to_value(publisher.publish_checked(
                 &i.task,
                 &i.principal,
                 id,
@@ -548,6 +549,12 @@ pub(super) fn execute(
                     author: text(args, "author")?,
                     source_revision: revision,
                     artifacts: args.get("artifacts").cloned().unwrap_or(json!([])),
+                },
+                |markdown| {
+                    if crate::native_publication_language::obvious_mismatch(language, markdown) {
+                        return Err(CoreError::Refused("publication_language_mismatch"));
+                    }
+                    Ok(())
                 },
             )?)?
         }
@@ -733,7 +740,7 @@ mod required_read_tests {
         drop(producer);
         let (section, section_identity) = issue(&store, "section");
         let (whole, whole_identity) = issue(&store, "whole");
-        let selected = store.read(|db| cortex_core::assignment_brief::extras(db,"t","section","worker-explorer","execution","en")).unwrap();
+        let selected = store.read(|db| cortex_core::assignment_brief::extras(db,"t","section","worker-explorer","execution")).unwrap();
         assert_eq!(selected["required_reports"][0]["report_id"], report.report_id);
         assert_eq!(selected["required_reports"][0]["sha256"], report.sha256);
         let unread = |store: &Store, channel: &Credential, i: &Identity| {

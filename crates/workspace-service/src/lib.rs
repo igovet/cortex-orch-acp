@@ -9,6 +9,7 @@ mod native_store_policy;
 #[doc(hidden)]
 pub mod dev_extraction;
 mod directories;
+mod github_release_evidence;
 mod directory_search;
 #[cfg(test)]
 #[path = "../tests/support/hermetic.rs"]
@@ -18,6 +19,7 @@ pub mod incoming_history;
 pub mod incoming_prompt;
 pub mod launch;
 mod local;
+mod sidebar;
 mod machine;
 pub use machine::{settings_api, update_user_defaults};
 /// Trusted same-binary maintenance worker, not a socket or model operation.
@@ -27,6 +29,7 @@ pub async fn maintenance_worker(state: &Path, id: &str) -> io::Result<()> {
         .await
         .map_err(|e| io::Error::other(e.code))
 }
+mod external_job_artifact;
 mod native_access;
 #[cfg(test)]
 mod native_account_fixture;
@@ -68,10 +71,12 @@ mod native_project;
 mod native_project_ops;
 mod native_recovery;
 mod native_results;
+mod native_publication_language;
 mod native_review_delivery;
 mod native_route_hold;
 pub mod native_routes;
 pub mod native_runtime;
+mod release_verification;
 mod native_sandbox;
 pub mod native_sessions;
 mod native_skills;
@@ -87,6 +92,8 @@ mod notifier;
 mod project_guard;
 mod remote;
 pub mod remote_policy;
+mod project_release_owner;
+mod release_discovery;
 mod storage_retention;
 mod session_bus;
 pub mod short_text_engine;
@@ -1331,11 +1338,30 @@ impl Service {
         self.accepting()?;
         match method {
             "service.status" if params == json!({}) => Ok(self.status().await),
+            "releaseQualification.status" | "releaseQualification.artifact" => {
+                let request: native_runtime::release_qualification::TaskRequest =
+                    serde_json::from_value(params).map_err(|_| failure("invalid_params"))?;
+                let runtime = self.state.lock().await.native.get(&request.project_id).cloned();
+                let Some(runtime) = runtime else { return Err(self.inactive(&request.project_id).await) };
+                runtime.release_qualification_status(request, method == "releaseQualification.artifact").await
+            }
+            "releaseQualification.run" => {
+                let request: native_runtime::release_qualification::RunRequest =
+                    serde_json::from_value(params).map_err(|_| failure("invalid_params"))?;
+                let project = request.project_id.clone();
+                let runtime = self.state.lock().await.native.get(&project).cloned();
+                let Some(runtime) = runtime else { return Err(self.inactive(&project).await) };
+                let result = runtime.run_release_qualification(request).await;
+                self.notifier.touch(&project);
+                result
+            }
             "service.stop" if params == json!({}) => Ok(json!({"outcome":"stop_requested"})),
             "service.capabilities" if params == json!({}) => Ok(
-                json!({"channel":workspace_protocol::channel::current().name,"application":workspace_protocol::channel::current().title,"methods":["native.query","native.board","native.history.follow","service.status","service.capabilities","service.subscribe","service.subscribe.code","service.stop","projects.list","projects.register","projects.rename","projects.remove","projects.activate","projects.status","workspace","executions.cancel","executions.prompt","executions.control","machine.call","directories.search","directories.cancel","terminal.open","terminal.read","terminal.write","terminal.resize","terminal.close","voice.settings","voice.setLanguage","voice.start","voice.download","voice.read","voice.stop","voice.cancel","remote.status","remote.enable","remote.pairing.start","remote.pairing.cancel","remote.pairing.decide","remote.devices.revoke","remote.relay.set","remote.sudo.set","askpass.list","askpass.answer","owner_actions.list","owner_actions.act","notifications.report","notifications.opened","notifications.take"],"machine":true,"permissions":false,"sessionOptions":false,
-                    "taskWorktrees":true,"codeLsp":true,"codeLspDevOverrides":workspace_protocol::channel::current().is_dev()}),
+                json!({"channel":workspace_protocol::channel::current().name,"application":workspace_protocol::channel::current().title,"methods":["native.query","native.board","native.history.follow","service.status","service.capabilities","service.subscribe","service.subscribe.code","sidebar.read","sidebar.markSeen","projectRelease.propose","projectRelease.show","projectRelease.approve","projectRelease.run","projectRelease.status","service.stop","projects.list","projects.register","projects.rename","projects.remove","projects.activate","projects.status","workspace","executions.cancel","executions.prompt","executions.control","machine.call","directories.search","directories.cancel","terminal.open","terminal.read","terminal.write","terminal.resize","terminal.close","voice.settings","voice.setLanguage","voice.start","voice.download","voice.read","voice.stop","voice.cancel","remote.status","remote.enable","remote.pairing.start","remote.pairing.cancel","remote.pairing.decide","remote.devices.revoke","remote.relay.set","remote.sudo.set","askpass.list","askpass.answer","owner_actions.list","owner_actions.act","notifications.report","notifications.opened","notifications.take","releaseQualification.run","releaseQualification.status","releaseQualification.artifact"],"releaseQualificationProfiles":[cortex_core::lifecycle::release_qualification::PROFILE_ID],"machine":true,"permissions":false,"sessionOptions":false,
+                    "taskWorktrees":true,"resultQa":true,"codeLsp":true,"codeLspDevOverrides":workspace_protocol::channel::current().is_dev()}),
             ),
+            "sidebar.read" | "sidebar.markSeen" => self.sidebar(method, params).await,
+            method if method.starts_with("projectRelease.") => self.project_release_call(method, params).await,
             "projects.list" if params == json!({}) => Ok(self.projects().await),
             "projects.register" => {
                 let p: Registration =

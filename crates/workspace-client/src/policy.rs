@@ -341,6 +341,9 @@ pub fn phone_allows(call: &Call) -> bool {
     if !phone_method(&call.operation) {
         return false;
     }
+    if call.operation == "tasks.create" && call.message["payload"].get("projectReleaseQualification").is_some() {
+        return false;
+    }
     if call.operation == "machine.call" {
         let Some(op) = call.message.get("op").and_then(Value::as_str) else {
             return false;
@@ -362,6 +365,7 @@ pub fn phone_method(operation: &str) -> bool {
     !(operation.starts_with("terminal.")
         || operation.starts_with("voice.")
         || operation.starts_with("remote.")
+        || operation.starts_with("projectRelease.")
         || (operation.starts_with("native.")
             && !matches!(operation, "native.query" | "native.board"))
         || operation.starts_with("notifications.")
@@ -677,6 +681,7 @@ fn authorize_body(body: Value, phone: bool) -> Result<Call, String> {
                 return Err(refused());
             }
         }
+        "projectRelease.propose" | "projectRelease.show" | "projectRelease.approve" | "projectRelease.run" | "projectRelease.status" => project_release(&call.operation, &call.message)?,
         "projects.status" | "projects.activate" => {
             let map = call.message.as_object().ok_or_else(refused)?;
             if map.len() != 1 {
@@ -853,6 +858,9 @@ fn authorize_body(body: Value, phone: bool) -> Result<Call, String> {
             workspace_protocol::validate("Identity", &call.message["requestId"])
                 .map_err(|_| refused())?;
         }
+        "sidebar.read" | "sidebar.markSeen" => {
+            workspace_protocol::sidebar::parse(&call.operation, call.message.clone()).map_err(|_| refused())?;
+        }
         "native.query" | "native.board" => {
             workspace_protocol::core::decode_native_query(
                 &serde_json::to_vec(&call.message).map_err(|_| refused())?,
@@ -920,6 +928,20 @@ mod tests {
                 "native.query",
                 read(json!({"target":"t","cursor":null,"limit":100,"before":"x"}))
             ));
+        }
+    }
+
+    #[test]
+    fn sidebar_requests_cross_both_bridges_only_in_their_closed_shape() {
+        for allowed in [desktop, phone] {
+            assert!(allowed("sidebar.read", json!({"projectId":"p"})));
+            assert!(allowed("sidebar.markSeen", json!({"projectId":"p", "marks":[
+                {"row":"t:task","code":"0123456789abcdef"}
+            ]})));
+            assert!(!allowed("sidebar.read", json!({"projectId":"p","checkout":"/tmp"})));
+            assert!(!allowed("sidebar.markSeen", json!({"projectId":"p","marks":[
+                {"row":"t:task","code":"task content"}
+            ]})));
         }
     }
 
@@ -1295,5 +1317,43 @@ mod tests {
         }
         assert!(desktop("owner_actions.act", act("terminal")));
         assert!(!phone("owner_actions.act", act("terminal")));
+    }
+}
+
+fn project_release(operation: &str, params: &Value) -> Result<(), String> {
+    let map = params.as_object().ok_or_else(refused)?;
+    workspace_protocol::validate("Identity", &params["projectId"]).map_err(|_| refused())?;
+    match operation {
+        "projectRelease.propose" | "projectRelease.show" if map.len() == 1 => Ok(()),
+        "projectRelease.run" | "projectRelease.status" if map.len() == 2 => {
+            workspace_protocol::validate("Identity", &params["taskId"]).map_err(|_| refused())
+        }
+        "projectRelease.approve"
+            if map.len() == 2 + usize::from(map.contains_key("acknowledgeUnmappedRules"))
+                && params["expectedRevision"].as_str().is_some_and(|revision| {
+                    revision.len() == 64 && revision.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+                && map.get("acknowledgeUnmappedRules").is_none_or(Value::is_boolean) => Ok(()),
+        _ => Err(refused()),
+    }
+}
+
+#[test]
+fn project_release_owner_operations_require_exact_desktop_requests() {
+    use serde_json::json;
+    for (operation, message) in [
+        ("projectRelease.propose", json!({"projectId":"p"})),
+        ("projectRelease.show", json!({"projectId":"p"})),
+        ("projectRelease.approve", json!({"projectId":"p","expectedRevision":"c".repeat(64),"acknowledgeUnmappedRules":true})),
+        ("projectRelease.run", json!({"projectId":"p","taskId":"t"})),
+        ("projectRelease.status", json!({"projectId":"p","taskId":"t"})),
+    ] {
+        let body = json!({"operation":operation,"message":message});
+        assert!(authorize("main", "tauri://localhost", body.clone()).is_ok());
+        assert!(authorize_phone(body.clone()).is_err());
+        assert!(authorize("main", "https://example.invalid", body).is_err());
+        let mut invalid = message;
+        invalid["argv"] = json!(["gh", "workflow", "run"]);
+        assert!(authorize("main", "tauri://localhost", json!({"operation":operation,"message":invalid})).is_err());
     }
 }

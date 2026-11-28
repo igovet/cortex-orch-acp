@@ -1,5 +1,5 @@
-/* The phone shell. Every rule is scoped to html[data-shell="phone"], which only a phone shell sets, so the mouse desktop is
-   untouched. Sizes follow the approved Android mockups: buttons 40 px, icon buttons, rows and menu items 44 px, inputs 44 px. */
+/* Phone rules are shell-scoped; the drawer styles also apply to the narrow desktop/web layout.
+   Phone sizes: buttons 40 px; icon buttons, rows, menu items, and inputs 44 px. */
 
 /* The page is as tall as what the on-screen keyboard leaves (--ws-vh from visualViewport), inside the system bars. */
 html[data-shell="phone"] { --titlebar-h: 52px; --ctl-h: 40px; --ctl-h-dlg: 40px; --toolbar-h: 52px; --toolbar-h-sm: 44px; --bar-h: 56px; --bar-h-dlg: 60px; --bar-h-card: 48px; --section-h: 40px; --strip-min: 44px; }
@@ -16,22 +16,21 @@ html[data-shell="phone"] :is(.sb-scroll, .col-b, .wlist, .flist, .tree, .gscroll
 html[data-shell="phone"] :is(.home, .page, .create, .ready, .set-main, .launch) { padding-inline: 16px; margin-right: 0; }
 html[data-shell="phone"] :is(.d-scroll, .sp-scroll, .cf-scroll) { padding-right: 11px; }
 
-/* Title band: menu or Back, the title, one primary action. No tabs, window buttons or drag region. */
+/* Title band: menu, optional Back, the title, and the primary action. No tabs, window buttons or drag region. */
 html[data-shell="phone"] .ws-phonebar { gap: 4px; padding: 0 8px 0 4px; -webkit-app-region: no-drag; }
 html[data-shell="phone"] .ws-phonebar-t { flex: 1 1 auto; min-width: 0; padding-left: 4px; font-size: 16px; font-weight: 500; }
 html[data-shell="phone"] .ws-phonebar-a { display: flex; align-items: center; gap: 4px; flex: none; }
 html[data-shell="phone"] .workspace { grid-template-columns: minmax(0, 1fr); }
 html[data-shell="phone"] .workspace > .sidebar { display: none; }
 
-/* The sidebar as a drawer over the page, with a scrim that closes it. */
-html[data-shell="phone"] .ws-drawer-layer { position: fixed; inset: 0; z-index: 40; }
-html[data-shell="phone"] .ws-scrim { position: absolute; inset: 0; width: 100%; height: 100%; background: var(--scrim, rgba(0, 0, 0, .32)); }
-html[data-shell="phone"] .ws-drawer { position: absolute; inset: 0; display: flex; flex-direction: column; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); background: var(--bg-sidebar); }
-/* The menu's head is the title band's own box, so the button that opens the menu and the one that folds it stand on the same spot. */
-html[data-shell="phone"] .ws-drawer-h { display: flex; align-items: center; gap: 4px; flex: none; box-sizing: border-box; height: var(--titlebar-h); padding: 0 8px 0 4px; border-bottom: 1px solid var(--line); }
-/* Nothing in the menu is wider than the phone: its list scrolls up and down only. */
-html[data-shell="phone"] .ws-drawer .sb-scroll { overflow-x: hidden; }
-html[data-shell="phone"] .ws-drawer > .sidebar { flex: 1 1 auto; display: flex; width: 100%; border-right: 0; }
+/* Shared narrow navigation: leave a tappable strip of backdrop even on a phone. */
+.ws-drawer-layer { position: fixed; inset: 0; z-index: 40; }
+.ws-drawer-layer > .ws-scrim { position: absolute; inset: 0; width: 100%; height: 100%; background: var(--scrim, rgba(0, 0, 0, .32)); }
+.ws-drawer-layer > .ws-drawer { position: absolute; inset: 0 auto 0 0; width: min(360px, calc(100% - 44px)); display: flex; flex-direction: column; box-sizing: border-box; padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom) env(safe-area-inset-left); background: var(--bg-sidebar); }
+.ws-drawer-h { display: flex; align-items: center; gap: 4px; flex: none; box-sizing: border-box; height: var(--titlebar-h); padding: 0 8px 0 4px; border-bottom: 1px solid var(--line); }
+.ws-drawer .sb-scroll { overflow-x: hidden; }
+.ws-drawer .ws-resize { display: none; }
+.ws-drawer-layer > .ws-drawer > .sidebar { flex: 1 1 auto; display: flex; width: 100%; border-right: 0; }
 html[data-shell="phone"] .ws-machine-m { display: flex; align-items: center; gap: 10px; flex: 1 1 auto; min-width: 0; height: 100%; padding: 0 8px 0 4px; text-align: left; color: var(--fg); }
 html[data-shell="phone"] .ws-machine-m-t { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; line-height: 18px; }
 

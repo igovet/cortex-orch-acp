@@ -130,6 +130,18 @@ pub async fn complete(
     turn(launch, model, parameters, system, prompt, budget, None).await
 }
 
+/// A result answer uses the hardened, tool-free short-text session.
+pub async fn result_answer(
+    launch: LaunchSpec,
+    model: &str,
+    parameters: &BTreeMap<String, String>,
+    system: &str,
+    prompt: &str,
+    budget: Duration,
+) -> Result<String, &'static str> {
+    turn(launch, model, parameters, system, prompt, budget, None).await
+}
+
 /// Native Claude Code tools a side-chat session also goes without: it reads
 /// the checkout and nothing else, so it fetches and searches no network.
 pub const SIDE_CHAT_DISALLOWED_TOOLS: &[&str] = &["WebFetch", "WebSearch"];

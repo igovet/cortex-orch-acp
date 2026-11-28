@@ -139,6 +139,18 @@ it("shows a copyable full path outside the checkout, and requests native open on
   expect(document.activeElement).toBe(link);
 });
 
+it("selects an external path for manual copying when clipboard writes are unavailable", async () => {
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: vi.fn().mockRejectedValue(Error("denied")) } });
+  const [link] = await mountConversation("See /external/notes.txt:12:3.", vi.fn(async () => {}));
+  clickLink(link); await settle();
+  const panel = document.querySelector(".ws-path-pop")!;
+  panel.querySelector<HTMLButtonElement>("button")!.click(); await settle();
+  const field = panel.querySelector("textarea")!;
+  expect(field.value).toBe("/external/notes.txt");
+  expect(document.activeElement).toBe(field);
+  expect([field.selectionStart, field.selectionEnd]).toEqual([0, field.value.length]);
+});
+
 it("explains a missing file, leaves fenced text alone, and hands HTTPS and mail links off without changing the route", async () => {
   const open = vi.fn(async (_target: ResultTarget) => {});
   const links = await mountConversation("Check src/missing.ts and [Docs](https://example.invalid/docs) or [Mail](mailto:owner@example.invalid).\n\n```sh\ncat src/app.ts:42\n```", open);

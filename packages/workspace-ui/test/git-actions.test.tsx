@@ -510,3 +510,22 @@ describe("the band on screen", () => {
     ]);
   });
 });
+
+it("separates a local status refresh from fetching the project's remote", async () => {
+  const p = port(() => ({}));
+  const query = vi.spyOn(p.port, "query");
+  const { root } = await open(world(checkout(), null), "/m/local/p/p/git", p);
+  const actions = root.querySelector('[aria-label="Checkout status"]')!;
+  const refresh = actions.querySelector<HTMLButtonElement>('[aria-label="Refresh Git status"]')!;
+  const fetch = actions.querySelector<HTMLButtonElement>('[aria-label="Fetch"]')!;
+  expect(refresh.textContent).toBe("Refresh");
+  expect(fetch.textContent).toBe("Fetch");
+  expect(refresh.querySelector(".i-refresh")).toBeTruthy();
+  expect(fetch.querySelector(".i-cloud")).toBeTruthy();
+  query.mockClear();
+  refresh.click(); await settle();
+  expect(query).toHaveBeenCalledWith("project.facts", { projectId: "p", fresh: true, git: true });
+  expect(p.commands).toHaveLength(0);
+  fetch.click(); await settle();
+  expect(p.commands.map(c => c.payload)).toEqual([expect.objectContaining({ type: "git_fetch", projectId: "p" })]);
+});

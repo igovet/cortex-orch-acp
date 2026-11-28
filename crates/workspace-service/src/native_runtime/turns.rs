@@ -217,23 +217,6 @@ impl Runtime {
                     .automatic_coordinator_health(&self.host.root, &route)?;
             }
         }
-        // The owner's language (an explicit en/ru setting, otherwise the goal's language)
-        // is recorded in task_language and stated per role: owner-facing text follows it,
-        // worker-to-worker material stays English.
-        let t = task.to_owned();
-        let language = self
-            .host
-            .executor
-            .write(move |db| cortex_core::assignment_brief::record_language_tx(db, &t))?
-            .await
-            .map_err(|_| CoreError::Refused("native_host_closed"))??;
-        route.instructions.push('\n');
-        route.instructions.push_str(&if coordinator {
-            crate::native_instructions::coordinator_language_directive(language)
-        } else {
-            format!("Owner-selected response language: {language}. user_question_language: {language}. It applies only to \
-a question to the owner (question text and option labels). Write reports, report headings, summaries and every other message in English.")
-        });
         let mut prompt = prompt.to_owned();
         if self.host.workspace_state.is_some() {
             let t = task.to_owned();
@@ -274,7 +257,7 @@ a question to the owner (question text and option labels). Write reports, report
                 let routes = self.routes.clone();
                 if let Some(state) = state {
                     match self.host.executor.publication_wait(move |store| {
-                        let root = store.key().root().to_owned();
+                        let root = store.key().checkout_root().to_owned();
                         crate::machine::sprint_revision::coordinator_turn(store, &state, &t,
                             &|c| routes.sprint_route(&root, c).ok().flatten())
                     }).await {
@@ -550,23 +533,35 @@ a question to the owner (question text and option labels). Write reports, report
                         use crate::native_sessions::SessionWait;
                         match driver.wait_state().await? {
                             SessionWait::Ready => { driver.continue_answer().await?; },
-                            SessionWait::Open(retry) => {
+                            waiting @ (SessionWait::Open(_) | SessionWait::Command(_) | SessionWait::ExternalJob(_)) => {
+                                let (retry, monitor, external_job) = match waiting {
+                                    SessionWait::Open(retry) => (retry, None, false),
+                                    SessionWait::Command(done) => (None, Some(done), false),
+                                    SessionWait::ExternalJob(retry) => (Some(retry), None, true),
+                                    _ => unreachable!(),
+                                };
+                                let command_wait = monitor.is_some();
                                 #[cfg(test)]
-                                if is_worker {
+                                if is_worker && !command_wait && !external_job {
                                     self.host.guidance_question_wait.notify_one();
                                 }
                                 tokio::select! {
                                     _ = &mut wake => {},
+                                    _ = async move {
+                                        if let Some(mut done) = monitor {
+                                            let _ = done.wait_for(|settled| *settled).await;
+                                        }
+                                    }, if command_wait => {},
                                     _ = tokio::time::sleep(retry.unwrap_or_default()), if retry.is_some() => {},
                                     // A worker process that dies while its question is open is
                                     // noticed now, not when the answer arrives. The turn ends
                                     // and the exited process is settled; the lost-worker path
                                     // then replaces the assignment and retires its wait.
                                     _ = driver.process_exited(), if is_worker => return Ok("process_exited"),
-                                    next = driver.coordinator_guidance(true), if is_worker => {
+                                    next = driver.coordinator_guidance(true), if is_worker && !external_job => {
                                         driver.forward_coordinator_guidance(next?).await?;
                                     },
-                                    Some(message) = guidance.recv() => {
+                                    Some(message) = guidance.recv(), if !external_job => {
                                         let result = driver.prompt(&crate::native_owner_controls::guidance_prompt(&message)).await;
                                         driver.guidance_delivery(message, result.is_ok(), false).await?;
                                         result?;

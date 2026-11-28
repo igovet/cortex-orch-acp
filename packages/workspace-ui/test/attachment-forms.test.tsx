@@ -533,7 +533,7 @@ describe("dialogs and comments", () => {
     state.machines[0].connection = "connected";
     state.projects.push({ id: "p", machineId: state.machines[0].id, name: "Project", repository: "/p", openBranch: "dev", defaultBranch: "main" });
     state.messages.push(...(options.messages ?? []));
-    state.tasks.push({ ...draftTask(), status: options.status ?? "review", ...(options.conflict ? { executionId: "e", conflict: "conflict", merge: stoppedMerge() } : {}), checkout: { kind: "main", branch: "dev" }, result: { version: 1, digest: "d", summary: "R", checks: [], acceptanceAvailable: true, at: null, warnings: [] } as never });
+    state.tasks.push({ ...draftTask(), workspaceDigest: "d", status: options.status ?? "review", ...(options.conflict ? { executionId: "e", conflict: "conflict", merge: stoppedMerge() } : {}), checkout: { kind: "main", branch: "dev" }, result: { version: 1, digest: "d", summary: "R", checks: [], acceptanceAvailable: true, at: null, warnings: [] } as never });
     const script = scriptedPort({ capabilities: cap });
     let openDialog!: (d: WsDialog) => void;
     const root = document.createElement("div"); document.body.append(root);
@@ -621,8 +621,15 @@ describe("dialogs and comments", () => {
 
   it("the review discussion sends its files with the change request", async () => {
     const h = mount({ composer: true });
-    await typeAndAttach("review.png");
-    $<HTMLElement>('.dock [aria-label="Send and reopen"]')!.click();
+    fill("Ask about result v1", "See this");
+    pick(dock(), [new File(["bytes"], "review.png", { type: "image/png" })]);
+    await settled();
+    expect($<HTMLElement>('.dock button[aria-label="Ask about result v1"]')!.getAttribute("aria-disabled")).toBe("true");
+    expect(h.script.commands).toHaveLength(0);
+    dock().querySelectorAll<HTMLButtonElement>("button").forEach(b => { if (b.textContent === "Request changes…") b.click(); });
+    await settled();
+    expect($('dialog[open] .ws-att')?.textContent).toContain("review.png");
+    $<HTMLElement>('dialog[open] button[aria-label="Send and reopen"]')!.click();
     await settled();
     expect(commandOf(h.script, "request_changes")).toMatchObject({ text: "See this", attachments: [{ name: "review.png" }] });
   });

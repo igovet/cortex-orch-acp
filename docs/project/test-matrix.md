@@ -37,6 +37,21 @@ Focused no-paid checks for routing and delegation are the `cortex-core` routing/
 
 The separate namespace visibility cases require working user namespaces and remain explicit fail-closed outcomes when unavailable; fixtures are not relocated to pass (see [verification](verification.md#native-command-namespace-checks)).
 
+## Owner-approved project CI
+
+The project release tests use disposable Git projects and an offline GitHub
+response fixture. The core tests exercise owner approval, replay and explicit
+rollback, exact CI receipt binding, and invalidation after reopen. Workspace
+service tests cover policy discovery, the raw Git tree and index comparison,
+and failed or incomplete GitHub evidence. Desktop bridge tests cover the
+local-origin and paired-phone boundaries.
+
+```bash
+timeout --kill-after=5 600 ~/.cargo/bin/cargo test --locked --offline -p cortex-core --test project_release
+timeout --kill-after=5 600 ~/.cargo/bin/cargo test --locked --offline -p workspace-service --lib -- project_release github_release_evidence release_discovery
+timeout --kill-after=5 600 ~/.cargo/bin/cargo test --locked --offline -p workspace-client project_release
+```
+
 ## Local plugin prerequisites
 
 Before the default suite, run sequentially:

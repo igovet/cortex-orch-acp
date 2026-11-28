@@ -56,7 +56,11 @@ impl Sandbox {
             || root.starts_with(logical)
             || logical.starts_with(root)
             || !cortex_core::ProjectKey::new(root, cortex_core::StoreChannel::Release)
-                .is_ok_and(|key| key.root() == logical)
+                .and_then(|key| {
+                    let base = cortex_core::ProjectKey::new(logical, key.channel())?;
+                    Ok(key.root() == base.root() && key.root() != root)
+                })
+                .unwrap_or(false)
         {
             return Err(unavailable("invalid_worktree_view"));
         }

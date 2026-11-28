@@ -23,10 +23,23 @@ mod testrun;
 mod toml;
 mod tools;
 mod update_signing;
+// Share the pure display mapping without making the build tool depend on the protocol crate.
+#[path = "../../workspace-protocol/src/worker_labels.rs"]
+mod worker_labels;
 
 use json::Res;
 use std::path::PathBuf;
 use std::process::ExitCode;
+
+fn fixture_worker_label() -> std::borrow::Cow<'static, str> {
+    // The native fake engine plans a general worker; fill_plan_choices supplies no competencies.
+    worker_labels::display_label("general", [])
+}
+
+#[test]
+fn fixture_worker_label_is_the_visible_label_not_the_role_id() {
+    assert_eq!(fixture_worker_label(), "Developer");
+}
 
 const USAGE: &str = "usage: cortex-xtask <command> [options]
 
@@ -57,6 +70,7 @@ build helpers:
   npm-ci
   build-deb             [--release|--local-release|--ci-dev] [--engine docker|podman] [--jobs N] [--build-stamp S]
                         [--test-workspace] [--check-install] [--check-installed --prior-archive P] [--resume ID]
+                        [--output-root DIR] [--verified-source-inputs FILE]
   installed-gate        --archive A --prior-archive P --evidence D [--channel dev|release] [--native-engine F]
                         [--display both|x11|wayland] [--close-cycles N]   installed real-input acceptance (Docker)
   rendered-image        [--tag T]   the Python-free rendered-check image (WebKitGTK, Xvfb, Openbox, xdotool, session bus)

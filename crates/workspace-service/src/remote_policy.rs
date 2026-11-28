@@ -90,6 +90,12 @@ pub fn allowed(method: &str, params: &Value) -> bool {
     if method == "machine.call" {
         return machine_call_allowed(params);
     }
+    if method == "workspace" && params["payload"].get("projectReleaseQualification").is_some() {
+        return false;
+    }
+    if matches!(method, "sidebar.read" | "sidebar.markSeen") {
+        return workspace_protocol::sidebar::parse(method, params.clone()).is_ok();
+    }
     if method == "askpass.answer" {
         return sudo_answer_allowed(params, crate::native_askpass::phone_allowed());
     }
@@ -170,7 +176,8 @@ pub fn machine_operation_allowed(op: &str, params: &Value) -> bool {
             Some("short_text_poll") => params["taskId"].is_string(),
             // The owner's side chat about one task is read-only and never reaches the task, so
             // the phone may ask and read it like the task drafts above; always for one named task.
-            Some("side_question" | "side_chat_poll" | "side_chat_history" | "side_chat_clear") => {
+            Some("side_question" | "side_chat_poll" | "side_chat_history" | "side_chat_clear"
+                | "result_question" | "result_qa_poll" | "result_qa_history") => {
                 params["taskId"].is_string()
             }
             _ => true,
@@ -269,7 +276,8 @@ mod tests {
 
     #[test]
     fn the_side_chat_is_offered_to_the_phone_for_a_named_task_only() {
-        for action in ["side_question", "side_chat_poll", "side_chat_history", "side_chat_clear"] {
+        for action in ["side_question", "side_chat_poll", "side_chat_history", "side_chat_clear",
+            "result_question", "result_qa_poll", "result_qa_history"] {
             assert!(machine("product.task", json!({"action":action,"taskId":"task"})), "{action}");
             assert!(!machine("product.task", json!({"action":action})), "{action}");
         }
@@ -376,6 +384,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn paired_phone_sidebar_requests_are_allowed_only_in_their_closed_shape() {
+        assert!(allowed("sidebar.read", &json!({"projectId":"p"})));
+        assert!(allowed("sidebar.markSeen", &json!({"projectId":"p",
+            "marks":[{"row":"t:task","code":"0123456789abcdef"}]})));
+        assert!(!allowed("sidebar.markSeen", &json!({"projectId":"p",
+            "marks":[{"row":"t:task","code":"result contents"}]})));
+        assert!(!allowed("sidebar.delete", &json!({"projectId":"p"})));
+    }
+
     /// Exactly one notification method crosses the tunnel: the phone's read-only moments
     /// subscription, with no parameters. A desktop window's report, claim and take do not.
     #[test]
@@ -437,4 +455,14 @@ mod tests {
             json!({"action":"start","kind":"clone","id":"a"})
         ));
     }
+}
+
+#[test]
+fn project_release_owner_authority_cannot_cross_the_phone_tunnel() {
+    use serde_json::json;
+    assert!(!allowed("projectRelease.propose", &json!({"projectId":"p"})));
+    assert!(!allowed("projectRelease.approve", &json!({"projectId":"p","expectedRevision":"c".repeat(64)})));
+    assert!(!allowed("projectRelease.run", &json!({"projectId":"p","taskId":"t"})));
+    assert!(!allowed("workspace", &json!({"operation":"tasks.create","payload":{"projectReleaseQualification":{"policyId":"p","policyVersion":"v"}}})));
+    assert!(allowed("workspace", &json!({"operation":"tasks.create","payload":{"description":"ordinary"}})));
 }

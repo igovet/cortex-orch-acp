@@ -260,6 +260,7 @@ pub async fn run(
             if let Some(root) = root {
                 if let Some(store) = context::open(root, cortex_core::OpenMode::LiveReadOnly)? {
                     super::task_rework::project(&store, project, &mut saved, true)?;
+                    super::task_facts::release_board(&store, root, project, &mut saved).await?;
                 }
             }
             Ok(

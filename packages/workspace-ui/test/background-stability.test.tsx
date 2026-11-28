@@ -236,13 +236,11 @@ describe("a background update keeps every screen as the owner left it", () => {
       // Latest stands in the worker's dock exactly while the feed does not follow.
       const latest = () => $<HTMLButtonElement>(".dock-w .new-pill");
       const pick = async (id: string) => {
-        const select = $<HTMLSelectElement>(".ws-worker-picker select")!;
-        select.value = id;
-        select.dispatchEvent(new Event("change", { bubbles: true }));
+        $<HTMLButtonElement>(`.ws-worker-pop [data-worker="${id}"]`)!.click();
         await settle();
       };
-      const other = [...$<HTMLSelectElement>(".ws-worker-picker select")!.options]
-        .map(option => option.value).find(id => !["w-be2", "verification", "cortex"].includes(id))!;
+      const other = [...document.querySelectorAll<HTMLElement>(".ws-worker-pop [data-worker]")]
+        .map(option => option.dataset.worker!).find(id => !["w-be2", "verification", "cortex"].includes(id))!;
       expect(other).toBeDefined();
       expect(stream().scrollTop).toBe(3800);
       scrolledTo(stream(), 250);

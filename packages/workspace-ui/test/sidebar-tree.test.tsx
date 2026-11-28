@@ -154,6 +154,8 @@ it("lists owner-action rows once across standalone work and sprint modes", async
       pause: { eventId: "cap", kind: "continuation_cap", reason: "continuation_cap" },
     } }),
     task("paused-by-you", { status: "paused" }),
+    task("coarse-owner-wait", { status: "needs_you" }),
+    task("finished", { status: "done" }),
     task("failed", { status: "failed" }),
     task("cancelled", { status: "cancelled", sprintId: "idle" }),
     task("archived", { archive: { at: 1, previousStatus: "working" } }),
@@ -178,11 +180,16 @@ it("lists owner-action rows once across standalone work and sprint modes", async
     decision("suspended", { suspended: true }), decision("unavailable", { kind: "permission", unavailable: "Stale" }),
     decision("withdrawn", { withdrawn: true }), decision("unconfirmed")];
   const port = await mount(s, `/m/${LOCAL_MACHINE_ID}`);
+  const badge = () => document.querySelector(".sidebar .proj .sig")?.textContent;
+  expect(badge()).toBe("Needs you 7");
   await showActive();
+  expect(badge()).toBe("Needs you 7");
   const shown = () => [...active()!.querySelectorAll<HTMLAnchorElement>('.task-row[href*="/t/"]')].map(a => a.href.split("/").pop()).sort();
-  const expected = ["running-question", "idle-question", "standalone-question", "permission-only", "continuation", "paused-by-you", "working", "review", "merge"].sort();
+  const expected = ["running-question", "idle-question", "standalone-question", "permission-only", "continuation", "paused-by-you", "coarse-owner-wait", "failed", "cancelled", "suspended",
+    "unavailable", "withdrawn", "working", "review", "merge"].sort();
   expect(shown()).toEqual(expected);
   expect(active()!.querySelector('[href$="/t/idle-question"]')?.classList.contains("in-sprint")).toBe(true);
+  expect(active()!.querySelector('[href$="/t/unavailable"] .sig')?.textContent).toBe("Needs you");
   // Once a permission is answered, the still-working task moves back to Working, not both groups.
   port.emit(projection("2", { ...s, sessions: s.sessions.map(session => session.taskId !== "permission-only" ? session : {
     ...session, decisions: session.decisions.map(d => ({ ...d, answer: { text: "Allowed", at: 1 } })),
@@ -192,7 +199,7 @@ it("lists owner-action rows once across standalone work and sprint modes", async
 
 it("filters the phone drawer tree and removes its last project when work ends", async () => {
   const s = world();
-  s.tasks[0].status = "stopping";
+  s.tasks[0].status = "needs_you";
   s.sprints = [sprintOf("current", "manual", ["t"]), sprintOf("empty", "manual", [])];
   const phone: PhoneFrame = { kind: "phone", machine: () => ({ name: "Desk", state: "connected", path: "direct", lastConnectedAt: 1 }), openMachines() {}, openSettings() {}, retry() {}, attach() {} };
   const port = await mount(s, `/m/${LOCAL_MACHINE_ID}`, phone);
@@ -202,7 +209,8 @@ it("filters the phone drawer tree and removes its last project when work ends", 
   expect(drawer.querySelector('[aria-label="Sort projects"]')).toBeTruthy();
   expect(drawer.querySelector('[aria-label="Actions for sprint current sprint"]')).toBeTruthy();
   expect(drawer.querySelector('[aria-label="Actions for sprint empty sprint"]')).toBeNull();
-  expect(drawer.querySelector(".in-sprint .sig")?.textContent).toBe("Stopping");
+  expect(drawer.querySelector(".proj .sig")?.textContent).toBe("Needs you 1");
+  expect(drawer.querySelector(".in-sprint .sig")?.textContent).toBe("Needs you");
   port.emit(projection("2", { ...s, tasks: [{ ...s.tasks[0], status: "done" }] })); await settle();
   expect(active()!.querySelector(".proj")).toBeNull();
   switchView("Projects").click(); await settle();

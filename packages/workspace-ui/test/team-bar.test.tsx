@@ -31,6 +31,20 @@ async function mount(state: WorkspaceState) {
 const bar = () => document.querySelector<HTMLElement>(".ws-team");
 const menu = () => document.getElementById(document.querySelector(".ws-team-all")!.getAttribute("popovertarget")!)!;
 
+it("shows the service role label in the plan, worker list and live status", async () => {
+  const state = world([worker({ role: "general", roleLabel: "Frontend / UX developer", competencies: ["frontend", "ux"] })]);
+  state.tasks[0].workerPlan = { revision: 3, note: "", nodes: [
+    { id: "ui", title: "Build the page", who: "general", roleLabel: "Frontend / UX developer", workerId: "w" },
+    { id: "audit", title: "Check permissions", who: "explorer", roleLabel: "Security investigator", workerId: null },
+  ] };
+  await mount(state);
+  expect(bar()?.querySelector(".ws-team-role")?.textContent).toBe("Frontend / UX developer");
+  expect(menu().querySelector(".wrow .role")?.textContent).toBe("Frontend / UX developer");
+  expect(document.querySelector(".ws-working")?.textContent).toContain("Waiting for Frontend / UX developer");
+  [...document.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent?.includes("Plan r3: 0 of 2 done"))!.click();
+  expect([...document.querySelectorAll(".node .who")].map(n => n.textContent)).toEqual(["Frontend / UX developer", "Security investigator"]);
+});
+
 it("shows no team bar and no workers block in the feed while a task has no workers", async () => {
   await mount(world([]));
   expect(document.querySelector(".timeline .ai")).not.toBeNull();

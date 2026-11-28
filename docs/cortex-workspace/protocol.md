@@ -125,6 +125,18 @@ The first implementation covers only the subset below. It is the contract of [CW
 `service.capabilities`, `service.subscribe`, `service.stop`, `projects.register`, `projects.rename`,
 `projects.list`, `projects.status`, `projects.activate`, `projects.resynchronize`, `executions.cancel`,
 `executions.prompt`, `executions.control`, `directories.search`, `directories.cancel` and `machine.call`.
+The independent display-state capability is advertised by both `sidebar.read`
+and `sidebar.markSeen` in `service.capabilities.methods`. A read takes
+`{projectId}`; a mark takes `{projectId, marks, baseline?}`. A mark is a row
+ID (prefixed with `t:` for a task, `s:` for a sprint or `m:` for a sprint
+member summary) and a lowercase 16-digit hex `code`. An optional baseline
+array is applied only on the first initialization; the two arrays together
+are limited to 4096 marks. Both methods return `{initialized, marks}` for
+the named registered project. The service commits distinct marks before
+notifying existing subscribers with `{type:"sidebar_seen", projectId}`;
+clients reread the project’s marks, not its board. Reconnect or subscription
+resync also rereads marks. Both methods are available to the paired owner
+through the remote allowlist. They do not carry any task-lifecycle authority.
 `executions.cancel` resolves the public execution through the adapter and requests cancellation only of
 its bound ACP session; the response says that cancellation was requested, not that the run has stopped.
 `executions.prompt` durably captures an identified owner message through the existing steering path,
@@ -365,6 +377,13 @@ restores them. See [attachment behavior and limits](local-task-execution.md#atta
 
 **Results.** A result has a result identity and version, an execution binding, text, evidence references and digests, checks with explicit outcomes, and an optional observed workspace digest. A missing check is `not_run` or unknown, never a pass. `sequenceNumber` is the plain result ordinal displayed to the owner (first result is v1); the entity `version` remains separate for reconciliation and digest binding. Acceptance and merge are not part of the result contract.
 
+**Worker display metadata.** In native machine facts, General and Explorer workers may carry optional
+`roleLabel` and `competencies` alongside the unchanged `role`. The scoped product facts can also carry
+a task's current accepted `workerPlan`, including node labels before dispatch. These fields describe
+presentation, not identity or authority. Clients can read older replies without them. The same
+label is used as the display author when the runtime publishes an inline worker result; published
+reports and caller-supplied author metadata are not rewritten.
+
 **Worker activity and delivery.** The machine helper projects real assignment, prose, tool and
 command-control rows. One attempt-bound continuation pages both task events and command-control/guidance,
 carrying both namespace positions. A worker DTO is bounded to 64 KiB and 200 combined events; snapshots
@@ -404,3 +423,17 @@ the frame budget.
 **Limits, version 1.** 50 task summaries per page; 100 events or history rows per page; 64 KiB of content per response page; 8 MiB per local JSON frame; 32,000 characters per description or answer; request identities of at most 128 characters. Oversized content is marked unavailable or delivered through bounded text pages; it is never silently truncated.
 
 **Version.** The public wire version is 1.12 (prior fingerprints remain in the lock), independent of the product version and of ACP protocol version 1. The schema is canonical JSON Schema 2020-12 with a committed fingerprint. Commands are strict; responses may add fields.
+
+
+### Local project release policy controls
+
+The desktop advertises the `projectRelease.propose`, `projectRelease.show`,
+`projectRelease.approve`, `projectRelease.run`, and `projectRelease.status`
+service methods. The proposal and show methods take `projectId`. Approval
+also takes the reviewed `expectedRevision` and an optional
+`acknowledgeUnmappedRules` decision. Run and status take `projectId` and
+`taskId`. A designated `tasks.create` carries
+`projectReleaseQualification` with one approved `policyId` and
+`policyVersion`. The paired phone cannot approve, inspect or opt into the
+local policy controls. See [verification](../project/verification.md#discovering-project-release-checks)
+for the owner flow and CLI.
