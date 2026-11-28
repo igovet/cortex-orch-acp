@@ -1753,6 +1753,134 @@ use serde_json::{json, Value};
 use std::{io, path::PathBuf, sync::Arc};
 use crate::machine::merge_control::{MergeTask, Prepared, Settlement};
 
+/// Recognize only a complete, standalone status question. In particular,
+/// punctuation, extra lines or attachments must never hide a steering request.
+fn standalone_status_question(request: &Value, has_capture: bool) -> bool {
+    if has_capture
+        || !matches!(request["action"].as_str(), Some("prompt" | "incoming_prompt"))
+        || !request["attachments"].is_null()
+            && !request["attachments"].as_array().is_some_and(Vec::is_empty)
+        || request.as_object().is_none_or(|fields| {
+            fields.keys().any(|key| !matches!(
+                key.as_str(), "projectId" | "executionId" | "requestId" | "action" | "text" | "attachments"
+            ))
+        })
+    {
+        return false;
+    }
+    let Some(text) = request["text"].as_str().filter(|text| text.len() <= 160) else {
+        return false;
+    };
+    matches!(
+        text.trim().to_lowercase().as_str(),
+        "status?" | "task status?" | "what is the status?" | "what's the status?"
+            | "what is the task status?" | "what's the task status?"
+            | "what are you waiting for?" | "why are you waiting?"
+            | "статус?" | "статус задачи?" | "какой статус?" | "какой статус задачи?"
+            | "как продвигается задача?" | "чего ждёшь?" | "чего ждешь?"
+            | "чего ты ждёшь?" | "чего ты ждешь?" | "чего ты ждешь сейчас?"
+    )
+}
+
+fn answer_wait_status(
+    store: &cortex_core::Store,
+    project: &str,
+    execution: &str,
+    request: &Value,
+) -> CoreResult<Option<Value>> {
+    const OPERATION: &str = "native_owner_wait_status";
+    let request_id = request["requestId"].as_str().ok_or(CoreError::Refused("invalid_request"))?;
+    let text = request["text"].as_str().ok_or(CoreError::Refused("invalid_request"))?;
+    store.write(|db| {
+        let binding = control::binding(db, &store.key().checkout_root().to_string_lossy(), project, &actor(), execution)?;
+        let (state, revision) = domain::task_tx(db, &binding.task)?;
+        let answered: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_requests
+             WHERE task_id=? AND actor=? AND request_key=? AND operation=?)",
+            (&binding.task, &binding.owner.owner, request_id, OPERATION), |r| r.get(0),
+        )?;
+        if answered {
+            return lifecycle::request_tx(db, &binding.task, &binding.owner.owner, request_id,
+                OPERATION, request, || Err(CoreError::Refused("native_status_receipt_missing"))).map(Some);
+        }
+        if state != cortex_core::TaskState::Executing {
+            return Ok(None);
+        }
+        let mut kinds = std::collections::BTreeSet::new();
+        for wait in lifecycle::waits::projection_tx(db, &binding.task)? {
+            if wait["revision"] != revision || wait["owner_epoch"] != binding.owner.epoch
+                || wait["status"] != "open" || !lifecycle::waits::valid_tx(db, &wait)?
+            {
+                continue;
+            }
+            let kind = match wait["kind"].as_str() {
+                Some("command") if wait["continuation_required"] == true => "interrupted_command",
+                Some("command") => "command",
+                Some("external_job") => "external_job",
+                Some("access") => "access",
+                None | Some("question") => "question",
+                _ => "unknown",
+            };
+            kinds.insert(kind);
+        }
+        if kinds.is_empty() {
+            return Ok(None);
+        }
+        let ru = domain::task_language_tx(db, &binding.task)? == "ru";
+        let prefix = if ru {
+            "Статус исполнения: задача выполняется."
+        } else {
+            "Runtime status: the task is in execution."
+        };
+        let mut answer = prefix.to_owned();
+        for kind in kinds {
+            let line = match (ru, kind) {
+                (true, "interrupted_command") => "Ожидание команды прервано. Продолжение прежнего сеанса не подтверждено.",
+                (false, "interrupted_command") => "A command wait was interrupted. Continuation of the earlier session is unconfirmed.",
+                (true, "command") => "Исполнитель ждёт результата команды.",
+                (false, "command") => "A worker is waiting for a command outcome.",
+                (true, "external_job") => "Исполнитель ждёт результата внешнего задания.",
+                (false, "external_job") => "A worker is waiting for an external job outcome.",
+                (true, "access") => "Исполнитель ждёт разрешения на действие.",
+                (false, "access") => "A worker is waiting for an access decision.",
+                (true, "question") => "Исполнитель ждёт ответа на вопрос.",
+                (false, "question") => "A worker is waiting for an answer.",
+                (true, _) => "У исполнителя есть открытое ожидание.",
+                (false, _) => "A worker has an open wait.",
+            };
+            answer.push(' ');
+            answer.push_str(line);
+        }
+        lifecycle::request_tx(db, &binding.task, &binding.owner.owner, request_id, OPERATION, request, || {
+            let event = lifecycle::event_tx(db, &binding.task, "NATIVE_OWNER_WAIT_STATUS",
+                json!({"request":request_id,"revision":revision,"state":state}))?;
+            let sessions = db.prepare(
+                "SELECT session_id FROM acp_host_sessions WHERE task_id=? AND
+                 (session_id=? OR json_extract(client_info,'$.name')='cortex-rust-acp')",
+            )?.query_map((&binding.task, &binding.session), |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let at = cortex_core::now();
+            for session in sessions {
+                let seq: i64 = db.query_row(
+                    "SELECT coalesce(max(seq),-1)+1 FROM (
+                     SELECT seq FROM host_transcript WHERE session_id=?1 UNION ALL
+                     SELECT seq FROM host_updates WHERE session_id=?1)",
+                    [&session], |r| r.get(0),
+                )?;
+                db.execute(
+                    "INSERT INTO host_transcript(session_id,seq,kind,text,message_id,created_at)
+                     VALUES (?1,?2,'user_message',?3,NULL,?5),
+                            (?1,?2+1,'agent_message',?4,?6,?5)",
+                    (&session, seq, text, &answer, &at, format!("wait-status:{event}")),
+                )?;
+            }
+            Ok(json!({"outcome":"recorded","native":true,"state":state,
+                "entityVersion":domain::pause_version_tx(db, &binding.task)?.to_string(),
+                "waitStatus":answer}))
+        }).map(Some)
+    })
+}
+
 struct BoundMerge {
     binding: control::Binding,
     root: PathBuf,
@@ -2027,10 +2155,25 @@ impl Runtime {
         let request = control::canonical_request(request, capture.as_ref()).map_err(err)?;
         let p = project.clone();
         let r = request.clone();
+        let status = planning.is_none() && standalone_status_question(&r, capture.is_some());
+        let state = self.host.workspace_state.clone();
         if let Some(receipt) = self
             .host
             .executor
-            .publication(move |s| control::replay(s, &p, &actor(), &r))
+            .publication(move |store| {
+                let replay = control::replay(store, &p, &actor(), &r)?;
+                if replay.is_some() || !status {
+                    return Ok(replay);
+                }
+                let execution = r["executionId"].as_str().ok_or(CoreError::Refused("invalid_execution"))?;
+                let answer = || answer_wait_status(store, &p, execution, &r);
+                match state.as_ref() {
+                    Some(state) => crate::machine::task_rework::with_plain_prompt_guard(
+                        store, state, &p, execution, None, None, answer,
+                    ),
+                    None => answer(),
+                }
+            })
             .map_err(err)?
             .await
             .map_err(|_| failure("native_host_closed"))?
