@@ -9,7 +9,7 @@ const E4 = ["low", "medium", "high", "xhigh"], E5 = [...E4, "max"];
 const m = (id: string, label: string, efforts = E4, observed = true) => ({ id, label, efforts, observed });
 /** What the engines report in the fixture. It includes models outside the preset allowlist, as a real catalogue does. */
 export const CATALOGUE_MODELS = {
-  "claude-agent-acp": [m("opus", "Opus"), m("fable", "Fable"), m("sonnet", "Sonnet"), m("haiku", "Haiku", E5), m("claude-opus-4-8", "Opus 4.8"), m("claude-sonnet-4-6", "Sonnet 4.6"), m("claude-haiku-4-5-20251001", "Haiku 4.5", E5)],
+  "claude-agent-acp": [m("opus", "Opus"), m("fable", "Fable"), m("sonnet", "Sonnet"), m("claude-sonnet-5", "Sonnet 5"), m("haiku", "Haiku", E5), m("claude-opus-4-8", "Opus 4.8"), m("claude-sonnet-4-6", "Sonnet 4.6"), m("claude-haiku-4-5-20251001", "Haiku 4.5", E5)],
   "codex-acp": [m("gpt-6.2-sol", "GPT-6.2 Sol"), m("gpt-6.2-astra", "GPT-6.2 Astra"), m("gpt-6-luna", "GPT-6 Luna", E5), m("gpt-6.1-terra", "GPT-6.1 Terra"), m("gpt-6-sol", "GPT-6 Sol"), m("gpt-5.6-terra", "GPT-5.6 Terra")],
   opencode: [],
 };
@@ -19,9 +19,9 @@ export const newCatalogue = (): Record<EngineKey, EngineCatalogue> => {
 };
 
 const pol = (p: Partial<ModelPolicy>): ModelPolicy => ({ ...NEUTRAL_POLICY, ...p });
-/** Sonnet's and Sol's per-tier worker effort ranges from the preset (Sol has no light tier). */
-const WORKER_RANGES = { deep: { min: "high", max: "xhigh" }, standard: { min: "medium", max: "xhigh" }, light: { min: "medium", max: "high" } };
-const SOL_RANGES = { deep: WORKER_RANGES.deep, standard: WORKER_RANGES.standard };
+const WORKER_RANGES = { deep: { min: "high", max: "xhigh" }, standard: { min: "medium", max: "xhigh" } };
+const FLAGSHIP_DEEP = { flagship: WORKER_RANGES.deep, deep: WORKER_RANGES.standard };
+const INVESTIGATION_LIGHT = { light: WORKER_RANGES.deep };
 /** The coordinator's categories and ranges from the preset, apart from the worker tiers. */
 const COORDINATOR_RANGES = { flagship: { min: "high", max: "xhigh" }, deep: { min: "medium", max: "high" }, standard: { min: "medium", max: "medium" }, light: { min: "low", max: "low" } };
 const emptyEngine = (): EngineRules => ({ enabled: [], auto: [], tiers: {}, policy: {}, quota: [] });
@@ -32,25 +32,26 @@ export const presetRouting = (): RoutingRules => ({
   engines: {
     "claude-agent-acp": {
       enabled: ["opus", "haiku", "sonnet"],
-      auto: ["opus", "fable", "haiku", "sonnet"],
-      tiers: { "fable": ["flagship"], "haiku": ["light"], "opus": ["flagship", "deep"], "sonnet": ["deep", "standard", "light"] },
+      auto: ["opus", "fable", "claude-sonnet-5", "haiku", "sonnet"],
+      tiers: { "claude-sonnet-5": ["standard", "light"], "fable": ["flagship"], "haiku": ["light"], "opus": ["flagship", "deep"], "sonnet": ["deep", "standard"] },
       policy: {
+        "claude-sonnet-5": pol({ effortFloor: "medium", maxEffort: "xhigh", preferredFor: ["implementation_frontend", "investigation", "review", "analysis", "operations", "writing", "debugging", "testing", "design", "planning", "implementation_backend"] }),
         "fable": pol({ effortFloor: "low", maxEffort: "high", preferredFor: ["design"], requestNames: ["fable", "фейбл", "фэйбл"] }),
-        "haiku": pol({ effortFloor: "high", maxEffort: "max", effortLadder: ["high", "xhigh", "max"], preferredFor: ["investigation"] }),
-        "opus": pol({ effortFloor: "medium", maxEffort: "xhigh", preferredFor: ["design", "planning", "implementation_frontend_design", "review", "implementation_backend", "implementation_frontend", "consultation"], requestNames: ["opus", "опус"] }),
+        "haiku": pol({ effortFloor: "high", maxEffort: "max", effortLadder: ["high", "xhigh", "max"], tierEfforts: INVESTIGATION_LIGHT, preferredFor: ["investigation"] }),
+        "opus": pol({ effortFloor: "medium", maxEffort: "xhigh", tierEfforts: FLAGSHIP_DEEP, preferredFor: ["design", "planning", "implementation_frontend_design", "review", "implementation_backend", "implementation_frontend", "consultation"], requestNames: ["opus", "опус"] }),
         "sonnet": pol({ effortFloor: "medium", maxEffort: "xhigh", tierEfforts: WORKER_RANGES, preferredFor: ["implementation_backend", "implementation_frontend", "operations", "debugging", "planning", "analysis", "review", "testing", "writing", "implementation_frontend_design"] }),
       },
-      quota: [{ window: "seven_day_opus", models: ["opus"] }, { window: "seven_day_sonnet", models: ["sonnet"] }, { window: "seven_day_fable", models: ["fable"] }, { window: "seven_day_haiku", models: ["haiku"] }],
+      quota: [{ window: "seven_day_opus", models: ["opus"] }, { window: "seven_day_sonnet", models: ["claude-sonnet-5"] }, { window: "seven_day_fable", models: ["fable"] }, { window: "seven_day_haiku", models: ["haiku"] }],
     },
     "codex-acp": {
       enabled: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna", "gpt-6.1-terra"],
       auto: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna", "gpt-6.1-terra"],
-      tiers: { "gpt-6-luna": ["light"], "gpt-6.1-terra": ["standard", "light"], "gpt-6.2-astra": ["flagship", "deep"], "gpt-6.2-sol": ["deep", "standard"] },
+      tiers: { "gpt-6-luna": ["light"], "gpt-6.1-terra": ["light"], "gpt-6.2-astra": ["flagship", "deep"], "gpt-6.2-sol": ["deep", "standard"] },
       policy: {
-        "gpt-6-luna": pol({ effortFloor: "high", maxEffort: "max", effortLadder: ["high", "xhigh", "max"], preferredFor: ["investigation"] }),
-        "gpt-6.1-terra": pol({ effortFloor: "medium", maxEffort: "high", preferredFor: ["testing", "debugging", "implementation_backend", "implementation_frontend", "operations", "investigation", "review", "design", "planning", "analysis"] }),
-        "gpt-6.2-astra": pol({ effortFloor: "low", maxEffort: "high", preferredFor: ["design", "planning", "review", "implementation_frontend_design", "implementation_backend", "implementation_frontend", "consultation"], requestNames: ["astra", "астр"] }),
-        "gpt-6.2-sol": pol({ effortFloor: "medium", maxEffort: "xhigh", tierEfforts: SOL_RANGES, preferredFor: ["implementation_backend", "implementation_frontend", "planning", "review", "operations", "analysis", "investigation", "writing", "debugging", "testing", "implementation_frontend_design"] }),
+        "gpt-6-luna": pol({ effortFloor: "high", maxEffort: "max", effortLadder: ["high", "xhigh", "max"], tierEfforts: INVESTIGATION_LIGHT, preferredFor: ["investigation"] }),
+        "gpt-6.1-terra": pol({ effortFloor: "medium", maxEffort: "high", tierEfforts: { light: WORKER_RANGES.standard }, preferredFor: ["testing", "debugging", "implementation_backend", "implementation_frontend", "operations", "review", "design", "planning", "analysis"] }),
+        "gpt-6.2-astra": pol({ effortFloor: "low", maxEffort: "high", tierEfforts: FLAGSHIP_DEEP, preferredFor: ["design", "planning", "review", "implementation_frontend_design", "implementation_backend", "implementation_frontend", "consultation"], requestNames: ["astra", "астр"] }),
+        "gpt-6.2-sol": pol({ effortFloor: "medium", maxEffort: "xhigh", tierEfforts: WORKER_RANGES, preferredFor: ["implementation_backend", "implementation_frontend", "planning", "review", "operations", "analysis", "writing", "debugging", "testing", "implementation_frontend_design"] }),
       },
       quota: [],
     },

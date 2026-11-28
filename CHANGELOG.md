@@ -4,6 +4,8 @@ Entries record changes as they were made. Files, commands and tests they name th
 
 ## 1.0.6 (unreleased)
 
+- Changed: The bundled `default` preset puts Sonnet in deep and standard, Terra in light, and updates worker effort ranges for Opus, Astra, Haiku, Luna and Terra. Sol and Terra no longer prefer investigation. Existing settings are not replaced by seeding.
+
 - Fixed: An independently registered linked Git worktree can create, start, review and accept work in its own checkout. Shared history storage does not grant a sibling checkout authority over that work or move existing work.
 
 - Fixed: The desktop sidebar now uses the same negotiated connection as the Workspace store, restoring unread cues and live synchronization of read marks across connected clients.

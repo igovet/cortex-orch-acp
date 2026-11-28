@@ -1366,9 +1366,9 @@ See [adapter following and rollback](docs/configuration.md#approved-adapter-foll
 for private backups and `CORTEX_ENGINE_FOLLOW=off`.
 
 The [fresh-install preset](docs/configuration.md#fresh-install-owner-default-snapshot)
-uses `sonnet` for light and standard work. The dedicated `seven_day_sonnet`
+uses `sonnet` for deep and standard work and places Terra in light only. The dedicated `seven_day_sonnet`
 quota window applies to the separate `claude-sonnet-5` ID, which starts disabled.
-Haiku and Luna are preferred only for investigation. Opus and Astra list frontend
+Haiku and Luna are preferred only for investigation and have a high–xhigh light range. Opus and Astra list frontend
 design and review, and both can serve deep or flagship work. Claude remains the
 frontend-design affinity engine. These are routing preferences, not pins.
 The portable coordinator is `claude-agent-acp/opus` at medium effort.

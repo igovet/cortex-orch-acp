@@ -45,8 +45,7 @@
           ],
           "sonnet": [
             "deep",
-            "standard",
-            "light"
+            "standard"
           ]
         },
         "policy": {
@@ -89,7 +88,13 @@
             ],
             "preferred_for": [
               "investigation"
-            ]
+            ],
+            "tier_efforts": {
+              "light": {
+                "max": "xhigh",
+                "min": "high"
+              }
+            }
           },
           "opus": {
             "effort_floor": "medium",
@@ -106,7 +111,17 @@
             "request_names": [
               "opus",
               "опус"
-            ]
+            ],
+            "tier_efforts": {
+              "deep": {
+                "max": "xhigh",
+                "min": "medium"
+              },
+              "flagship": {
+                "max": "xhigh",
+                "min": "high"
+              }
+            }
           },
           "sonnet": {
             "effort_floor": "medium",
@@ -119,10 +134,6 @@
               "standard": {
                 "min": "medium",
                 "max": "xhigh"
-              },
-              "light": {
-                "min": "medium",
-                "max": "high"
               }
             },
             "preferred_for": [
@@ -149,10 +160,7 @@
         ],
         "tiers": {
           "gpt-6-luna": "light",
-          "gpt-6.1-terra": [
-            "standard",
-            "light"
-          ],
+          "gpt-6.1-terra": "light",
           "gpt-6.2-astra": [
             "flagship",
             "deep"
@@ -173,7 +181,13 @@
             ],
             "preferred_for": [
               "investigation"
-            ]
+            ],
+            "tier_efforts": {
+              "light": {
+                "max": "xhigh",
+                "min": "high"
+              }
+            }
           },
           "gpt-6.1-terra": {
             "effort_floor": "medium",
@@ -184,12 +198,17 @@
               "implementation_backend",
               "implementation_frontend",
               "operations",
-              "investigation",
               "review",
               "design",
               "planning",
               "analysis"
-            ]
+            ],
+            "tier_efforts": {
+              "light": {
+                "max": "xhigh",
+                "min": "medium"
+              }
+            }
           },
           "gpt-6.2-astra": {
             "effort_floor": "low",
@@ -206,7 +225,17 @@
             "request_names": [
               "astra",
               "астр"
-            ]
+            ],
+            "tier_efforts": {
+              "deep": {
+                "max": "xhigh",
+                "min": "medium"
+              },
+              "flagship": {
+                "max": "xhigh",
+                "min": "high"
+              }
+            }
           },
           "gpt-6.2-sol": {
             "effort_floor": "medium",
@@ -228,7 +257,6 @@
               "review",
               "operations",
               "analysis",
-              "investigation",
               "writing",
               "debugging",
               "testing",
@@ -236,11 +264,6 @@
             ]
           }
         }
-      },
-      "opencode": {
-        "auto": [],
-        "tiers": {},
-        "policy": {}
       }
     },
     "quota_windows": {
@@ -271,7 +294,6 @@
         }
       ]
     },
-    "auto_allow": [],
     "coordinator_models": [
       {
         "engine": "claude-agent-acp",

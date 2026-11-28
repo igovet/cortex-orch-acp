@@ -928,18 +928,20 @@ fn preset_keeps_sonnet_enabled_and_associates_quota_with_the_exact_versioned_mod
             json!(["investigation"])
         );
         assert!(models[engine]["policy"][model]["also_standard_for"].is_null());
+        assert_eq!(models[engine]["policy"][model]["tier_efforts"], json!({"light":{"min":"high","max":"xhigh"}}));
     }
     // The owner's worker tiers and per-tier worker effort ranges.
     for (engine, model, tiers, efforts) in [
-        (claude, "opus", json!(["flagship", "deep"]), Value::Null),
+        (claude, "opus", json!(["flagship", "deep"]),
+            json!({"deep":{"min":"medium","max":"xhigh"},"flagship":{"min":"high","max":"xhigh"}})),
         (
             claude,
             "sonnet",
-            json!(["deep", "standard", "light"]),
-            json!({"deep":{"min":"high","max":"xhigh"},"standard":{"min":"medium","max":"xhigh"},
-                "light":{"min":"medium","max":"high"}}),
+            json!(["deep", "standard"]),
+            json!({"deep":{"min":"high","max":"xhigh"},"standard":{"min":"medium","max":"xhigh"}}),
         ),
-        ("codex-acp", "gpt-6.2-astra", json!(["flagship", "deep"]), Value::Null),
+        ("codex-acp", "gpt-6.2-astra", json!(["flagship", "deep"]),
+            json!({"deep":{"min":"medium","max":"xhigh"},"flagship":{"min":"high","max":"xhigh"}})),
         (
             "codex-acp",
             "gpt-6.2-sol",
@@ -1030,7 +1032,8 @@ fn preset_routing_preferences_and_role_tiers_follow_complexity() {
     let menu = resolver.menu(&evidence).unwrap();
     for tier in ["light", "standard"] {
         let models = menu["tiers"][tier].as_array().unwrap();
-        assert!(models.iter().any(|route| route["model"] == "sonnet"));
+        assert_eq!(models.iter().any(|route| route["model"] == "sonnet"), tier == "standard");
+        assert_eq!(models.iter().any(|route| route["model"] == "gpt-6.1-terra"), tier == "light");
         assert!(models.iter().all(|route| route["model"] != "claude-sonnet-5"));
     }
     assert_eq!(
@@ -1087,21 +1090,19 @@ fn preset_routing_preferences_and_role_tiers_follow_complexity() {
                 .unwrap();
             let decision = &selected.decision;
             assert_eq!(decision["role_tier"], tier);
-            assert_eq!(decision["tier"], tier);
+            // With no eligible preferred light writer, low-complexity writing
+            // uses standard; low-complexity testing can still use light Terra.
+            let actual_tier = if (tier, role) == ("light", "worker-technical-writer") {
+                "standard"
+            } else {
+                tier
+            };
+            assert_eq!(decision["tier"], actual_tier);
             assert_eq!(decision["purpose"]["status"], "honoured");
-            // Sonnet serves every tier below flagship, Sol deep and standard;
-            // Terra (no writing) only standard and light testing.
-            let expected = match (tier, role) {
-                ("light", "worker-technical-writer") => vec!["claude-agent-acp/sonnet"],
-                ("light", _) => vec!["claude-agent-acp/sonnet", "codex-acp/gpt-6.1-terra"],
-                ("deep", _) | (_, "worker-technical-writer") => {
-                    vec!["claude-agent-acp/sonnet", "codex-acp/gpt-6.2-sol"]
-                }
-                _ => vec![
-                    "claude-agent-acp/sonnet",
-                    "codex-acp/gpt-6.1-terra",
-                    "codex-acp/gpt-6.2-sol",
-                ],
+            let expected = if actual_tier == "light" {
+                vec!["codex-acp/gpt-6.1-terra"]
+            } else {
+                vec!["claude-agent-acp/sonnet", "codex-acp/gpt-6.2-sol"]
             };
             let preferred = decision["purpose"]["preferred"].as_array().unwrap();
             assert_eq!(
@@ -1121,11 +1122,10 @@ fn preset_routing_preferences_and_role_tiers_follow_complexity() {
                 .iter()
                 .all(|c| c["route"] != "claude-agent-acp/claude-sonnet-5"));
             // The owner worker ranges move the tier target into each tier's range
-            // (deep high..xhigh, standard medium..xhigh, Sonnet light medium..high);
-            // Terra keeps its legacy floor medium.
-            let effort = match (selected.model(), tier) {
+            // (deep high..xhigh, standard medium..xhigh, and the light model's range).
+            let effort = match (selected.model(), actual_tier) {
                 ("gpt-6.1-terra", _) => "medium",
-                (_, "deep") => "high",
+                (_, "deep") | ("haiku" | "gpt-6-luna", "light") => "high",
                 _ => "medium",
             };
             assert_eq!(

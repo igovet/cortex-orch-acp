@@ -34,12 +34,13 @@ describe("the bundled preset", () => {
     expect(r.providers).toEqual(src.providers);
     for (const e of ["claude-agent-acp", "codex-acp", "opencode"] as const) {
       expect(r.engines[e].enabled).toEqual(src.enabled[e]);
-      expect(r.engines[e].auto).toEqual(src.models[e].auto);
+      const modelRules = src.models[e] ?? { auto: [], tiers: {}, policy: {} };
+      expect(r.engines[e].auto).toEqual(modelRules.auto);
       expect(r.engines[e].tiers).toEqual(Object.fromEntries(
-        Object.entries(src.models[e].tiers).map(([model, tiers]) => [model, [tiers].flat()]),
+        Object.entries(modelRules.tiers).map(([model, tiers]) => [model, [tiers].flat()]),
       ));
-      expect(Object.keys(r.engines[e].policy)).toEqual(Object.keys(src.models[e].policy));
-      for (const [model, want] of Object.entries<Record<string, unknown>>(src.models[e].policy)) {
+      expect(Object.keys(r.engines[e].policy)).toEqual(Object.keys(modelRules.policy));
+      for (const [model, want] of Object.entries<Record<string, unknown>>(modelRules.policy)) {
         const got = r.engines[e].policy[model];
         expect(got.effortFloor).toEqual(want.effort_floor ?? null);
         expect(got.maxEffort).toEqual(want.max_effort ?? null);
@@ -85,7 +86,8 @@ describe("the bundled preset", () => {
     expect(row("worker-architect", true)).toEqual(["deep", "flagship", "flagship"]);
     expect(row("worker-planner", false)).toEqual(["light", "standard", "deep"]);
     expect(row("worker-planner", true)).toEqual(["standard", "deep", "flagship"]);
-    expect(row("worker-explorer", true)).toEqual(["light", "light", "standard"]);
+    expect(row("worker-explorer", false)).toEqual(["light", "standard", "deep"]);
+    expect(row("worker-explorer", true)).toEqual(["standard", "deep", "flagship"]);
     expect(row("worker-backend-dev", false)).toEqual(["light", "standard", "deep"]);
     expect(row("worker-backend-dev", true)).toEqual(["standard", "deep", "flagship"]);
   });
@@ -167,9 +169,9 @@ describe("route preview", () => {
   it("walks tier, preference and lean, and says why the rest are out", () => {
     const r = previewRoute(input, ctx());
     expect(r.tier).toBe("standard");
-    expect(r.rows.map(x => x.model)).toEqual(["gpt-6.2-sol", "gpt-6.1-terra", "sonnet"]);
+    expect(r.rows.map(x => x.model)).toEqual(["gpt-6.2-sol", "sonnet"]);
     expect(r.rows[0]).toMatchObject({ tier: "standard", effort: "medium", decidedBy: "Preferred" });
-    expect(r.rows[2].decidedBy).toBe("Preferred");
+    expect(r.rows[1].decidedBy).toBe("Preferred");
     expect(r.excluded.find(x => x.model === "opus")?.reason).toBe("Not in this tier");
     expect(r.excluded.find(x => x.model === "gpt-6-luna")?.reason).toBe("Not in this tier");
     expect(r.excluded.find(x => x.model === "claude-opus-4-8")?.reason).toBe("Not enabled");

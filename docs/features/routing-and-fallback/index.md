@@ -497,16 +497,16 @@ availability and quota rules remain controlling. Preferences cannot promote
 a model into a different tier. See [configuration](../../configuration.md#user-routing-profiles).
 
 The install snapshot uses the portable `claude-agent-acp/opus` coordinator at
-medium effort and explicitly denies `opencode/*`. Sonnet (`sonnet`) and Terra
-are light and standard candidates; Sol is standard and deep; Opus and Astra are
-deep and flagship. Haiku and Luna are light-only and preferred for investigation,
+medium effort and explicitly denies `opencode/*`. Sonnet (`sonnet`) and Sol
+are standard and deep candidates; Terra is light only; Opus and Astra are deep
+and flagship. Haiku and Luna are light-only and preferred for investigation,
 with no standard-testing stretch. The `seven_day_sonnet` window maps to
 `claude-sonnet-5`, a separate standard/light candidate the owner can enable.
-Opus and Astra list frontend design implementation and review. Their written
-conditions guide ordinary preferences, while frontend-design routing uses the
-structured preference on the affinity engine. Standard-tier plain design or
+Opus and Astra list frontend design implementation and review, without a
+written condition. Frontend-design routing uses the structured preference on
+the affinity engine. Standard-tier plain design or
 frontend work cannot select Opus or Astra at that tier, even with an exact hint.
-Sol's listed preferences, including testing, debugging, investigation and writing,
+Sol's listed preferences, including testing, debugging and writing,
 are unconditional. Provider, eligibility and quota rules still apply.
 See [affinity-bound frontend design](#affinity-bound-frontend-design) and the
 [fresh-install snapshot](../../configuration.md#fresh-install-owner-default-snapshot).
@@ -565,35 +565,31 @@ preferences and quota windows) and adds the owner's coordinator models
 
 | Coordinator model | Categories and effort ranges |
 | --- | --- |
-| Claude `opus` (Opus 5.5) | Frontier low → high |
-| Claude `sonnet` (Sonnet 5.5) | Deep xhigh; Standard high → xhigh; Light medium → xhigh |
-| Codex `gpt-6.2-astra` (Astra 6.2) | Frontier low → high |
-| Codex `gpt-6.2-sol` (Sol 6.2) | Deep xhigh; Standard high → xhigh; Light medium → xhigh |
+| Claude `opus` (Opus 5.5) | Flagship high → xhigh; Deep medium → high; Standard medium; Light low |
+| Codex `gpt-6.2-astra` (Astra 6.2) | Flagship high → xhigh; Deep medium → high; Standard medium; Light low |
 
-The worker tier ranges are the production ones: Sonnet Deep high → xhigh,
-Standard medium → xhigh, Light medium → high; Sol (deep and standard only)
-Deep high → xhigh, Standard medium → xhigh. Opus, Astra, Haiku, Luna, Terra
-and Fable keep their worker tiers without ranges. The coordinator default is
-`codex-acp/gpt-6.2-sol` at high effort. The full table is in
+Worker ranges are separate: Sonnet and Sol use high–xhigh for deep and
+medium–xhigh for standard; Opus and Astra use high–xhigh for flagship and
+medium–xhigh for deep. Haiku and Luna use high–xhigh for light, Terra uses
+medium–xhigh for light, and disabled Fable has no per-tier range.
+The coordinator default is `claude-agent-acp/opus` at medium effort. The full table is in
 [configuration](../../configuration.md#fresh-install-owner-default-snapshot).
 Existing installations keep their own files; **Reset to default preset**
 adopts the preset explicitly, with private backups.
 
 ### Haiku 5.5 and Luna
 
-The installation preset enables `claude-agent-acp/haiku` with the same
-
-policy as `codex-acp/gpt-6-luna`: light tier only (no `also_standard_for`, so
-Haiku and Luna never serve standard testing), high/xhigh/max effort ladder,
-max ceiling, the same eleven preferred work kinds, and null request names. Its exact quota label is `seven_day_haiku`.
+The installation preset enables `claude-agent-acp/haiku` with the same worker
+policy as `codex-acp/gpt-6-luna`: light tier only, no `also_standard_for`,
+and investigation as their only preferred work kind. Both keep the
+high/xhigh/max ladder and global max ceiling, while their light range is
+high–xhigh. Haiku's exact quota label is `seven_day_haiku`.
 This alias is observed as Haiku 5.5 only in the independently inspected
 SDK 0.3.293 refresh; upstream adapter 0.87.0's SDK 0.3.287 resolves it to
 Haiku 4.5. See [catalog/effort evidence](../claude-engine/index.md#haiku-55-catalog-and-effort-evidence).
 
-The old exact `claude-agent-acp/claude-haiku-4-5-20251001` stays denied,
-while bare `haiku` is no longer denied. Denies remain exact identities,
-not family inference. The owner explicitly adopted the same addition in
-production routing and the active `default` profile after private backups.
+The versioned `claude-haiku-4-5-20251001` ID is not in the preset's enabled
+list. Enabling the bare `haiku` alias does not enable other Haiku IDs.
 Existing installations do not acquire the preset by runtime overlay;
 observed catalog support and all hard authorization checks still apply.
 No-prompt ACP configuration success does not establish paid model execution.
@@ -875,13 +871,13 @@ cheaper; high moves stronger). On escalation, the runtime normally advances the 
 `flagship` is reserved for escalation. A retry caused by an infrastructure failure
 (`engine_failure`, `transport_failure`) or by a worker lost to a runtime restart or host disconnect
 (`worker_lost`) does not escalate; other retries, including a retry with no recorded failure class, do. Ordinary standard-tier testing
-retries and review fixes keep the standard pool (Sonnet, Sol and Terra in the
-preset; Haiku and Luna do not stretch into it); other standard-tier retries
+retries and review fixes keep the standard pool (Sonnet and Sol in the preset;
+Haiku and Luna do not stretch into it); other standard-tier retries
 escalate normally. If no usable candidate exists in the
-requested tier, the configured fallback order searches other tiers. Planner, general and technical writer use light, standard and deep for low,
-normal and high complexity respectively. Explorer uses light for low and normal
-and standard for high. Its escalation raises effort without changing the
-complexity tier.
+requested tier, the configured fallback order searches other tiers. Planner,
+general, technical writer and explorer request light, standard and deep for
+low, normal and high complexity respectively. Explorer's corresponding
+escalated tiers are standard, deep and flagship.
 
 Models are grouped into light, standard, deep, and flagship; the owner may
 place one model in several tiers (`models.<engine>.tiers` as a list), which

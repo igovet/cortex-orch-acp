@@ -760,8 +760,8 @@ Accepted adapter versions: Codex exactly `1.12.0`, `1.13.0`, `2.0.1`, `2.1.1`, `
 
 An existing file is left unchanged even when it is malformed or from an older schema; Cortex does not repair it, merge MCP entries into it, or rename/overwrite saved profiles. If the profile registry is absent, `default` is captured only when routing, defaults and MCP usage policy still match the bundled preset; customized settings are never relabeled as an applied default. This also lets an interrupted first install finish on retry. Preset seeding never adds an engine connection.
 
-The portable profile enables `sonnet` and defines a disabled
-`claude-sonnet-5` entry. See the [routing details](#fresh-install-owner-default-snapshot).
+The portable profile enables `sonnet` for deep and standard work and defines a
+separate, disabled `claude-sonnet-5` entry. See the [routing details](#fresh-install-owner-default-snapshot).
 
 The MCP examples are `codebase-memory-mcp`, `playwright` (workers, no engine restriction), and `vivaldi` (workers). All start with `enabled: false`; the runtime loader excludes them before launch. Settings lists them as disabled, editable and toggleable. Commands, arguments and filesystem grants contain only `/path/to/...` examples; environment maps are empty. Registering these definitions does not install binaries or browser extensions. Install the corresponding tools, replace example paths and review grants before enabling. The named profile captures only MCP usage policy, never commands, arguments or environment values.
 
@@ -1201,24 +1201,22 @@ registrations and saved profiles are not replaced by seeding.
 
 | Engine / model ID | Automatic tiers | Worker effort range per tier (`tier_efforts`) | Effort floor → maximum (other tiers) | Preference |
 | --- | --- | --- | --- | --- |
-| Claude `opus` (Opus 5.5) | flagship, deep | none | medium → xhigh | Design, planning, frontend design implementation, review, backend and frontend implementation, senior consultation |
+| Claude `opus` (Opus 5.5) | flagship, deep | Flagship high → xhigh; Deep medium → xhigh | medium → xhigh | Design, planning, frontend design implementation, review, backend and frontend implementation, senior consultation |
 | Claude `fable` | flagship | none | low → high | Design (enabled list off) |
-| Claude `haiku` | light | none | high → max | Investigation only |
-| Claude `sonnet` (Sonnet 5.5) | deep, standard, light | Deep high → xhigh; Standard medium → xhigh; Light medium → high | medium → xhigh | Backend and frontend implementation, operations, debugging, planning, analysis, review, testing, writing and frontend design implementation |
+| Claude `haiku` | light | Light high → xhigh | high → max | Investigation only |
+| Claude `sonnet` (Sonnet 5.5) | deep, standard | Deep high → xhigh; Standard medium → xhigh | medium → xhigh | Backend and frontend implementation, operations, debugging, planning, analysis, review, testing, writing and frontend design implementation |
 | Claude `claude-sonnet-5` (disabled) | standard, light | Global range | medium → xhigh | Frontend and backend implementation, investigation, review, analysis, operations, writing, debugging, testing, design and planning |
-| Codex `gpt-6.2-sol` (Sol 6.2) | deep, standard | Deep high → xhigh; Standard medium → xhigh | medium → xhigh | All work kinds except design |
-| Codex `gpt-6.2-astra` (Astra 6.2) | flagship | none | low → high | Design, planning, review, frontend design implementation, backend and frontend implementation, senior consultation |
-| Codex `gpt-6-luna` | light | none | high → max | Investigation only |
-| Codex `gpt-6.1-terra` | standard, light | none | medium → high | All work kinds except writing and frontend design implementation |
+| Codex `gpt-6.2-sol` (Sol 6.2) | deep, standard | Deep high → xhigh; Standard medium → xhigh | medium → xhigh | Backend and frontend implementation, planning, review, operations, analysis, writing, debugging, testing and frontend design implementation |
+| Codex `gpt-6.2-astra` (Astra 6.2) | flagship, deep | Flagship high → xhigh; Deep medium → xhigh | low → high | Design, planning, review, frontend design implementation, backend and frontend implementation, senior consultation |
+| Codex `gpt-6-luna` | light | Light high → xhigh | high → max | Investigation only |
+| Codex `gpt-6.1-terra` | light | Light medium → xhigh | medium → high | Testing, debugging, backend and frontend implementation, operations, review, design, planning and analysis |
 
 The coordinator models, apart from those worker tiers:
 
 | Coordinator model | Categories and effort ranges |
 | --- | --- |
-| Claude `opus` (Opus 5.5) | Frontier (flagship) low → high |
-| Claude `sonnet` (Sonnet 5.5) | Deep xhigh; Standard high → xhigh; Light medium → xhigh |
-| Codex `gpt-6.2-astra` (Astra 6.2) | Frontier (flagship) low → high |
-| Codex `gpt-6.2-sol` (Sol 6.2) | Deep xhigh; Standard high → xhigh; Light medium → xhigh |
+| Claude `opus` (Opus 5.5) | Flagship high → xhigh; Deep medium → high; Standard medium; Light low |
+| Codex `gpt-6.2-astra` (Astra 6.2) | Flagship high → xhigh; Deep medium → high; Standard medium; Light low |
 
 Claude and Codex are the configured providers. Claude enables `opus`,
 `haiku` and `sonnet`; `fable` stays in its automatic list but is off, as in
@@ -1226,14 +1224,15 @@ production. `opencode/*` is the only deny entry and OpenCode has no enabled
 models. `claude-sonnet-5` appears in the automatic candidate list and has
 standard and light policies. It becomes eligible only if the owner enables
 that exact ID. The `seven_day_sonnet` window maps to `claude-sonnet-5`.
-Haiku and Luna retain their high/xhigh/max ladders and do
-not stretch into standard testing. Opus and Astra carry no conditional
+Haiku and Luna retain their high/xhigh/max ladders, with automatic light effort
+bounded to high–xhigh and no stretch into standard testing. Sol and Terra no
+longer list investigation as a preference; that does not prohibit their use
+when otherwise eligible. Opus and Astra carry no conditional
 `preferred_when` text, so flagship work reaches them by escalation, an
 explicit request, a `high`-complexity sprint task or a pin.
 
-Planner, general and technical-writer roles still request light, standard and
-deep tiers for low, normal and high complexity; explorer requests light,
-light and standard. These are requested tiers, not guaranteed selections.
+Planner, general, technical-writer and explorer roles request light, standard
+and deep tiers for low, normal and high complexity before escalation. These are requested tiers, not guaranteed selections.
 Opus, Sonnet, Sol and Astra list frontend design implementation; Claude
 affinity still comes first. See
 [affinity-bound frontend design](features/routing-and-fallback/index.md#affinity-bound-frontend-design).

@@ -94,6 +94,27 @@ fn defaults_are_private_absent_only_and_stable_on_restart() {
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o600
     );
+    let routing_path = base.join("cortex/routing.json");
+    let profile_path = base.join("cortex/routing-profiles.json");
+    let preset: Value =
+        serde_json::from_str(include_str!("../../../policy/model-settings-default.json")).unwrap();
+    let mut routing: Value = serde_json::from_slice(&fs::read(&routing_path).unwrap()).unwrap();
+    assert_eq!(routing, preset["routing"]);
+    let profile: Value = serde_json::from_slice(&fs::read(&profile_path).unwrap()).unwrap();
+    assert_eq!(profile["active"], "default");
+    assert_eq!(profile["applied"]["profile"], "default");
+    assert_eq!(profile["profiles"]["default"]["settings"]["routing"], routing);
+
+    // A missing registry must not label otherwise valid customized routing as default.
+    fs::remove_file(&profile_path).unwrap();
+    routing["models"]["claude-agent-acp"]["policy"]["haiku"]["tier_efforts"]["light"]["max"] =
+        json!("high");
+    let custom = serde_json::to_vec(&routing).unwrap();
+    fs::write(&routing_path, &custom).unwrap();
+    assert!(f.run(false).status.success());
+    assert!(!profile_path.exists());
+    assert_eq!(fs::read(&routing_path).unwrap(), custom);
+
     fs::write(&path, b"owner-invalid-json\n").unwrap();
     assert!(f.run(false).status.success());
     assert_eq!(fs::read(path).unwrap(), b"owner-invalid-json\n");
