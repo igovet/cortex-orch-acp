@@ -10,25 +10,83 @@ use cortex_core::{
 use serde_json::{json, Value};
 use support::*;
 fn setup() -> (Project, Store, OwnerEpoch, EvidenceSnapshot) {
-    let p = Project::new();
-    let s = p.open();
-    let o = TaskMachine::new(&s).create("t", "goal", "owner").unwrap();
     let e = EvidenceSnapshot {
         project_digest: Some("a".repeat(64)),
         ignored_digest: Some("1".repeat(64)),
         ..Default::default()
     };
+    setup_with_baseline(e, None)
+}
+fn setup_with_baseline(
+    e: EvidenceSnapshot,
+    prior: Option<&EvidenceSnapshot>,
+) -> (Project, Store, OwnerEpoch, EvidenceSnapshot) {
+    let p = Project::new();
+    let s = p.open();
+    let o = TaskMachine::new(&s).create("t", "goal", "owner").unwrap();
     s.write(|db|{
         db.execute("UPDATE runtime_tasks SET state='PLAN_READY',revision=1,plan_json=? WHERE task_id='t'",
             [json!({"verification":[["true"]],"tasks":[]}).to_string()])?;
+        if let Some(prior) = prior {
+            execution_baseline_tx(db, "t", prior)?;
+            lifecycle::event_tx(db, "t", "TASK_REOPENED", json!({}))?;
+            db.execute("UPDATE runtime_tasks SET state='PLAN_READY',revision=2 WHERE task_id='t'", [])?;
+        }
         execution_baseline_tx(db,"t",&e)?;
-        db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'work','worker-backend-dev','Work','[]','[\"src\"]','execution','completed','a',?)",
+        db.execute("INSERT INTO runtime_nodes VALUES ('t',(SELECT revision FROM runtime_tasks WHERE task_id='t'),'work','worker-backend-dev','Work','[]','[\"src\"]','execution','completed','a',?)",
             [json!({"report_ref":"r","report_digest":"f".repeat(64),"checks":[]}).to_string()])?;
         db.execute("INSERT INTO reports VALUES ('r','t','report','r.md','now')",[])?;
         add_review_tx(db,"t",&e)?;
         Ok(())
     }).unwrap();
     (p, s, o, e)
+}
+#[test]
+fn first_baseline_proves_no_net_checkout_change_only_with_current_verified_completion() {
+    let checkout = "a".repeat(64);
+    let baseline = || EvidenceSnapshot {
+        project_digest: Some(checkout.clone()),
+        head: Some("1".repeat(40)),
+        ignored_digest: Some("1".repeat(64)),
+        ..Default::default()
+    };
+    for (incomplete, metadata_only, cap_reached, matches_first) in [
+        (false, false, false, true),
+        (true, false, false, true),
+        (false, true, false, true),
+        (false, false, true, true),
+        (false, false, false, false),
+    ] {
+        let initial = EvidenceSnapshot {
+            project_digest: Some(if matches_first { checkout.clone() } else { "b".repeat(64) }),
+            incomplete,
+            metadata_only,
+            cap_reached,
+            ..baseline()
+        };
+        // Exercise a current generation whose own baseline always matches, so
+        // prior drift and incomplete initial coverage cannot be hidden by rework.
+        let (_p, s, o, mut final_checkout) = setup_with_baseline(baseline(), Some(&initial));
+        let ready = |digest: &str| s.read(|db| {
+            first_baseline_matches_verified_checkout(db, "t", digest)
+        }).unwrap();
+        assert!(!ready(&checkout));
+        final_checkout.artifacts.insert("r".into(), "f".repeat(64));
+        verify(&s, &o, &final_checkout, "pass", 0);
+        assert!(!ready(&checkout));
+        s.write(|db| {
+            submit_synthesis_tx(db, "t", &json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Done"}))?;
+            complete_tx(db, "t", &final_checkout)?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(ready(&checkout), matches_first && !incomplete && !metadata_only && !cap_reached);
+        assert!(!ready(&"c".repeat(64)));
+        s.write(|db| {
+            lifecycle::event_tx(db, "t", "VERIFICATION_REVISED", json!({}))?;
+            Ok(())
+        }).unwrap();
+        assert!(!ready(&checkout));
+    }
 }
 fn verify(s: &Store, o: &OwnerEpoch, e: &EvidenceSnapshot, key: &str, code: i32) {
     s.write(|db| {

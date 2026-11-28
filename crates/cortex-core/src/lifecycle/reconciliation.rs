@@ -442,6 +442,62 @@ const BASELINE_PHASE: &str = "execution_baseline";
 fn baseline_attempt(task: &str) -> String {
     format!("baseline:{task}")
 }
+
+/// Compare a fresh, complete Git checkout observation with the immutable first
+/// execution baseline and the current verified completion. Replans and rework
+/// cannot replace the baseline. This establishes no net change in the observed
+/// Git HEAD, index and deliverable contents; it does not attribute any writes.
+pub fn first_baseline_matches_verified_checkout(
+    db: &Connection,
+    task: &str,
+    checkout_digest: &str,
+) -> CoreResult<bool> {
+    let (state, _) = domain::task_tx(db, task)?;
+    if state != TaskState::Completed || checkout_digest.len() != 64
+        || !checkout_digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || !crate::workspace::worktrees::receipt_matches(db, task, &Value::Null, true)?
+    {
+        return Ok(false);
+    }
+    let baseline: Option<(i64, String)> = db.query_row(
+        "SELECT id,payload_json FROM runtime_events WHERE task_id=? AND type='EXECUTION_BASELINE'
+         ORDER BY id LIMIT 1",
+        [task], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?;
+    let Some((first, raw)) = baseline else { return Ok(false) };
+    let baseline: Value = serde_json::from_str(&raw)?;
+    if baseline["kind"] != "observed" || baseline["revision_digest"] != checkout_digest
+        || baseline["metadata_only"] != false || baseline["cap_reached"] != false
+        || baseline["incomplete"] != false || baseline.get("checkout").is_some()
+        || !baseline["head"].as_str().is_some_and(|head| {
+            matches!(head.len(), 40 | 64) && head.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+    {
+        return Ok(false);
+    }
+    let last: Option<(i64, String, String)> = db.query_row(
+        "SELECT id,type,payload_json FROM runtime_events WHERE task_id=?1
+         AND type IN ('VERIFICATION_PASSED','VERIFICATION_FAILED','VERIFICATION_REVISED','VERIFICATION_REVISION_CHANGED')
+         AND id > max(?2,coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1
+            AND type IN ('TASK_REOPENED','PLAN_ACCEPTED','PLAN_AMENDED')),0))
+         ORDER BY id DESC LIMIT 1",
+        (task, first), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).optional()?;
+    let Some((passed, kind, raw)) = last else { return Ok(false) };
+    let verification: Value = serde_json::from_str(&raw)?;
+    if kind != "VERIFICATION_PASSED" || verification["checkout_digest"] != checkout_digest
+        || verification.get("checkout").is_some()
+        || !super::completion::retained_verification_pass(db, task, passed, &verification)?
+    {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?1 AND id>?2
+         AND type='TASK_STATE_CHANGED' AND json_extract(payload_json,'$.state')='COMPLETED')",
+        (task, passed), |r| r.get(0),
+    )?)
+}
+
 /// Retain the per-file content manifest observed with the execution baseline, so
 /// the files changed by the work can later be listed. A project too large to keep
 /// stores no manifest, and the fast path then stays with the coordinator.
