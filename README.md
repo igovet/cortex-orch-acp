@@ -1298,7 +1298,7 @@ successful Cortex tool call; this is not an immediate interrupt. Task Stop recor
 distinct from cancelling an engine turn or an individual worker. Task-level and pending worker questions
 remain visible but cannot be answered until Resume, including after service restart. Worker waits continue
 through a recorded replacement attempt, not a claim of reviving the old engine; access is revalidated on
-the new channel. Stopping one worker still cancels its own wait. An opened worker report is shown whole,
+the new channel. When a command loses its worker session, Resume releases the old wait and the replacement worker receives the recorded command outcome. Stopping one worker still cancels its own wait. An opened worker report is shown whole,
 retrieved internally in bounded public pages; one byte-budgeted continuation loads older task activity,
 command-control and guidance together, including attachment and delivery details. Check-rerun and
 review-comment controls return requests to Cortex, not synthetic passing evidence. See the

@@ -4186,7 +4186,7 @@ a command. Forgetting a phone pairing removes its local text drafts.
 
 A worker command wait refers to the command admitted for its own task and
 attempt. Waiting grants no additional command or host permissions. A missing
-terminal receipt cannot attest success or authorize a duplicate launch.
+terminal receipt cannot attest success or authorize a duplicate launch. Pause preserves the receipt. Once the original worker loses its channel, recovery retires its pending delivery before scheduling a replacement.
 
 An external job wait observes a bounded status file in the assignment's bound
 checkout. The observer checks the exact run identifier and refuses protected

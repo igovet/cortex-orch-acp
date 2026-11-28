@@ -188,7 +188,7 @@ and continues the assignment. No worker status loop is needed. A host command
 started through `outside_command` can opt into this behavior with `allow_wait`.
 The original host permission applies to the foreground process. A failed exit,
 cancellation or lost outcome stays visible. An execution with an unknown
-outcome is never automatically run a second time to obtain a receipt.
+outcome is never automatically run a second time to obtain a receipt. If a pause or restart ends the worker session, recovery retires its open or undelivered command wait. A replacement worker for the same node and revision receives the original command reference and recorded outcome in its recovery context.
 
 The no-paid native service probes cover completion of the foreground process
 and recovery after a service restart. They require the command backend on the
