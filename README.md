@@ -839,7 +839,9 @@ See [terminal limits](docs/cortex-workspace/security.md#owner-terminal-built-loc
 Workspace resumes queued work after answered questions but does not override an owner pause. In Hybrid and
 Automatic, a result that passes the manual Accept rules is marked as automatically accepted in its review,
 result card and conversation. Automatic also finishes it on the current branch before releasing
-dependents. Accept stays a manual owner action in manual sprints. The sprint's current run mode decides:
+dependents. If Cortex could not fully observe an earlier writing turn, the finish hold names that
+gap and asks you to inspect the staged, unstaged and untracked files. Accept stays a manual owner
+action in manual sprints. The sprint's current run mode decides:
 switching to Manual stops automatic acceptance of results not yet accepted, and switching to Automatic
 accepts waiting results that pass. Automatic acceptance also needs the runtime's passed verification and
 no owner resolution of the task. After upgrading to 1.0.6, a result checked by an earlier build whose

@@ -512,6 +512,21 @@ fn answered_without_changes(
         |r| r.get(0),
     )?)
 }
+
+fn has_incomplete_writer_observation(
+    db: &rusqlite::Connection,
+    task: &str,
+) -> cortex_core::CoreResult<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workspace_tasks t
+            JOIN workspace_executions x ON x.execution_id=t.execution_id
+            JOIN runtime_events e ON e.task_id=x.runtime_task_id
+            WHERE t.task_id=? AND e.type='NATIVE_WRITER_TURN_CHANGES'
+              AND json_extract(e.payload_json,'$.changed_paths_complete')=0)",
+        [task],
+        |r| r.get(0),
+    )?)
+}
 /// Recorded file writes of one task checked at once (`same_branch`).
 const FILE_CHECKS: usize = 8;
 /// Where one recorded file write stands for a same-branch commit.
@@ -654,6 +669,13 @@ async fn same_branch(
     let content = store
         .read(|db| landing_content(db, task))
         .map_err(context::core)?;
+    let incomplete_writer = content.as_ref().is_none_or(BTreeMap::is_empty)
+        && store
+            .read(|db| has_incomplete_writer_observation(db, task))
+            .map_err(context::core)?;
+    if incomplete_writer {
+        facts["reason"] = json!("Cortex could not confirm which files an earlier writing turn changed. Review the staged, unstaged and untracked files in Git, then finish the task outside the app or close it as is.");
+    }
     let Some(content) = content else {
         return Ok(());
     };
@@ -669,7 +691,7 @@ async fn same_branch(
             facts["alreadyInTarget"] = json!(true);
             facts["pendingPaths"] = json!([]);
             facts["reason"] = json!("This task answered without changing any files, so there is nothing to commit. Close the task when you are done with it.");
-        } else {
+        } else if !incomplete_writer {
             facts["reason"] = json!(unrecorded);
         }
         return Ok(());

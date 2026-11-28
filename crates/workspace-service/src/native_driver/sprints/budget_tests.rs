@@ -4213,6 +4213,19 @@ async fn automatic_sprint_never_commits_unattributed_changes() {
         .await
         .unwrap();
     let task = settled_peer(&runtime, &tasks[0]).await;
+    runtime.host.executor.write({
+        let task = task.clone();
+        move |db| {
+            cortex_core::lifecycle::event_tx(db, &task, "NATIVE_WRITER_TURN_CHANGES", json!({
+                "channel_id":"former-writer", "turn":"earlier-turn", "native_mutation":true,
+                "changed_paths":["work.txt"], "changed_paths_complete":false,
+                "changed_paths_source":"partial_listing", "changed_paths_reason":"turn_outcome_unknown"
+            }))?;
+            Ok(())
+        }
+    }).unwrap().await.unwrap().unwrap();
+    std::fs::write(folder.join("staged.txt"), "owner staging\n").unwrap();
+    git_fixture(&folder, &["add", "staged.txt"]);
     verified_fixture(&runtime, task, false).await;
     service
         .sprint_pass(&project, &runtime, &mut jobs, false)
@@ -4222,10 +4235,15 @@ async fn automatic_sprint_never_commits_unattributed_changes() {
     assert_eq!(held["queueState"], "paused", "{held}");
     assert_eq!(held["automaticQueue"]["code"], "task_content_unknown");
     assert_eq!(held["automaticQueue"]["needsOwner"], true);
+    let reason = held["pauseReason"].as_str().unwrap();
+    assert!(reason.contains("earlier writing turn") && reason.contains("untracked files"), "{held}");
+    let board = call(&service, "product.board", &project, json!({})).await;
+    assert_eq!(board["tasks"][&tasks[0]]["acceptance"]["automatic"], true);
     assert!(
         service.native_tasks(&project).await.unwrap()[&tasks[1]]["executionId"].is_null()
     );
     assert_eq!(git_fixture(&folder, &["rev-list", "--count", "HEAD"]), "1");
+    assert_eq!(git_fixture(&folder, &["diff", "--cached", "--name-only"]), "staged.txt");
     assert_eq!(
         std::fs::read(folder.join("work.txt")).unwrap(),
         b"reviewed changes\n"

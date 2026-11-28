@@ -2795,6 +2795,8 @@ The Cortex Workspace desktop slice has a user-level machine service that owns th
   result version, digest, sprint and target, on the task's own branch. It makes a local commit of the
   task's recorded files under the repository lock and never pushes, fetches, creates a pull request or
   merges. A different target branch waits for owner confirmation through the existing integration path.
+  An incomplete writing-turn observation is identified in the finish hold when matching file
+  evidence is unavailable. Automatic acceptance grants no permission to stage unattributed files.
   The runtime verifies the approved plan before automatic acceptance. A worker’s skipped, unrequested paid
   qualification can be retained as a report note after verification of the current work. The note grants
   no permission and supplies no passing receipt. Required plan commands, attempted checks and other policy
