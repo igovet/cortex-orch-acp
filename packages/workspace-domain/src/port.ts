@@ -206,6 +206,7 @@ export interface WorkspacePort {
    */
   sideChat?: SideChatPort;
   resultQa?: ResultQaPort;
+  readReleaseLog?(projectId: string, taskId: string, ref: import("./types").ReleaseLogRef): Promise<string>;
   projectRelease?: import("./project-release").ProjectReleasePort;
 }
 

@@ -1,6 +1,6 @@
 import { render } from "solid-js/web";
-import { afterEach, expect, it } from "vitest";
-import { emptySession, emptyWorkspace, FEATURES, type ReleaseGateId, type ReleaseQualification } from "@cortex/workspace-domain";
+import { afterEach, expect, it, vi } from "vitest";
+import { emptySession, emptyWorkspace, FEATURES, type ReleaseGateId, type ReleaseQualification, type WorkspacePort } from "@cortex/workspace-domain";
 import { Workspace } from "../src";
 import { flush, projection, scriptedPort, withTask } from "./support";
 
@@ -12,8 +12,9 @@ let dispose: (() => void) | undefined;
 afterEach(() => { dispose?.(); document.body.replaceChildren(); localStorage.clear(); });
 const settle = async () => { for (let i = 0; i < 5; i++) await flush(); };
 const panel = () => document.querySelector('section[aria-label="Release verification"]');
-async function mount(path: string, offered = true) {
-  const port = scriptedPort({ capabilities: { everything: false, operations: ["tasks.create", ...(offered ? [FEATURES.releaseQualification] : [])] } });
+async function mount(path: string, offered = true, readLog?: WorkspacePort["readReleaseLog"]) {
+  const port = scriptedPort({ capabilities: { everything: false, operations: ["tasks.create", ...(readLog ? [FEATURES.releaseLog] : []), ...(offered ? [FEATURES.releaseQualification] : [])] } });
+  port.port.readReleaseLog = readLog;
   const state = withTask(emptyWorkspace(), "Package task");
   state.machines[0].connection = "connected";
   state.sessions = [emptySession(state.tasks[0].id)];
@@ -76,4 +77,25 @@ it.each(["", "dev", "release"])("saves the selected release intent %s only when 
 it("keeps the release selector off a machine without the profile", async () => {
   await mount("/m/local/new?kind=task&project=p", false);
   expect(document.querySelector("label.fld select")).toBeNull();
+});
+
+it("opens only the selected failure log and withdraws it when the evidence changes", async () => {
+  const ref = { id: "a".repeat(64), sha256: "b".repeat(64), sizeBytes: 12 };
+  const read = vi.fn().mockResolvedValue("private text");
+  const { show } = await mount("/m/local/t/t", true, read);
+  const failed: ReleaseQualification = { ...passed, state: "blocked",
+    gates: [{ id: "no_paid_suite", status: "failed" }], diagnostics: { no_paid_suite: {
+      exitCode: 101, rustFailures: [{ kind: "test", name: "store::rollback" }, { kind: "harness", name: "store_tests" }], logRef: ref,
+    } } };
+  await show(failed);
+  expect(panel()?.textContent).toContain("store::rollback");
+  expect(panel()?.textContent).toContain("store_tests");
+  expect(read).not.toHaveBeenCalled();
+  panel()!.querySelector("button")!.click();
+  await settle();
+  expect(read).toHaveBeenCalledWith("p", "t", ref);
+  expect(panel()?.querySelector("pre")?.textContent).toBe("private text");
+  await show({ ...failed, diagnostics: { no_paid_suite: { exitCode: 101 } } });
+  expect(panel()?.textContent).toContain("Exit code 101");
+  expect(panel()?.querySelector("button, pre")).toBeNull();
 });

@@ -405,6 +405,7 @@ impl Bridge {
             | "projects.list"
             | "projects.status"
             | "projects.activate"
+            | "releaseQualification.log"
             | "projectRelease.propose" | "projectRelease.show" | "projectRelease.approve" | "projectRelease.run" | "projectRelease.status"
             | "executions.cancel"
             | "executions.control"

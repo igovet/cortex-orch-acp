@@ -438,13 +438,18 @@ peer and previous archive, each with its absolute path and SHA-256.
 workspace-service release-qualification status "$socket" "$project" "$task"
 workspace-service release-qualification run "$socket" "$project" "$task" "$request_id" inputs.json
 workspace-service release-qualification artifact "$socket" "$project" "$task"
+workspace-service release-qualification log "$socket" "$project" "$task" "$log_id"
 ```
 
 Run `workspace-service release-qualification --help` for the input fields.
 After a connection loss, check status before authorizing a new run. For the
-current source and owner binding, status retains each observed failed command’s
-exit code and any bounded, structured `test-fast` stage failure records. Full
-command output is not returned.
+current source and owner binding, status retains each failed command’s exit code
+and bounded `test-fast` stage records. A Rust failure can include the reported
+test name, or the executable name when Cargo identifies only a harness. The
+private log for that run contains the structured failure details. Open it from
+the local Desktop failure card, or pass the `logRef.id` from status as
+`log_id` to the owner CLI. Earlier
+records can have just the stage and exit code.
 
 The runtime runs `package check`, `check-generated`, `check-pins` and
 `test-fast` sequentially. A host-configured runner uses a private build root

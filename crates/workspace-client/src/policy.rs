@@ -365,6 +365,7 @@ pub fn phone_method(operation: &str) -> bool {
     !(operation.starts_with("terminal.")
         || operation.starts_with("voice.")
         || operation.starts_with("remote.")
+        || operation.starts_with("releaseQualification.")
         || operation.starts_with("projectRelease.")
         || (operation.starts_with("native.")
             && !matches!(operation, "native.query" | "native.board"))
@@ -679,6 +680,17 @@ fn authorize_body(body: Value, phone: bool) -> Result<Call, String> {
         "service.status" | "service.capabilities" | "projects.list" => {
             if call.message != serde_json::json!({}) {
                 return Err(refused());
+            }
+        }
+        "releaseQualification.log" => {
+            let map = call.message.as_object().ok_or_else(refused)?;
+            if map.len() != 3 || !call.message["logId"].as_str().is_some_and(|id| {
+                id.len() == 64 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            }) {
+                return Err(refused());
+            }
+            for key in ["projectId", "taskId"] {
+                workspace_protocol::validate("Identity", &call.message[key]).map_err(|_| refused())?;
             }
         }
         "projectRelease.propose" | "projectRelease.show" | "projectRelease.approve" | "projectRelease.run" | "projectRelease.status" => project_release(&call.operation, &call.message)?,
@@ -1342,6 +1354,7 @@ fn project_release(operation: &str, params: &Value) -> Result<(), String> {
 fn project_release_owner_operations_require_exact_desktop_requests() {
     use serde_json::json;
     for (operation, message) in [
+        ("releaseQualification.log", json!({"projectId":"p","taskId":"t","logId":"a".repeat(64)})),
         ("projectRelease.propose", json!({"projectId":"p"})),
         ("projectRelease.show", json!({"projectId":"p"})),
         ("projectRelease.approve", json!({"projectId":"p","expectedRevision":"c".repeat(64),"acknowledgeUnmappedRules":true})),

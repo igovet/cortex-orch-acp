@@ -1,4 +1,4 @@
-//! Owner-only local client for the three release qualification operations.
+//! Owner-only local client for the release qualification operations.
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
@@ -10,9 +10,10 @@ use std::{
 const USAGE: &str = "workspace-service release-qualification status SOCKET PROJECT TASK
 workspace-service release-qualification run SOCKET PROJECT TASK REQUEST_ID INPUTS.json
 workspace-service release-qualification artifact SOCKET PROJECT TASK
+workspace-service release-qualification log SOCKET PROJECT TASK LOG_ID
 
 Use the socket of the intended Workspace channel. Inspect status to obtain the current
-source digest. INPUTS.json contains sourceDigest, channel, runner, fakePeer and priorArchive.
+source digest and the current no-paid diagnostic log ID. INPUTS.json contains sourceDigest, channel, runner, fakePeer and priorArchive.
 Each of the last three holds an absolute path and its trusted sha256. The run executes
 the selected checkout's checks, builds a package and uses disposable Docker containers.
 A repeat after a lost reply starts with status. Use a new request ID for a new run.";
@@ -30,6 +31,10 @@ fn parameters(args: &[OsString]) -> io::Result<(&'static str, Value)> {
     let method = match (action.to_str(), more) {
         (Some("status"), []) => "releaseQualification.status",
         (Some("artifact"), []) => "releaseQualification.artifact",
+        (Some("log"), [id]) => {
+            params["logId"] = json!(utf8(id)?);
+            "releaseQualification.log"
+        }
         (Some("run"), [id, path]) => {
             let mut bytes = Vec::new();
             File::open(path)?.take(32_769).read_to_end(&mut bytes)?;

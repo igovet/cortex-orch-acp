@@ -462,6 +462,7 @@ fn project_release_owner_authority_cannot_cross_the_phone_tunnel() {
     use serde_json::json;
     assert!(!allowed("projectRelease.propose", &json!({"projectId":"p"})));
     assert!(!allowed("projectRelease.approve", &json!({"projectId":"p","expectedRevision":"c".repeat(64)})));
+    assert!(!allowed("releaseQualification.log", &json!({"projectId":"p","taskId":"t","logId":"a".repeat(64)})));
     assert!(!allowed("projectRelease.run", &json!({"projectId":"p","taskId":"t"})));
     assert!(!allowed("workspace", &json!({"operation":"tasks.create","payload":{"projectReleaseQualification":{"policyId":"p","policyVersion":"v"}}})));
     assert!(allowed("workspace", &json!({"operation":"tasks.create","payload":{"description":"ordinary"}})));

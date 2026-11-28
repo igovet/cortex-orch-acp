@@ -867,7 +867,7 @@ export function Conversation(props: {
         <Show when={loading()}><Skeleton kind="conversation" label="Loading the conversation…" /></Show>
         <Show when={props.model() && !loading()}>
           <Show when={!props.sprintFeed}><Brief m={m()} /></Show>
-          <Show when={!props.sprintFeed && m().view.task.releaseQualification}>{qualification => <ReleaseChecks qualification={qualification()} />}</Show>
+          <Show when={!props.sprintFeed && m().view.task.releaseQualification}>{qualification => <ReleaseChecks projectId={m().view.task.projectId} taskId={m().view.id} qualification={qualification()} />}</Show>
           <Show when={!props.sprintFeed && m().view.task.projectReleaseQualification && ws.can(FEATURES.projectRelease) && ws.store.projectRelease}>{port => <ProjectCiEvidence port={port()} taskId={m().view.id} projectId={m().view.task.projectId} started={!!m().view.task.executionId} active={visibleScreen() && !props.hidden} />}</Show>
           <HistoryState m={m()} />
         </Show>

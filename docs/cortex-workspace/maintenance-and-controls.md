@@ -217,6 +217,8 @@ the confirmed duration once those intervals end. See the [screen inventory](SCRE
 
 Diagnostics lists the individual checks, their observed availability, a readable failure reason and a recovery step. Copy report includes those details rather than only the overall degraded status. Older saved runs without details ask for a fresh run. Git, Node, npm and bubblewrap are looked up on the tool search path below, the same one worker commands and the verifier use, and each found tool names its location and whether it came from your shell, a usual tool folder, a folder you added or the system folders; Docker and `python3` are optional items that never degrade the result. A **Tool search path** item says whether your shell was read or why the fallback is used. Diagnostics never installs tools or changes service configuration.
 
+For a designated desktop package, the task’s **Release verification** card shows the exit code, failed test names and failed harnesses that the check recorded. Select **View private diagnostic log** on the local desktop to read the retained diagnostic for that failure. Older runs show the evidence they recorded. See [desktop package qualification](../project/verification.md#in-app-desktop-package-qualification).
+
 ### Tool search path
 
 The local service is started by your session manager, not your terminal, so its own `PATH` lacks what your shell startup files add (nvm, `~/.local/bin`, `~/.cargo/bin` and so on). The Diagnostics page's **Tool search path** section (local desktop only) shows the folders commands search:

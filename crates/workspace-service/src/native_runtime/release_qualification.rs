@@ -19,6 +19,7 @@ pub(crate) struct RunRequest {
 pub(crate) struct TaskRequest {
     pub project_id: String,
     task_id: String,
+    log_id: Option<String>,
 }
 
 fn owned_execution(db: &rusqlite::Connection, project: &str, draft: &str) -> CoreResult<(String, OwnerEpoch)> {
@@ -38,11 +39,19 @@ async fn complete_source(path: PathBuf) -> Option<String> {
 }
 
 impl Runtime {
-    pub(crate) async fn release_qualification_status(&self, request: TaskRequest, for_archive: bool) -> io::Result<Value> {
+    pub(crate) async fn release_qualification_status(&self, request: TaskRequest, method: &str) -> io::Result<Value> {
         for id in [&request.project_id, &request.task_id] {
             workspace_protocol::core::identity(id).map_err(failure)?;
         }
-        let (task, owner, checkout) = self.host.executor.read_store(move |store| {
+        let for_archive = method == "releaseQualification.artifact";
+        if (method == "releaseQualification.log") != request.log_id.is_some()
+            || request.log_id.as_ref().is_some_and(|id| !release_qualification::FailureLogRef::valid_id(id))
+        {
+            return Err(failure("invalid_params"));
+        }
+        let log = request.log_id.clone();
+        let state = self.host.workspace_state.clone();
+        let (task, owner, checkout, request) = self.host.executor.read_store(move |store| {
             store.read(|db| {
                 let (task, owner) = owned_execution(db, &request.project_id, &request.task_id)?;
                 if release_qualification::policy_for(db, &task)?.is_none() {
@@ -51,11 +60,11 @@ impl Runtime {
                 let checkout = cortex_core::workspace::worktrees::resolve_for_assignment_on(
                     db, store.key(), &task, &owner, None,
                 )?;
-                Ok((task, owner, checkout))
+                Ok((task, owner, checkout, request))
             })
         }).map_err(err)?.await.map_err(|_| failure("native_host_closed"))?.map_err(err)?;
         let source = complete_source(checkout.path().to_owned()).await;
-        let (status, archive) = self.host.executor.read_store(move |store| {
+        let (status, archive, log) = self.host.executor.read_store(move |store| {
             store.read(|db| {
                 let current = cortex_core::workspace::worktrees::resolve_for_assignment_on(
                     db, store.key(), &task, &owner, None,
@@ -65,9 +74,29 @@ impl Runtime {
                 }
                 let status = release_qualification::status(db, &task, source.as_deref())?;
                 let archive = if for_archive { release_qualification::archive(db, &task, source.as_deref())? } else { None };
-                Ok((status, archive))
+                let log = if let Some(id) = log {
+                    let (bound_task, bound_owner) = owned_execution(db, &request.project_id, &request.task_id)?;
+                    if bound_task != task || bound_owner != owner {
+                        return Err(CoreError::Refused("release_qualification_binding_changed"));
+                    }
+                    let reference: release_qualification::FailureLogRef = serde_json::from_value(
+                        status.as_ref().and_then(|status| status.pointer("/diagnostics/no_paid_suite/logRef"))
+                            .cloned().ok_or(CoreError::Refused("release_failure_log_unavailable"))?,
+                    ).map_err(|_| CoreError::Refused("release_failure_log_unavailable"))?;
+                    if reference.id != id || !reference.valid() {
+                        return Err(CoreError::Refused("release_failure_log_unavailable"));
+                    }
+                    let state = state.as_deref().ok_or(CoreError::Refused("release_failure_log_unavailable"))?;
+                    let content = crate::release_failure_log::read(state, &reference)
+                        .map_err(|_| CoreError::Refused("release_failure_log_unavailable"))?;
+                    Some(json!({"logRef":reference,"content":content}))
+                } else { None };
+                Ok((status, archive, log))
             })
         }).map_err(err)?.await.map_err(|_| failure("native_host_closed"))?.map_err(err)?;
+        if let Some(log) = log {
+            return Ok(log);
+        }
         if !for_archive {
             return Ok(json!({"releaseQualification":status}));
         }
@@ -109,7 +138,7 @@ impl Runtime {
         }).map_err(err)?.await.map_err(|_| failure("native_host_closed"))?.map_err(err)?;
 
         let result = release_verification::run(checkout.path().to_owned(), state_root, request.run).await;
-        let (observation, diagnostic) = match result {
+        let (mut observation, diagnostic, mut failure_log) = match result {
             Ok(observed) => (Observation {
                 source_digest: observed.source_digest,
                 archive_sha256: observed.archive_sha256,
@@ -120,17 +149,21 @@ impl Runtime {
                 prior_sha256: observed.prior_sha256,
                 fake_peer_sha256: observed.fake_peer_sha256,
                 installed_cases: observed.installed_cases,
-            }, None),
+            }, None, observed.failure_log),
             Err(code) => (Observation {
                 source_digest: source.clone(), archive_sha256: None, source_archive_bound: false,
                 gates: Default::default(), gate_diagnostics: Default::default(), archive_path: None, runner_sha256: runner_sha,
                 prior_sha256: prior_sha, fake_peer_sha256: peer_sha, installed_cases: Vec::new(),
-            }, Some(code)),
+            }, Some(code), None),
         };
         let observed_source = complete_source(checkout.path().to_owned()).await;
+        if observed_source.as_deref() != Some(source.as_str()) {
+            observation.gate_diagnostics.remove("no_paid_suite");
+            failure_log = None;
+        }
         let archive = observation.archive_path.clone();
         let status = self.host.executor.publication(move |store| {
-            store.write(|db| {
+            let status = store.write(|db| {
                 let current = cortex_core::workspace::worktrees::resolve_for_assignment_on(
                     db, store.key(), &task, &owner, None,
                 )?;
@@ -139,7 +172,9 @@ impl Runtime {
                 }
                 release_qualification::record_tx(db, &task, &owner, intent, observation)?;
                 release_qualification::status(db, &task, observed_source.as_deref())
-            })
+            })?;
+            if let Some(log) = failure_log { log.committed(); }
+            Ok(status)
         }).map_err(err)?.await.map_err(|_| failure("native_host_closed"))?.map_err(err)?;
         self.wake.notify_waiters();
         let qualified = status.as_ref().is_some_and(|value| value["state"] == "qualified");

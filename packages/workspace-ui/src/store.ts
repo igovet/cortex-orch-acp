@@ -805,6 +805,7 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
     /** The task side chat, or undefined where this port has none. It changes nothing the store holds. */
     sideChat: port.sideChat,
     resultQa: port.resultQa,
+    readReleaseLog: port.readReleaseLog,
     projectRelease: port.projectRelease,
     /** Bytes of one picture, video or sound; a port without them shows the file as not viewable. */
     readMedia: (checkoutId: string, file: string): Promise<FileRead> => port.readMedia?.(checkoutId, file) ?? Promise.resolve({ text: null, reason: "Viewing this file is not available here." }),

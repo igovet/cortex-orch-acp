@@ -14,6 +14,8 @@ use std::collections::BTreeMap;
 
 #[path = "testrun_affected.rs"]
 mod affected;
+#[path = "testrun_rust.rs"]
+mod rust;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -443,17 +445,24 @@ pub fn run(root: &Path, options: &Options) -> Res<i32> {
                 target.join("debug/cortex-paseo-tools"),
             );
         }
-        let code = command
-            .status()
-            .map_err(|e| format!("cannot start {}: {e}", step.name))?
-            .code()
-            .unwrap_or(124);
+        let status = if step.argv.first().is_some_and(|s| s == "cargo")
+            && step.argv.get(1).is_some_and(|s| s == "test")
+        {
+            rust::run(&mut command).map(|(status, diagnostics)| (status, Some(diagnostics)))
+        } else {
+            command.status().map(|status| (status, None))
+        };
+        let (status, diagnostics) = status.map_err(|e| format!("cannot start {}: {e}", step.name))?;
+        let code = status.code().unwrap_or(124);
         println!(
             "Step {}: exit={code}, {:.2}s",
             index + 1,
             tick.elapsed().as_secs_f64()
         );
         if code != 0 {
+            if let Some(diagnostics) = diagnostics {
+                diagnostics.report();
+            }
             report_failure(index, &step.name, code);
             failed = true;
         }

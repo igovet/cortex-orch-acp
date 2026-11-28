@@ -189,6 +189,25 @@ describe("real port", () => {
     expect(s.calls.filter(c => c.operation === "tasks.create")).toHaveLength(1);
   });
 
+  it("reads a private release log only for the advertised local reader and matching reference", async () => {
+    const ref = { id: "a".repeat(64), sha256: "b".repeat(64), sizeBytes: 4 };
+    const service = scriptedTransport({
+      "service.capabilities": () => ({ methods: ["projects.list", "machine.call", "releaseQualification.log"], machine: true }),
+      "projects.list": () => [], "capabilities.get": () => capabilitiesWire(["tasks.create"]),
+      "releaseQualification.log": () => ({ logRef: ref, content: "text" }),
+    });
+    const options = { transport: service.transport, actorId: "local-peer", registry: true };
+    const desktop = createRealPort({ ...options, localCode: true });
+    expect((await desktop.query("capabilities.get", {})).operations).toContain("workspace.release_log");
+    expect(await desktop.readReleaseLog!("p", "t", ref)).toBe("text");
+    expect(service.calls.at(-1)?.message).toEqual({ projectId: "p", taskId: "t", logId: ref.id });
+    await expect(desktop.readReleaseLog!("p", "t", { ...ref, sha256: "c".repeat(64) })).rejects.toThrow();
+    const phone = createRealPort(options);
+    expect((await phone.query("capabilities.get", {})).operations).not.toContain("workspace.release_log");
+    await expect(phone.readReleaseLog!("p", "t", ref)).rejects.toThrow();
+    expect(service.calls.filter(c => c.operation === "releaseQualification.log")).toHaveLength(2);
+  });
+
   it("negotiates the release profile and sends its exact channel on the validated create", async () => {
     const service = scriptedTransport({
       "service.capabilities": () => ({ methods: ["projects.list", "machine.call"], machine: true, releaseQualificationProfiles: ["cortex_desktop_deb_v1"] }),

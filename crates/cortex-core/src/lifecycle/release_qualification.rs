@@ -58,6 +58,58 @@ pub enum GateOutcome {
     NotRun,
 }
 
+pub const MAX_RUST_FAILURES: usize = 32;
+pub const MAX_FAILURE_LOG_BYTES: usize = 32 * 1024;
+pub const RUST_FAILURE_PREFIX: &str = "test-fast: rust-failure ";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RustFailureKind {
+    Test,
+    Harness,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustFailure {
+    pub kind: RustFailureKind,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+}
+
+impl RustFailure {
+    pub fn valid(&self) -> bool {
+        fn identifier(value: &str) -> bool {
+            value.len() <= 256
+                && value.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"_:.-".contains(&b))
+        }
+        identifier(&self.name)
+            && self.harness.as_deref().is_none_or(|name| {
+                self.kind == RustFailureKind::Test && identifier(name)
+            })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FailureLogRef {
+    pub id: String,
+    pub sha256: String,
+    pub size_bytes: usize,
+}
+
+impl FailureLogRef {
+    pub fn valid_id(id: &str) -> bool {
+        sha256(id)
+    }
+
+    pub fn valid(&self) -> bool {
+        sha256(&self.id) && sha256(&self.sha256) && (1..=MAX_FAILURE_LOG_BYTES).contains(&self.size_bytes)
+    }
+}
+
 /// Bounded exit and test-stage diagnostics from a trusted gate subprocess.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -65,6 +117,22 @@ pub struct GateDiagnostic {
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub test_fast_failures: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rust_failures: Vec<RustFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_ref: Option<FailureLogRef>,
+}
+
+impl GateDiagnostic {
+    pub fn valid_for(&self, gate: &str) -> bool {
+        self.rust_failures.len() <= MAX_RUST_FAILURES
+            && self.rust_failures.iter().all(|failure| gate == "no_paid_suite" && failure.valid())
+            && self.log_ref.as_ref().is_none_or(|reference| gate == "no_paid_suite" && reference.valid())
+            && self.test_fast_failures.len() <= 40
+            && self.test_fast_failures.iter().all(|line| {
+                gate == "no_paid_suite" && super::completion::test_fast_failure_line(line)
+            })
+    }
 }
 
 /// A matching stamp is not by itself evidence of the binary's source.
@@ -183,10 +251,7 @@ pub fn record_tx(db: &Transaction<'_>, task: &str, owner: &OwnerEpoch,
         || observation.gates.keys().any(|id| !intent.policy.gates().contains(&id.as_str()))
         || observation.gate_diagnostics.iter().any(|(gate, diagnostic)| {
             !matches!(observation.gates.get(gate), Some(GateOutcome::Failed | GateOutcome::Incomplete))
-                || diagnostic.test_fast_failures.len() > 40
-                || diagnostic.test_fast_failures.iter().any(|line| {
-                    gate != "no_paid_suite" || !super::completion::test_fast_failure_line(line)
-                })
+                || !diagnostic.valid_for(gate)
         })
     {
         return refuse("invalid_release_qualification_observation");

@@ -55,6 +55,7 @@ pub(crate) struct ObservedRelease {
     pub installed_cases: Vec<String>,
     pub gates: BTreeMap<String, GateOutcome>,
     pub gate_diagnostics: BTreeMap<String, GateDiagnostic>,
+    pub failure_log: Option<crate::release_failure_log::PendingLog>,
 }
 
 struct Scratch(PathBuf);
@@ -328,6 +329,8 @@ async fn outcome(
             GateDiagnostic {
                 exit_code: None,
                 test_fast_failures: Vec::new(),
+                rust_failures: Vec::new(),
+                log_ref: None,
             },
         );
         return GateOutcome::Incomplete;
@@ -346,6 +349,8 @@ async fn outcome(
                     .test_fast_failure_lines()
                     .map(str::to_owned)
                     .collect(),
+                rust_failures: observed.rust_test_failures,
+                log_ref: None,
             },
         );
     }
@@ -442,6 +447,7 @@ pub(crate) async fn run(
             if source_valid {
                 result
             } else {
+                gate_diagnostics.remove(name);
                 GateOutcome::Incomplete
             }
         } else if source_valid {
@@ -565,6 +571,12 @@ pub(crate) async fn run(
     } else {
         Vec::new()
     };
+    let failure_log = if state_root.starts_with(&root) {
+        None
+    } else {
+        gate_diagnostics.get_mut("no_paid_suite")
+            .and_then(|diagnostic| crate::release_failure_log::retain(&state_root, diagnostic).ok())
+    };
     Ok(ObservedRelease {
         source_digest: request.source_digest,
         archive_sha256,
@@ -575,6 +587,7 @@ pub(crate) async fn run(
         installed_cases,
         gates,
         gate_diagnostics,
+        failure_log,
     })
 }
 

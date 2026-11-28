@@ -1,5 +1,5 @@
-import { createMemo, For, Show } from "solid-js";
-import type { ReleaseGateId, ReleaseQualification } from "@cortex/workspace-domain";
+import { createMemo, createResource, createSignal, For, Show } from "solid-js";
+import { FEATURES, type ReleaseGateId, type ReleaseQualification, type ReleaseGateDiagnostic, type ReleaseLogRef } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
 
 const gates = {
@@ -23,13 +23,47 @@ const reasons = {
 } as const;
 const digest = (value: string | null | undefined) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 
-export function ReleaseChecks(props: { qualification: ReleaseQualification }) {
+function FailureDetails(props: { diagnostic: ReleaseGateDiagnostic; projectId: string; taskId: string }) {
+  const ws = useWs();
+  const [open, setOpen] = createSignal(false);
+  const log = () => {
+    const ref = props.diagnostic.logRef;
+    return ref && digest(ref.id) && digest(ref.sha256) && Number.isSafeInteger(ref.sizeBytes)
+      && ref.sizeBytes > 0 && ref.sizeBytes <= 32768 && ws.can(FEATURES.releaseLog) && ws.store.readReleaseLog ? ref : undefined;
+  };
+  const [content] = createResource(() => open() && log(), async (ref: ReleaseLogRef) => {
+    try { return { text: await ws.store.readReleaseLog!(props.projectId, props.taskId, ref) }; }
+    catch { return { error: true }; }
+  });
+  const failures = () => Array.isArray(props.diagnostic.rustFailures) ? props.diagnostic.rustFailures.filter(f =>
+    f && (f.kind === "test" || f.kind === "harness") && typeof f.name === "string" && f.name.length > 0) : [];
+  return <div class="release-checks__details">
+    <Show when={Number.isInteger(props.diagnostic.exitCode)}><div>{ws.t("releaseExitCode")} {props.diagnostic.exitCode}</div></Show>
+    <For each={Array.isArray(props.diagnostic.testFastFailures) ? props.diagnostic.testFastFailures : []}>{line => <div class="mono">{line}</div>}</For>
+    <Show when={failures().length}><dl>
+      <For each={["test", "harness"] as const}>{kind => <Show when={failures().some(f => f.kind === kind)}>
+        <dt>{ws.t(kind === "test" ? "releaseFailedTests" : "releaseFailedHarness")}</dt>
+        <For each={failures().filter(f => f.kind === kind)}>{f => <dd class="mono">{f.name}<Show when={f.harness}> ({f.harness})</Show></dd>}</For>
+      </Show>}</For>
+    </dl></Show>
+    <Show when={log()}>
+      <button type="button" class="btn sm" aria-expanded={open()} onClick={() => setOpen(v => !v)}>{ws.t(open() ? "releaseLogClose" : "releaseLogOpen")}</button>
+      <Show when={open()}><Show when={!content.loading} fallback={<p role="status">{ws.t("releaseLogLoading")}</p>}>
+        <Show when={content()?.text !== undefined} fallback={<p role="alert">{ws.t("releaseLogError")}</p>}>
+          <pre>{content()?.text}</pre>
+        </Show>
+      </Show></Show>
+    </Show>
+  </div>;
+}
+
+export function ReleaseChecks(props: { qualification: ReleaseQualification; projectId: string; taskId: string }) {
   const ws = useWs();
   const fact = () => props.qualification;
   const rows = createMemo(() => Object.entries(gates).map(([id, label]) => {
     const matches = Array.isArray(fact().gates) ? fact().gates.filter(g => g?.id === id) : [];
     const status = matches.length === 1 ? matches[0].status : undefined;
-    return { label, status: status && Object.hasOwn(statusLabels, status) ? status : undefined };
+    return { label, diagnostic: (status === "failed" || status === "incomplete") && fact().diagnostics?.[id as ReleaseGateId], status: status && Object.hasOwn(statusLabels, status) ? status : undefined };
   }));
   const qualified = () => fact().profile === "cortex_desktop_deb_v1" && !fact().reason && fact().state === "qualified" && digest(fact().sourceDigest) && fact().sourceDigest === fact().checkoutSourceDigest && digest(fact().archiveSha256)
     && fact().gates?.length === rows().length && rows().every(row => row.status === "passed");
@@ -57,6 +91,7 @@ export function ReleaseChecks(props: { qualification: ReleaseQualification }) {
         <span classList={{ "st-warn": row.status === "failed" || row.status === "incomplete", muted: row.status !== "failed" && row.status !== "incomplete" }}>
           {ws.t(row.status ? statusLabels[row.status] : "releaseNotReported")}
         </span>
+        <Show when={row.diagnostic} keyed>{diagnostic => <FailureDetails diagnostic={diagnostic} projectId={props.projectId} taskId={props.taskId} />}</Show>
       </li>}</For></ul>
     </div>
   </section>;

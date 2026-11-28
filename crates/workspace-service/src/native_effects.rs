@@ -5,6 +5,7 @@ use crate::{
 };
 use cortex_core::{
     lifecycle::completion::{test_fast_failure_line, EvidenceSnapshot},
+    lifecycle::release_qualification::{MAX_RUST_FAILURES, RUST_FAILURE_PREFIX, RustFailure},
     CoreError, CoreResult,
 };
 use serde_json::{json, Value};
@@ -47,6 +48,7 @@ pub(super) struct Output {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     test_fast_failures: String,
+    pub(super) rust_test_failures: Vec<RustFailure>,
 }
 impl Output {
     pub(super) fn test_fast_failure_lines(&self) -> impl Iterator<Item = &str> {
@@ -59,7 +61,7 @@ async fn drain(
     mut stream: impl AsyncRead + Unpin,
     limit: usize,
     retain_test_fast_failures: bool,
-) -> std::io::Result<(Vec<u8>, bool, String)> {
+) -> std::io::Result<(Vec<u8>, bool, TestFastFailures)> {
     let mut kept = Vec::new();
     let mut buffer = vec![0; 64 * 1024];
     let mut truncated = false;
@@ -76,7 +78,7 @@ async fn drain(
             stages.push(&buffer[..n]);
         }
     }
-    Ok((kept, truncated, stages.records))
+    Ok((kept, truncated, stages))
 }
 
 /// Collect only bounded stage records while draining verifier stderr, including
@@ -87,18 +89,19 @@ struct TestFastFailures {
     overlong: bool,
     records: String,
     count: usize,
+    rust: Vec<RustFailure>,
 }
 
 impl TestFastFailures {
     fn push(&mut self, bytes: &[u8]) {
         for part in bytes.split_inclusive(|b| *b == b'\n') {
-            if self.count == 40 {
+            if self.count == 40 && self.rust.len() == MAX_RUST_FAILURES {
                 return;
             }
             let end = part.ends_with(b"\n");
             let fragment = &part[..part.len() - usize::from(end)];
             if !self.overlong {
-                if self.line.len() + fragment.len() <= 160 {
+                if self.line.len() + fragment.len() <= 600 {
                     self.line.extend_from_slice(fragment);
                 } else {
                     self.overlong = true;
@@ -107,10 +110,17 @@ impl TestFastFailures {
             if end {
                 if !self.overlong {
                     if let Ok(line) = std::str::from_utf8(&self.line) {
-                        if test_fast_failure_line(line) {
+                        if self.count < 40 && test_fast_failure_line(line) {
                             self.records.push_str(line);
                             self.records.push('\n');
                             self.count += 1;
+                        } else if let Some(failure) = line.strip_prefix(RUST_FAILURE_PREFIX)
+                            .and_then(|json| serde_json::from_str::<RustFailure>(json).ok())
+                            .filter(RustFailure::valid)
+                        {
+                            if self.rust.len() < MAX_RUST_FAILURES && !self.rust.contains(&failure) {
+                                self.rust.push(failure);
+                            }
                         }
                     }
                 }
@@ -199,14 +209,15 @@ pub(super) async fn capture_limited(
     })
     .await;
     match drained {
-        Ok(Ok(((stdout, a, _), (stderr, b, test_fast_failures)))) => Ok(Output {
+        Ok(Ok(((stdout, a, _), (stderr, b, test_fast)))) => Ok(Output {
             code,
             complete: code.is_some() && !a && !b,
             truncated: a || b,
             failure: failure.or((a || b).then_some("command_output_limit")),
             stdout,
             stderr,
-            test_fast_failures,
+            test_fast_failures: test_fast.records,
+            rust_test_failures: test_fast.rust,
         }),
         _ => {
             out.abort();
@@ -219,6 +230,7 @@ pub(super) async fn capture_limited(
                 stdout: vec![],
                 stderr: vec![],
                 test_fast_failures: String::new(),
+                rust_test_failures: Vec::new(),
             })
         }
     }
@@ -2248,6 +2260,24 @@ mod tests {
         stages.push(b" exit=124\n");
         stages.push(b"test-fast: step=3 stage=/private/path exit=23\n");
         assert_eq!(stages.records, "test-fast: step=2 stage=remote exit=124\n");
+    }
+
+    #[test]
+    fn suite_scanner_retains_unique_bounded_rust_failures_only() {
+        let mut stages = TestFastFailures::default();
+        stages.push(br#"test-fast: rust-failure {"kind":"test","name":"module::"#);
+        stages.push(b"fails\",\"harness\":\"test_bin\"}\n");
+        stages.push(b"cargo output: test-fast: rust-failure {\"kind\":\"test\",\"name\":\"spoof\"}\n");
+        stages.push(b"test-fast: rust-failure {\"kind\":\"test\",\"name\":\"/home/user/token\"}\n");
+        stages.push(b"test-fast: rust-failure {\"kind\":\"test\",\"name\":\"module::fails\",\"harness\":\"test_bin\"}\n");
+        for i in 0..64 {
+            stages.push(format!("test-fast: rust-failure {{\"kind\":\"harness\",\"name\":\"suite-{i}\"}}\n").as_bytes());
+        }
+        assert_eq!(stages.rust.len(), MAX_RUST_FAILURES);
+        assert_eq!(stages.rust[0].name, "module::fails");
+        assert_eq!(stages.rust[0].harness.as_deref(), Some("test_bin"));
+        assert_eq!(stages.rust[1].name, "suite-0");
+        assert!(stages.records.is_empty());
     }
 
     #[tokio::test]

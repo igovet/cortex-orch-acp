@@ -18,7 +18,7 @@ const connected: TransportEvent = { type: "connection", state: "connected" };
  */
 const LIVENESS = "service.status";
 /** Reads carry no acknowledgement to lose: closing never waits for them. Anything not listed is a write. */
-const READS = new Set(["native.query", "native.board", "sidebar.read", "service.status", "service.capabilities", "projects.list", "projects.status", "projectRelease.propose", "projectRelease.show", "projectRelease.status",
+const READS = new Set(["native.query", "native.board", "sidebar.read", "service.status", "service.capabilities", "projects.list", "projects.status", "releaseQualification.log", "projectRelease.propose", "projectRelease.show", "projectRelease.status",
   "capabilities.get", "project.snapshot", "tasks.list", "tasks.get", "executions.get", "decisions.list", "decisions.get",
   "results.get", "reports.read", "history.page", "events.page", "requests.get", "directories.search", "terminal.read", "voice.read", "voice.settings", "remote.status", "askpass.list", "owner_actions.list"]);
 const MACHINE_READS = new Set(["config.read", "project.config.read", "product.read", "product.facts", "product.board", "workers",

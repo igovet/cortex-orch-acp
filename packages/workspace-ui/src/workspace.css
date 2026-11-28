@@ -764,8 +764,12 @@ input.chk { margin-top: 1px; }
 .release-checks__digests dt { color: var(--fg-3); }
 .release-checks__digests dd { margin: 0; overflow-wrap: anywhere; }
 .release-checks__gates { list-style: none; margin: 0; padding: 0; }
-.release-checks__gates li { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 3px 0; border-top: 1px solid var(--line); }
-.release-checks__gates li > :last-child { text-align: end; }
+.release-checks__gates li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; column-gap: 12px; padding: 3px 0; border-top: 1px solid var(--line); }
+.release-checks__gates li > :nth-child(2) { text-align: end; }
+.release-checks__details { grid-column: 1 / -1; min-width: 0; overflow-wrap: anywhere; }
+.release-checks__details dl { margin: 4px 0; }
+.release-checks__details dd { margin-inline-start: 12px; }
+.release-checks__details pre { white-space: pre-wrap; max-height: 20rem; overflow: auto; }
 .rcard-note { padding: 8px 12px; }
 .ws-mt8 { margin-top: 8px; }
 

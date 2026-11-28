@@ -1416,8 +1416,9 @@ read project files see these project skills listed and read them with Cortex MCP
 
 Workspace offers **Release verification** on machines configured to run the
 desktop package checks. The result shows gate outcomes bound to the source
-digest and the exact archive. The owner CLI also reports recorded failed stages
-and exit codes. See
+digest and the exact archive. When a Rust test fails, the owner can see its
+name and open the private diagnostic log for that run. Cargo may identify only
+the test executable when a custom harness exits. See
 [desktop package qualification](docs/project/verification.md#in-app-desktop-package-qualification).
 
 Contributing to Cortex itself — running the test suite, the isolated dev
@@ -1443,7 +1444,7 @@ scripts/cortex-xtask.sh test-fast --affected BASE # opt-in: only Rust packages c
 scripts/cortex-paseo-tools.sh acp-smoke          # no-paid startup smoke
 ```
 
-For final runtime verification of this checkout, use the [bounded suite command groups](docs/project/verification.md#running-the-suite-inside-a-runtime-sandbox) so the verifier can retain a receipt for each group.
+Failed Rust test steps print bounded diagnostic names when Cargo and libtest identify them. A test executable that exits without naming a test is reported as an executable. For final runtime verification of this checkout, use the [bounded suite command groups](docs/project/verification.md#running-the-suite-inside-a-runtime-sandbox) so the verifier can retain a receipt for each group.
 The final verifier and program preflight use the host-visible read-only command
 profile with the owner's resolved tool path, including NVM when present. The
 verifier disables networking and permits writes only through the profile's

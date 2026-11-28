@@ -1989,6 +1989,53 @@ mod native_acceptance_tests {
         assert!(reply["archivePath"].is_null());
         assert_eq!(service.dispatch(method, request(&drafts[1], "release")).await.unwrap_err().to_string(),
             "release_qualification_request_replayed");
+        if crate::native_sandbox::abi() > 0 {
+            let runner = base.join("fixture-runner");
+            let script = r#"#!/bin/sh
+case "$*" in
+  'package check'|'check-generated'|'check-pins') exit 0 ;;
+  'test-fast')
+    printf '%s\n' 'private raw assertion output' 'test-fast: step=3 stage=cargo exit=101' 'test-fast: rust-failure {"kind":"test","name":"fixtures::deliberate_failure","harness":"fixture-lib"}' >&2
+    exit 101 ;;
+  *) exit 2 ;;
+esac
+"#;
+            std::fs::write(&runner, script).unwrap();
+            std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let pinned = json!({"path":runner, "sha256":format!("{:x}", Sha256::digest(script))});
+            let mut run = request(&drafts[1], "release-failed-suite");
+            for input in ["runner", "fakePeer", "priorArchive"] {
+                run["run"][input] = pinned.clone();
+            }
+            let failed = service.dispatch(method, run).await.unwrap();
+            let suite = &failed["releaseQualification"]["diagnostics"]["no_paid_suite"];
+            assert_eq!(suite["exitCode"], 101, "{failed}");
+            assert_eq!(suite["rustFailures"][0]["name"], "fixtures::deliberate_failure");
+            let projected = service.machine(serde_json::from_value(facts("product.facts")).unwrap()).await.unwrap();
+            assert_eq!(&projected["result"]["product"]["tasks"][designated]["releaseQualification"]
+                ["diagnostics"]["no_paid_suite"], suite);
+
+            let reference = &suite["logRef"];
+            let log = |task: &Value, id: &Value| json!({"projectId":project,"taskId":task,"logId":id});
+            let read = |task: &Value, id: &Value| service.dispatch("releaseQualification.log", log(task, id));
+            let valid = read(&drafts[1], &reference["id"]).await.unwrap();
+            assert_eq!(&valid["logRef"], reference);
+            let content = valid["content"].as_str().unwrap();
+            assert!(content.contains("fixtures::deliberate_failure"));
+            assert!(content.contains("harness fixture-lib"));
+            assert!(content.contains("stage=cargo exit=101"));
+            assert!(!content.contains("private raw assertion output"));
+            assert!(read(&drafts[0], &reference["id"]).await.is_err());
+            assert!(read(&drafts[1], &json!("a".repeat(64))).await.is_err());
+            assert!(read(&drafts[1], &json!("../private")).await.is_err());
+            std::fs::write(root.join("changed-source.txt"), b"stale source").unwrap();
+            assert!(read(&drafts[1], &reference["id"]).await.is_err());
+            std::fs::remove_file(root.join("changed-source.txt")).unwrap();
+            let replacement = service.dispatch(method, request(&drafts[1], "new-release-run")).await.unwrap();
+            assert_eq!(replacement["diagnostic"], "release_input_identity_invalid");
+            assert!(read(&drafts[1], &reference["id"]).await.is_err());
+        }
+
         service.stop().await.unwrap();
         std::fs::remove_dir_all(base).unwrap();
     }

@@ -146,9 +146,17 @@ export type AutomaticContinuation = {
 };
 export type ReleaseQualificationIntent = { profile: "cortex_desktop_deb_v1"; channel: "dev" | "release" };
 export type ReleaseGateId = "package_stamp" | "generated_contracts" | "pinned_dependencies" | "no_paid_suite" | "archive_build" | "installed_desktop";
+export type ReleaseLogRef = { id: string; sha256: string; sizeBytes: number };
+export type ReleaseGateDiagnostic = {
+  exitCode?: number | null;
+  testFastFailures?: string[];
+  rustFailures?: { kind: "test" | "harness"; name: string; harness?: string }[];
+  logRef?: ReleaseLogRef;
+};
 export type ReleaseQualification = ReleaseQualificationIntent & {
   state: "pending" | "blocked" | "qualified";
   reason?: "not_run" | "binding_changed" | "source_unobservable" | "source_changed" | "source_archive_unbound" | "checks_required" | null;
+  diagnostics?: Partial<Record<ReleaseGateId, ReleaseGateDiagnostic>> | null;
   checkoutSourceDigest?: string | null;
   sourceDigest?: string | null;
   archiveSha256?: string | null;
