@@ -55,8 +55,11 @@ fn task_already_landed(facts: &Value) -> bool {
 
 /// An accepted result with no remaining Git changes needs no attribution to
 /// close. This witness authorizes only a no-op, never a commit.
-async fn accepted_clean_target(
+async fn accepted_without_pending_effects(
+    root: &Path,
     path: &Path,
+    project: &str,
+    task: &str,
     target: &str,
     record: &Value,
     git: &mut Git,
@@ -66,12 +69,40 @@ async fn accepted_clean_target(
     if source["branch"] != target || !git.operation(path).await?.is_null() {
         return Ok(false);
     }
-    Ok(git.prove_clean_tree(path).await.is_some_and(|observed| {
-        source["head"] == observed.head
-            && source["content"] == observed.content
-            && accepted["digest"] == observed.digest
-            && observed.branch == target
-    }))
+    let Some(observed) = crate::native_effects::observe_commit(path.to_owned()).await else {
+        return Ok(false);
+    };
+    if source["head"] != observed.head
+        || source["content"] != observed.content
+        || accepted["digest"] != observed.digest
+        || observed.branch != target
+    {
+        return Ok(false);
+    }
+    if git.matches_clean_tree(path, &observed).await == Some(true) {
+        return Ok(true);
+    }
+    if path != root || record["checkout"]["kind"] != "main" {
+        return Ok(false);
+    }
+    let Some(store) = context::open(root, OpenMode::LiveReadOnly)? else {
+        return Ok(false);
+    };
+    store.read(|db| {
+        use rusqlite::OptionalExtension;
+        let runtime: Option<String> = db.query_row(
+            "SELECT e.runtime_task_id FROM workspace_tasks w JOIN workspace_executions e
+             ON w.execution_id=e.execution_id AND w.task_id=e.task_id
+             WHERE w.task_id=? AND w.project_id=?",
+            (task, project), |r| r.get(0),
+        ).optional()?;
+        match runtime {
+            Some(runtime) => cortex_core::lifecycle::reconciliation::first_baseline_matches_verified_checkout(
+                db, &runtime, &observed.digest
+            ),
+            None => Ok(false),
+        }
+    }).map_err(context::core)
 }
 /// A project-folder task shares its folder with other tasks and the owner, so its
 /// accepted result is compared on the files it wrote, never on the whole folder.
@@ -628,13 +659,13 @@ async fn integrate(
     // matched every recorded task path (or proved that the answer requested no
     // changes), so this does not turn unknown work into a successful finish.
     let attributed_landed = automatic && source == target && task_already_landed(&facts);
-    let clean_target = automatic
+    let verified_no_effect = automatic
         && source == target
         && !attributed_landed
         && facts["commitAvailable"] != true
         && !facts["repairPaths"].is_array()
-        && accepted_clean_target(&path, target, record, git).await?;
-    let already_landed = attributed_landed || clean_target;
+        && accepted_without_pending_effects(root, &path, project, task, target, record, git).await?;
+    let already_landed = attributed_landed || verified_no_effect;
     if source == target {
         if method != "commit" {
             return Err(refuse("same_branch", format!("This task is already on {target}. Use Commit to this branch, or confirm Close task; there is no branch integration.")));
@@ -708,7 +739,7 @@ async fn integrate(
     let mut pending_paths = Vec::new();
     if method == "commit" {
         let current = task_facts_git::read_for_finish(root, &inspected, task, git).await?;
-        let unchanged = if clean_target {
+        let unchanged = if verified_no_effect {
             !current["repairPaths"].is_array() && current["commitAvailable"] != true
         } else if already_landed {
             task_already_landed(&current)
@@ -775,7 +806,7 @@ async fn integrate(
         target_tree,
         automatic,
         already_landed,
-        clean_target,
+        verified_no_effect,
         owned_worktree: binding.is_some(),
     };
     let outcome = effects::apply(&plan, &mut product, git).await;

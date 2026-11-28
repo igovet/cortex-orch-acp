@@ -842,7 +842,9 @@ Automatic, a result that passes the manual Accept rules is marked as automatical
 result card and conversation. Automatic also finishes it on the current branch before releasing
 dependents. If Cortex could not fully observe an earlier writing turn, the finish hold names that
 gap and asks you to inspect the staged, unstaged and untracked files. When the accepted checkout
-already matches the target tree and index exactly, Automatic can finish without a commit. Accept stays a manual owner
+already matches the target tree and index exactly, Automatic can finish without a commit. A complete
+match to the first execution checkout also allows a no-op finish while preserving pre-existing
+changes. Accept stays a manual owner
 action in manual sprints. The sprint's current run mode decides:
 switching to Manual stops automatic acceptance of results not yet accepted, and switching to Automatic
 accepts waiting results that pass. Automatic acceptance also needs the runtime's passed verification and

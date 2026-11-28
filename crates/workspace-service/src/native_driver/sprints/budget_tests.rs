@@ -4230,6 +4230,74 @@ async fn automatic_sprint_closes_verified_clean_git_tree_without_write_attributi
 }
 
 #[tokio::test]
+async fn automatic_sprint_retains_existing_git_changes_only_with_the_first_baseline_witness() {
+    use cortex_core::lifecycle::event_tx;
+    for baseline_matches in [true, false] {
+        let (_scratch, folder, service, runtime, project, id, tasks) =
+            automatic_fixture("dev", "main", "main").await;
+        let mut jobs = Jobs::default();
+        service.sprint_pass(&project, &runtime, &mut jobs, false).await.unwrap();
+        let task = settled_peer(&runtime, &tasks[0]).await;
+        std::fs::write(folder.join("staged.txt"), "owner staging\n").unwrap();
+        git_fixture(&folder, &["add", "--", "staged.txt"]);
+        std::fs::write(folder.join("untracked.txt"), "owner scratch\n").unwrap();
+        std::fs::write(folder.join("work.txt"), "reviewed changes\n").unwrap();
+        let head = git_fixture(&folder, &["rev-parse", "HEAD"]);
+        let observed = crate::native_effects::observe_commit(folder.clone()).await.unwrap();
+        let digest = observed.digest;
+        verified_fixture(&runtime, task.clone(), false).await;
+        runtime.host.executor.write({
+            let head = head.clone();
+            move |db| {
+                let baseline = if baseline_matches { digest.clone() } else { "0".repeat(64) };
+                db.execute("DELETE FROM runtime_events WHERE task_id=? AND type='EXECUTION_BASELINE'", [&task])?;
+                let complete_baseline = |digest: &str| json!({
+                    "kind":"observed", "head":head, "revision_digest":digest,
+                    "metadata_only":false, "cap_reached":false, "incomplete":false
+                });
+                event_tx(db, &task, "EXECUTION_BASELINE", complete_baseline(&baseline))?;
+                event_tx(db, &task, "TASK_REOPENED", json!({"previous":"COMPLETED"}))?;
+                event_tx(db, &task, "EXECUTION_BASELINE", complete_baseline(&digest))?;
+                let report: String = db.query_row("SELECT json_set(result_json,'$.review_digest',?)
+                    FROM runtime_nodes WHERE task_id=? AND node_id='fixture-review'", (&digest, &task), |r| r.get(0))?;
+                let review: Value = serde_json::from_str(&report)?;
+                db.execute("UPDATE runtime_nodes SET result_json=? WHERE task_id=? AND node_id='fixture-review'",
+                    (report, &task))?;
+                let e = event_tx(db, &task, "WORKER_COMPLETED", json!({"result":review}))?;
+                let epoch: i64 = db.query_row("SELECT epoch FROM task_owners WHERE task_id=?", [&task], |r| r.get(0))?;
+                let check = json!({"receipt_ref":"retained-verifier","argv":["/usr/bin/test","-s","work.txt"],
+                    "complete":true,"exit_code":0,"owner_epoch":epoch,"revision":0,
+                    "revision_digest":digest,"review_event":e});
+                db.execute("INSERT INTO runtime_requests VALUES (?,'retained-verifier','runtime-verifier',
+                    'verification_command','verified',?)", (&task, check.to_string()))?;
+                event_tx(db, &task, "VERIFICATION_PASSED", json!({"revision":0,"revision_digest":digest,
+                    "checkout_digest":digest,"review_event":e,"checks":[check]}))?;
+                event_tx(db, &task, "TASK_STATE_CHANGED", json!({"state":"COMPLETED"}))?;
+                Ok(())
+            }
+        }).unwrap().await.unwrap().unwrap();
+
+        service.sprint_pass(&project, &runtime, &mut jobs, false).await.unwrap();
+
+        let board = call(&service, "product.board", &project, json!({})).await;
+        let first = &board["tasks"][&tasks[0]];
+        assert_eq!(first["acceptance"]["automatic"], true, "{first}; {}", sprint(&service, &project, &id).await);
+        if baseline_matches {
+            assert_eq!(first["status"], "done", "{first}");
+            assert_eq!(first["integration"]["committed"], false);
+        } else {
+            assert_eq!(first["status"], "ready_to_merge", "{first}");
+            assert_eq!(sprint(&service, &project, &id).await["automaticQueue"]["code"], "task_content_unknown");
+        }
+        assert_eq!(git_fixture(&folder, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git_fixture(&folder, &["diff", "--cached", "--name-only"]), "staged.txt");
+        assert_eq!(git_fixture(&folder, &["ls-files", "--others", "--exclude-standard"]), "untracked.txt");
+        assert_eq!(std::fs::read(folder.join("work.txt")).unwrap(), b"reviewed changes\n");
+        service.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn automatic_sprint_never_commits_unattributed_changes() {
     let (_scratch, folder, service, runtime, project, id, tasks) =
         automatic_fixture("dev", "main", "main").await;

@@ -2233,7 +2233,15 @@ impl Git {
         &mut self,
         path: &Path,
     ) -> Option<crate::native_effects::CommitObservation> {
-        let mut observed = crate::native_effects::observe_commit(path.to_owned()).await?;
+        let observed = crate::native_effects::observe_commit(path.to_owned()).await?;
+        self.matches_clean_tree(path, &observed).await?.then_some(observed)
+    }
+
+    pub(super) async fn matches_clean_tree(
+        &mut self,
+        path: &Path,
+        observed: &crate::native_effects::CommitObservation,
+    ) -> Option<bool> {
         let tree = self
             .bytes(
                 path,
@@ -2251,14 +2259,16 @@ impl Git {
         if !tree.is_empty() && !tree.ends_with('\0') {
             return None;
         }
+        let mut matched = 0;
         for entry in tree.split_terminator('\0') {
             let (meta, name) = entry.split_once('\t')?;
             let (mode, oid) = meta.split_once(" blob ")?;
-            if observed.entries.remove(name)? != format!("{mode} {oid}") {
-                return None;
+            if observed.entries.get(name)? != &format!("{mode} {oid}") {
+                return Some(false);
             }
+            matched += 1;
         }
-        if !observed.entries.is_empty()
+        if matched != observed.entries.len()
             || !self
                 .success(
                     path,
@@ -2275,9 +2285,9 @@ impl Git {
                 .await
                 .ok()?
         {
-            return None;
+            return Some(false);
         }
-        Some(observed)
+        Some(true)
     }
 
     pub async fn action(

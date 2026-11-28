@@ -32,7 +32,7 @@ pub(super) struct Plan<'a> {
     pub target_tree: Option<PathBuf>,
     pub automatic: bool,
     pub already_landed: bool,
-    pub clean_target: bool,
+    pub verified_no_effect: bool,
     pub owned_worktree: bool,
 }
 
@@ -186,9 +186,10 @@ pub(super) async fn apply(plan: &Plan<'_>, product: &mut Value, git: &mut Git) -
                 "The checkout changed before automatic finish. No commit was attempted.",
             ));
         }
-        if plan.clean_target
-            && !super::accepted_clean_target(path, plan.target, &product["tasks"][plan.task], git)
-                .await?
+        if plan.verified_no_effect
+            && !super::accepted_without_pending_effects(
+                plan.root, path, plan.project, plan.task, plan.target, &product["tasks"][plan.task], git,
+            ).await?
         {
             return Err(refuse(
                 "workspace_drift",
@@ -204,7 +205,7 @@ pub(super) async fn apply(plan: &Plan<'_>, product: &mut Value, git: &mut Git) -
         .await?
         .trim()
         .to_owned();
-    if plan.clean_target && product["tasks"][plan.task]["acceptance"]["commitSource"]["head"] != source_head {
+    if plan.verified_no_effect && product["tasks"][plan.task]["acceptance"]["commitSource"]["head"] != source_head {
         return Err(refuse("workspace_drift", "The accepted Git tree changed before automatic finish."));
     }
     if plan.method == "commit" {

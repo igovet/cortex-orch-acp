@@ -2803,6 +2803,8 @@ The Cortex Workspace desktop slice has a user-level machine service that owns th
   evidence is unavailable. Automatic acceptance grants no permission to stage unattributed files.
   A complete byte-and-mode match of the accepted working tree and index against the current target
   commit can justify closing without a Git effect. A mismatch or incomplete witness grants no closure.
+  The original full checkout observation can also prove that the verified result leaves the Git
+  checkout unchanged. An observation from a later plan or rework cannot replace it.
   The runtime verifies the approved plan before automatic acceptance. A worker’s skipped, unrequested paid
   qualification can be retained as a report note after verification of the current work. The note grants
   no permission and supplies no passing receipt. Required plan commands, attempted checks and other policy
