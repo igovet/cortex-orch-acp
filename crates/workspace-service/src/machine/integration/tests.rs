@@ -1063,7 +1063,7 @@ async fn pull_request_fixture(scenario: &str) {
         root: &env.root, project: "p1", state: &env.state, task: "t1", path: &env.root,
         source: "rework", target: "main", method: "pr", message: "Fresh PR",
         params: &params, verified: &Value::Null, pending_paths: vec![], target_tree: None,
-        automatic: false, already_landed: true, owned_worktree: true,
+        automatic: false, already_landed: true, clean_target: false, owned_worktree: true,
     };
     assert_eq!(effects::apply(&plan, &mut unresolved, &mut g).await.unwrap_err().code, "unknown_outcome");
     assert_eq!(fs::read_to_string(&gh_args).unwrap(), args);

@@ -841,7 +841,8 @@ Workspace resumes queued work after answered questions but does not override an 
 Automatic, a result that passes the manual Accept rules is marked as automatically accepted in its review,
 result card and conversation. Automatic also finishes it on the current branch before releasing
 dependents. If Cortex could not fully observe an earlier writing turn, the finish hold names that
-gap and asks you to inspect the staged, unstaged and untracked files. Accept stays a manual owner
+gap and asks you to inspect the staged, unstaged and untracked files. When the accepted checkout
+already matches the target tree and index exactly, Automatic can finish without a commit. Accept stays a manual owner
 action in manual sprints. The sprint's current run mode decides:
 switching to Manual stops automatic acceptance of results not yet accepted, and switching to Automatic
 accepts waiting results that pass. Automatic acceptance also needs the runtime's passed verification and
@@ -1371,7 +1372,7 @@ for private backups and `CORTEX_ENGINE_FOLLOW=off`.
 
 The [fresh-install preset](docs/configuration.md#fresh-install-owner-default-snapshot)
 uses `sonnet` for deep and standard work and places Terra in light only. The dedicated `seven_day_sonnet`
-quota window applies to the separate `claude-sonnet-5` ID, which starts disabled.
+quota window applies to both Sonnet IDs. Routing shows reported usage and model scope, with manual mappings under Advanced quota mappings.
 Haiku and Luna are preferred only for investigation and have a high–xhigh light range. Opus and Astra list frontend
 design and review, and both can serve deep or flagship work. Claude remains the
 frontend-design affinity engine. These are routing preferences, not pins.

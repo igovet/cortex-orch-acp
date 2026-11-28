@@ -52,6 +52,27 @@ fn task_already_landed(facts: &Value) -> bool {
             .is_some_and(|paths| paths.is_empty())
         && !facts["repairPaths"].is_array()
 }
+
+/// An accepted result with no remaining Git changes needs no attribution to
+/// close. This witness authorizes only a no-op, never a commit.
+async fn accepted_clean_target(
+    path: &Path,
+    target: &str,
+    record: &Value,
+    git: &mut Git,
+) -> Result<bool> {
+    let accepted = &record["acceptance"];
+    let source = &accepted["commitSource"];
+    if source["branch"] != target || !git.operation(path).await?.is_null() {
+        return Ok(false);
+    }
+    Ok(git.prove_clean_tree(path).await.is_some_and(|observed| {
+        source["head"] == observed.head
+            && source["content"] == observed.content
+            && accepted["digest"] == observed.digest
+            && observed.branch == target
+    }))
+}
 /// A project-folder task shares its folder with other tasks and the owner, so its
 /// accepted result is compared on the files it wrote, never on the whole folder.
 pub(super) fn own_files_intact_since_acceptance(
@@ -606,7 +627,14 @@ async fn integrate(
     // unrelated owner work. The facts are only produced after the runtime has
     // matched every recorded task path (or proved that the answer requested no
     // changes), so this does not turn unknown work into a successful finish.
-    let already_landed = automatic && source == target && task_already_landed(&facts);
+    let attributed_landed = automatic && source == target && task_already_landed(&facts);
+    let clean_target = automatic
+        && source == target
+        && !attributed_landed
+        && facts["commitAvailable"] != true
+        && !facts["repairPaths"].is_array()
+        && accepted_clean_target(&path, target, record, git).await?;
+    let already_landed = attributed_landed || clean_target;
     if source == target {
         if method != "commit" {
             return Err(refuse("same_branch", format!("This task is already on {target}. Use Commit to this branch, or confirm Close task; there is no branch integration.")));
@@ -680,7 +708,9 @@ async fn integrate(
     let mut pending_paths = Vec::new();
     if method == "commit" {
         let current = task_facts_git::read_for_finish(root, &inspected, task, git).await?;
-        let unchanged = if already_landed {
+        let unchanged = if clean_target {
+            !current["repairPaths"].is_array() && current["commitAvailable"] != true
+        } else if already_landed {
             task_already_landed(&current)
         } else {
             current["commitAvailable"] == true && current["pendingPaths"] == facts["pendingPaths"]
@@ -745,6 +775,7 @@ async fn integrate(
         target_tree,
         automatic,
         already_landed,
+        clean_target,
         owned_worktree: binding.is_some(),
     };
     let outcome = effects::apply(&plan, &mut product, git).await;

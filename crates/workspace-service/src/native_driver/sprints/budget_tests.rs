@@ -4204,6 +4204,32 @@ async fn automatic_sprint_closes_already_landed_work_without_an_extra_commit() {
 }
 
 #[tokio::test]
+async fn automatic_sprint_closes_verified_clean_git_tree_without_write_attribution() {
+    let (_scratch, folder, service, runtime, project, id, tasks) =
+        automatic_fixture("dev", "main", "main").await;
+    let mut jobs = Jobs::default();
+    service.sprint_pass(&project, &runtime, &mut jobs, false).await.unwrap();
+    let task = settled_peer(&runtime, &tasks[0]).await;
+    std::fs::write(folder.join("work.txt"), "reviewed changes\n").unwrap();
+    git_fixture(&folder, &["add", "--", "work.txt"]);
+    git_fixture(&folder, &["commit", "-qm", "Reviewed checkout content"]);
+    verified_fixture(&runtime, task, false).await;
+    let head = git_fixture(&folder, &["rev-parse", "HEAD"]);
+
+    service.sprint_pass(&project, &runtime, &mut jobs, false).await.unwrap();
+
+    let board = call(&service, "product.board", &project, json!({})).await;
+    let first = &board["tasks"][&tasks[0]];
+    assert_eq!(first["status"], "done", "{first}");
+    assert_eq!(first["integration"]["committed"], false);
+    assert_eq!(first["acceptance"]["automatic"], true);
+    assert_eq!(git_fixture(&folder, &["rev-parse", "HEAD"]), head);
+    assert!(git_fixture(&folder, &["status", "--porcelain"]).is_empty());
+    assert_eq!(sprint(&service, &project, &id).await["queueState"], "running");
+    service.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn automatic_sprint_never_commits_unattributed_changes() {
     let (_scratch, folder, service, runtime, project, id, tasks) =
         automatic_fixture("dev", "main", "main").await;

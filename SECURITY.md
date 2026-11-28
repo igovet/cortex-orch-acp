@@ -4,6 +4,8 @@ Use the [current ACP boundary](#current-acp-boundary-106) and [Workspace service
 
 Reading automatic adapter setup status observes the engine’s setup lock and saved phase in the current channel. Opening the desktop or its Connections screen to inspect an interruption grants no installation or login authority.
 
+Quota ranking reads the connection’s existing usage evidence. Editing quota mappings grants no model or account access.
+
 The Workspace title bar reads the machine name from the connected service’s channel-local state.
 
 Workspace link selection does not open the destination or invoke the file or URL opener. Copying selected link text writes only the visible selection as plain text; the destination is not fetched or added as clipboard markup.
@@ -2799,6 +2801,8 @@ The Cortex Workspace desktop slice has a user-level machine service that owns th
   merges. A different target branch waits for owner confirmation through the existing integration path.
   An incomplete writing-turn observation is identified in the finish hold when matching file
   evidence is unavailable. Automatic acceptance grants no permission to stage unattributed files.
+  A complete byte-and-mode match of the accepted working tree and index against the current target
+  commit can justify closing without a Git effect. A mismatch or incomplete witness grants no closure.
   The runtime verifies the approved plan before automatic acceptance. A worker’s skipped, unrequested paid
   qualification can be retained as a report note after verification of the current work. The note grants
   no permission and supplies no passing receipt. Required plan commands, attempted checks and other policy

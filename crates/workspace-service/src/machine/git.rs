@@ -2207,7 +2207,7 @@ impl Git {
         &mut self,
         path: &Path,
     ) -> Option<(String, crate::native_effects::CommitObservation)> {
-        let mut observed = crate::native_effects::observe_commit(path.to_owned()).await?;
+        let observed = self.prove_clean_tree(path).await?;
         let commit = self
             .bytes(
                 path,
@@ -2224,6 +2224,16 @@ impl Git {
         if !valid_sha(parent) || parents.next().is_some() {
             return None;
         }
+        Some((parent.to_owned(), observed))
+    }
+
+    /// Bind the complete observed worktree and index to the current Git tree.
+    /// Comparing raw blobs and modes also covers files hidden by status flags.
+    pub(super) async fn prove_clean_tree(
+        &mut self,
+        path: &Path,
+    ) -> Option<crate::native_effects::CommitObservation> {
+        let mut observed = crate::native_effects::observe_commit(path.to_owned()).await?;
         let tree = self
             .bytes(
                 path,
@@ -2267,7 +2277,7 @@ impl Git {
         {
             return None;
         }
-        Some((parent.to_owned(), observed))
+        Some(observed)
     }
 
     pub async fn action(
