@@ -49,7 +49,9 @@ pub fn change_tx(db: &Transaction<'_>, wait: &mut Value) -> CoreResult<()> {
     Ok(())
 }
 pub fn preserved_tx(db: &Transaction<'_>, w: &Value) -> CoreResult<bool> {
-    if w["kind"] == "external_job" {
+    // A command receipt is retained for the replacement worker, but delivery
+    // remains bound to the worker session that opened the wait.
+    if matches!(w["kind"].as_str(), Some("command" | "external_job")) {
         return Ok(false);
     }
     if w["continuation_required"] == true
@@ -574,11 +576,10 @@ pub fn cancel_unauthorized_tx(db: &Transaction<'_>, task: &str) -> CoreResult<us
     Ok(cancelled)
 }
 /// Closes an interrupted worker wait that can never continue: its native session
-/// was lost (`continuation_required`), it is neither preserved by Pause or adoption
-/// nor still bound to a live channel, so its question is not answerable and Resume
-/// cannot revive it. Left open it would hold the driver forever, so neither the
-/// lost-worker retry nor the owner's queued messages could proceed. Only while the
-/// task executes or reviews: a paused task keeps its waits for Resume.
+/// was lost (`continuation_required`) and its delivery is neither preserved
+/// nor bound to a live channel. Retire it while the task executes or reviews so
+/// the lost-worker retry and queued messages can proceed. A command outcome
+/// remains available through its original receipt.
 pub fn cancel_lost_tx(db: &Transaction<'_>, task: &str) -> CoreResult<usize> {
     if !matches!(
         domain::task_tx(db, task)?.0,
@@ -588,7 +589,9 @@ pub fn cancel_lost_tx(db: &Transaction<'_>, task: &str) -> CoreResult<usize> {
     }
     let mut cancelled = 0;
     for mut w in projection_tx(db, task)? {
-        let lost = w["status"] == "open" || (w["kind"] == "external_job" && w["status"] == "ready");
+        let lost = w["status"] == "open"
+            || (w["status"] == "ready"
+                && matches!(w["kind"].as_str(), Some("command" | "external_job")));
         if lost && w["continuation_required"] == true && !valid_tx(db, &w)? {
             w["status"] = json!("cancelled");
             w["reason"] = json!("authority_lost");
