@@ -536,12 +536,11 @@ async fn integrate(
     if contained && !no_file_changes && !record["acceptance"]["committedDigest"].is_string() {
         return already_in_target();
     }
-    let path = match &binding { Some(w) => w.path.clone(), None => super::retention::task_path(root, record, git).await? };
     let external_commit = if automatic && record["acceptance"]["automatic"] == true
         && binding.is_none() && record["checkout"]["kind"] == "main"
     {
         match facts["targetBranch"].as_str() {
-            Some(target) => git.prove_external_accepted_commit(&path, record, target).await,
+            Some(target) => git.prove_external_accepted_commit(root, record, target).await,
             None => None,
         }
     } else {
@@ -565,6 +564,7 @@ async fn integrate(
         automatic,
     )
     .await?;
+    let path = match &binding { Some(w) => w.path.clone(), None => super::retention::task_path(root, record, git).await? };
     if record["requiresFreshResult"]
         == serde_json::json!({"resultId":verified["resultId"],"version":verified["version"]})
     {
