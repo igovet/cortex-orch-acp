@@ -145,7 +145,7 @@ fn hint(code: &str) -> &'static str {
         "draft_published" => "This draft is already published and immutable. Create a new draft for further changes.",
         "draft_marker_missing" => "Keep the draft's required first line (its Cortex draft ID marker) unchanged.",
         "draft_guidance_remaining" => "Replace every template placeholder and guidance comment before publishing.",
-        "not_found" => "Use an exact report_id from list_reports or from a result's report_ref.",
+        "not_found" => "Use the exact report_id from this task's catalogue, a result's report_ref, or a sprint input bound to the current task revision.",
         "owner_decision_prior_answer_incomplete" => "Use read_source directly to page <owner_question_id>:question and <owner_question_id>:answer from offset zero through the last page before citing this answer.",
         "use_read_source" => "This document is a captured source, not a report; read it with read_source.",
         "pipeline_missing" => "This task has no pipeline document yet. list_reports lists the task's published reports; read one with its report_id.",
