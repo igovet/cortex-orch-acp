@@ -11,6 +11,7 @@ pub const CHECKPOINT_SCENARIO: &str = "rolling-checkpoint";
 pub const CHECKPOINT_ANSWER: &str = "Keep the restart checkpoint output";
 pub const CHECKPOINT_ANSWER_LOG: &str = "checkpoint-answer-deliveries";
 pub const CHECKPOINT_COMMAND: &str = "checkpoint-broker-command";
+pub const VERIFICATION_STOP_SCRIPT: &str = "verification-stop-check.sh";
 
 fn config(value: &str) -> Value {
     config_with(value, "medium")
@@ -154,6 +155,28 @@ async fn read_capsule(server: &Value) -> Value {
         .as_str()
         .and_then(|t| serde_json::from_str(t).ok())
         .unwrap_or(Value::Null)
+}
+// Use the authenticated relay supplied to this session, not the server process directly.
+async fn terminal_fixture_call(server: &Value, params: Value) -> Value {
+    let mut child = tokio::process::Command::new(server["command"].as_str().unwrap())
+        .args(server["args"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    wire::write_frame(&mut input,
+        &json!({"jsonrpc":"2.0","id":42,"method":"tools/call","params":params}))
+        .await.unwrap();
+    let reply = wire::read_frame(&mut output).await.unwrap().unwrap();
+    assert_eq!(reply["id"], 42);
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+    drop(input);
+    child.kill().await.unwrap();
+    reply["result"].clone()
 }
 async fn steering_fixture(server: &Value, snapshot: &Value) -> String {
     let messages = snapshot["owner_messages"].as_array().unwrap();
@@ -741,6 +764,28 @@ pub async fn main() {
                         })
                         .unwrap_or_default()
                 };
+                if mode == "desktop-terminal-mcp" {
+                    assert!(raw.contains("Read the fixture once and submit the direct answer."));
+                    let entries = &external_entries[&sid];
+                    assert_eq!(entries.len(), 1);
+                    assert_eq!(entries[0]["name"], "terminal-fixture");
+                    let mut params = json!({"name":"lookup","arguments":{"sample":"one"}});
+                    // Exercise both request shapes: this metadata is a fixture, not a
+                    // claim about the contents of either installed adapter's metadata.
+                    if effort_option() == Some("reasoning_effort") {
+                        params["_meta"] = json!({"progressToken":"fixture-progress"});
+                    }
+                    let result = terminal_fixture_call(&entries[0], params).await;
+                    let answer = result["content"][0]["text"].as_str().unwrap();
+                    assert_eq!(answer, "The fixture returned one sample.");
+                    let receipt = terminal_fixture_call(&servers[&sid],
+                        json!({"name":"answer_submit","arguments":{"text":answer,"request_key":"fixture-answer"}})).await;
+                    assert_eq!(receipt["structuredContent"]["state"], "ANSWER_READY", "{receipt}");
+                    wire::write_frame(&mut output,
+                        &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}))
+                        .await.unwrap();
+                    continue;
+                }
                 if mode == "mcp-host" {
                     let expectation = raw.rsplit_once("\n\n").map_or(raw, |(_, v)| v);
                     let entries = &external_entries[&sid];
@@ -909,6 +954,37 @@ pub async fn main() {
                 .unwrap_or(Value::Null);
                 let is_second = assignment["node"] == "second";
                 let is_third = assignment["node"] == "third";
+                // The runtime's single chat-language correction prompt: restate the
+                // withheld prose in the selected language, in the same session, and record
+                // the observed prompt (it never counts as a scenario prompt).
+                if raw.starts_with("Cortex chat-language correction.") && mode == "desktop-coordinator" {
+                    assert!(raw.contains("\n\nWithheld text:\n"), "{raw}");
+                    if !replayed {
+                        use std::io::Write as _;
+                        std::fs::OpenOptions::new().create(true).append(true)
+                            .open(".git/language-correction").unwrap()
+                            .write_all(format!("{raw}\n---\n").as_bytes()).unwrap();
+                    }
+                    let scenario = std::fs::read_to_string(".git/language-stream").unwrap_or_default();
+                    let restated = if matches!(scenario.as_str(), "refusal" | "max_tokens") {
+                        "Незаконченный перевод"
+                    } else if raw.contains("Owner-selected response language: ru.") {
+                        "Импорт запланирован после завершения проверок, и панель готова.\n"
+                    } else {
+                        "The import was scheduled after the checks finished.\n"
+                    };
+                    let chunks = if scenario == "echo" { vec![&raw[..8], &raw[8..]] } else { vec![restated] };
+                    for chunk in chunks {
+                        wire::write_frame(&mut output, &json!({"jsonrpc":"2.0","method":"session/update",
+                            "params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk",
+                            "messageId":"fixture-language-correction","content":{"type":"text","text":chunk}}}}))
+                            .await.unwrap();
+                    }
+                    let stop = match scenario.as_str() { "refusal" | "max_tokens" => scenario.as_str(), _ => "end_turn" };
+                    wire::write_frame(&mut output, &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":stop}}))
+                        .await.unwrap();
+                    continue;
+                }
                 let n = prompts.entry(sid.clone()).or_default();
                 if !replayed {
                     *n += 1;
@@ -1434,7 +1510,7 @@ pub async fn main() {
                         } else {
                             json!({"name":"plan_submit","arguments":{"request_key":"plan","plan":{
                             "tasks":tasks,
-                            "verification":if slow {json!([["/usr/bin/cmp","/dev/zero","/dev/zero"]])} else if (full_scenario=="reconcile-repair" || full_scenario=="reconcile-repair-late") && context["revision"]==0 { json!([["/bin/false"]]) } else {json!([["/usr/bin/cmp","/dev/null","/dev/null"]])}}}})
+                            "verification":if slow {json!([["/bin/sh", VERIFICATION_STOP_SCRIPT]])} else if (full_scenario=="reconcile-repair" || full_scenario=="reconcile-repair-late") && context["revision"]==0 { json!([["/bin/false"]]) } else {json!([["/usr/bin/cmp","/dev/null","/dev/null"]])}}}})
                         }
                     } else if mode == "desktop-worker"
                         && full_scenario == "reconcile-worker-replan"

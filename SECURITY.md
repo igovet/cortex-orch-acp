@@ -1045,21 +1045,34 @@ MCP Marketplace (`config.mcp.marketplace.search`, `.card`, `.probe`, `.install`;
 Registry. Catalog text is data: it never grants tools, paths, network or consent. Search and card use only
 `/usr/bin/curl` (no shell, cleared environment, HTTPS to a fixed origin, no redirects, 2 MiB limit) and are the only
 operations a paired device may call; probe and install are refused remotely (`remote_operation_refused`) and are
-machine-wide. Only pinned npx, uvx and Docker stdio packages translate; remote (HTTP) records, unpinned or ambiguous
-packages, secret or unsupported arguments and Docker flags other than `-e NAME` are refused. Probe is a bounded
-initialize and tools/list under the chosen isolation (own 120-second budget, no tool call, no registry write);
-every listed tool must have an object `inputSchema` before a proof is issued. Docker cleanup must also be
-confirmed: if forced removal fails after a completed listing, only a successful exact-name absence check on the same
-Docker endpoint can confirm auto-removal. Pending creation or ambiguous cleanup cannot produce a proof.
+machine-wide. Only pinned npm (npx) and PyPI (uvx) stdio packages translate; remote (HTTP) records,
+unpinned or ambiguous packages, and secret or unsupported arguments are refused. Docker (OCI) catalog rows
+have no install plan. Direct and stale Docker/OCI drafts are refused before package lookup or launch,
+grant processing or registry writes. This is a Marketplace policy, not a restriction on manual MCP,
+existing entries, host Docker or package builds. The isolated
+[Marketplace desktop qualification mode](docs/project/verification.md#mcp-marketplace-qualification-matrix)
+omits Docker host checks and consumes an exact-archive receipt rather than running the Docker-backed
+bundled-engine check itself. The separate packaging check still uses Docker. Qualification mode does
+not restrict manual Docker use or change ordinary host diagnostics.
+Probe is a bounded initialize and tools/list under the
+chosen isolation (own 120-second budget, no tool call, no registry write); every listed tool must have
+an object `inputSchema` and probe cleanup must be confirmed before a proof is issued.
 Probe still executes publisher code
-as the owner. Contained npx/uvx entries get one private package cache directory as the only read/write grant and
-share the host network (Landlock is not egress control); Docker and `none` run uncontained
-and need explicit owner consent before probe and install. Env values are never placed in argv (Docker uses `-e NAME`),
+as the owner. Contained npx/uvx entries get one private package cache directory as the only write grant and
+share the host network (Landlock is not egress control). Catalog npm probe and attachment use a fixed procfs
+prefix for project config and local package lookup, and two distinct paths to the null device for user and global
+config. Neither the launch directory nor the writable package cache supplies npm config; the cache is still
+writable package data, not an integrity boundary for downloaded code.
+A plan accepts at most one repeatable argument: a required, owner-entered positional directory. It must be an existing,
+canonical directory outside private and Cortex state and cannot equal, contain or sit inside the writable cache.
+It is granted only for reading in contained mode. Choosing `none` runs uncontained and needs explicit
+owner consent before probe and install. Each session start authorizes an external server from the same
+fresh registry read it launches it from, so a later install needs no restart and a start-up snapshot never
+decides it. Env values are never placed in argv,
 responses or evidence, and exact configured values are suppressed in attachment diagnostics. A pin is not package
 authentication. Install requires a matching in-memory probe proof (ten-minute life), two separate owner confirmations
 (`allowedTools`, and a `readOnlyTools` subset), the registry revision, and appends exactly one entry through the
-existing atomic writer; annotation hints never confer read-only authority. The Workspace Catalog wizard hides secret inputs and keeps them only in memory during the wizard (never in browser storage or logs). Multiline values are captured before the input can strip line breaks and are not rendered. The wizard starts both grant lists empty, requires the separate Docker/no-sandbox agreement before probing, and never retries a conflicting, expired or unknown install automatically. After an unknown install outcome it does not try to prove from the redacted saved list that a same-name entry is the approved one: such an entry is shown as unconfirmed, installs stay blocked and the owner inspects it under Servers; only a successful read showing no entry with that name allows a new owner-confirmed attempt, and an unread list keeps installs blocked. The app requires an exact, validated MCP revision: an independently read full hash remains usable with an unrelated settings error, but an ambiguous missing-file token with a settings error is never proof of absence. Live catalog and real package or container
-launches are not qualified by the offline tests.
+existing atomic writer; annotation hints never confer read-only authority. The Workspace Catalog wizard hides secret inputs and keeps them only in memory during the wizard (never in browser storage or logs). Multiline values are captured before the input can strip line breaks and are not rendered. The wizard starts both grant lists empty, requires the separate no-sandbox agreement before probing, and never retries a conflicting, expired or unknown install automatically. After an unknown install outcome it does not try to prove from the redacted saved list that a same-name entry is the approved one: such an entry is shown as unconfirmed, installs stay blocked and the owner inspects it under Servers; only a successful read showing no entry with that name allows a new owner-confirmed attempt, and an unread list keeps installs blocked. The app requires an exact, validated MCP revision: an independently read full hash remains usable with an unrelated settings error, but an ambiguous missing-file token with a settings error is never proof of absence. Live catalog and public-registry package launches are not qualified by the offline tests.
 
 Owner `product.task` deletion actions `purge` and `clear_old` now use the native machine action lane and
 shared Rust Core retention boundary. Explicit confirmation, finite numeric cutoff and finished/unarchived
@@ -2388,7 +2401,12 @@ Markdown (optional `report_title`). When a draft was published through
 any other identifier-shaped value is refused before anything is published, and a
 unique own-report suggestion is only a
 correction hint and does not bind a report. Check blockers and command evidence
-are distinct. External MCP reply records remain content-bearing. See [observability](docs/features/observability/index.md#redaction) and the [external MCP broker](crates/cortex-core/src/external.rs).
+are distinct. External MCP reservations preserve the full parsed-params digest
+for request identity. When `arguments` is an object, they also record a separate
+versioned digest of its sorted JSON, without adding raw arguments or transport
+metadata to the reservation. This proves equality to known input, not secrecy:
+digests can still confirm a guess about low-entropy values. External MCP reply
+records remain content-bearing. See [observability](docs/features/observability/index.md#redaction) and the [external MCP broker](crates/cortex-core/src/external.rs).
 A well-shaped `tool_call_ref` alone never verifies a check.
 Copy the exact reference from the completed command response; do not infer its
 prefix. The gateway rejects unknown fields such as `artifacts` in `result_submit`

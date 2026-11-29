@@ -12,14 +12,16 @@ export PATH="$HOME/.cargo/bin:$PATH"
 builds="$root/.workspace-build"
 local_dev="$builds/local-dev"
 package=cortex-workspace-dev
+marketplace_preflight='qualification_docker_preflight=not_applicable'
 uid=$(id -u)
 
 usage() {
     cat <<'EOF'
 Usage (real host, as the owner):
   bash scripts/qualify-dev-deb.sh probe
-  bash scripts/qualify-dev-deb.sh smoke [--archive PATH|newest] [--xvfb|--real-display]
-  bash scripts/qualify-dev-deb.sh drive --archive PATH|newest --smoke-evidence DIR [--xvfb] [--capture-opener] -- DRIVER [ARG ...]
+  bash scripts/qualify-dev-deb.sh package-engines --archive PATH|newest
+  bash scripts/qualify-dev-deb.sh smoke [--archive PATH|newest] [--xvfb|--real-display] [--mcp-marketplace --bundled-evidence DIR]
+  bash scripts/qualify-dev-deb.sh drive --archive PATH|newest --smoke-evidence DIR [--xvfb] [--capture-opener] [--mcp-marketplace --bundled-evidence DIR] -- DRIVER [ARG ...]
   bash scripts/qualify-dev-deb.sh install --archive PATH|newest
   bash scripts/qualify-dev-deb.sh cleanup build-XXXXXXXX [build-XXXXXXXX ...]
 probe prints broad host diagnostics (display, logins, sudo, Docker, free space, tools, local Dev archives); it never fails on a gap.
@@ -30,6 +32,9 @@ drive does the same, then runs a trusted absolute foreground DRIVER (only for an
 --archive newest reuses the newest local Dev archive. Only smoke can build without --archive.
 Smoke and drive require a trusted Dev build manifest; drive requires the evidence directory of a
 successful private Xvfb smoke for the exact same archive SHA-256.
+--mcp-marketplace skips Docker preflight, requires an existing archive and private Xvfb, and requires
+  --bundled-evidence DIR from a separate package-engines run on the same archive (that packaging step uses Docker).
+  Drive also requires matching Marketplace smoke evidence. Do not run the general probe for Marketplace checks.
 Drive always requires private authenticated Xvfb, with no fallback. Smoke uses this mode with --xvfb or
   by default when Xvfb is available; smoke alone may select --real-display.
 Both modes require the in-service verifier and native View PR capture before desktop input.
@@ -213,7 +218,13 @@ local_host_facts() {
     local t path free
     printf 'tools:'
     for t in dpkg-deb jq Xvfb xauth mcookie xdotool xdpyinfo xprop ffmpeg ss gh docker sudo systemctl; do
-        if have "$t"; then printf ' %s=yes' "$t"; else printf ' %s=no' "$t"; fi
+        if [[ $t == docker && ${1:-no} == yes ]]; then
+            printf ' docker=not_applicable'
+        elif have "$t"; then
+            printf ' %s=yes' "$t"
+        else
+            printf ' %s=no' "$t"
+        fi
     done
     printf '\n'
     printf 'display: x11=%s wayland=%s session=%s\n' "${DISPLAY:-none}" "${WAYLAND_DISPLAY:-none}" "${XDG_SESSION_TYPE:-unknown}"
@@ -279,7 +290,53 @@ snapshot_dev_archive() {
     printf '%s  %s\n' "$actual" "$archive" | tee "$evidence/archive.sha256" >>"$evidence/ledger"
 }
 
+run_bundled_gate() {
+    record bundled-engines "$evidence/bundled.out" timeout --kill-after=10 600 \
+        scripts/cortex-xtask.sh check-bundled-engines --archive "$candidate_deb" ||
+        die 'Exact archive bundled-engine gate failed.'
+}
+
+# Only package-engines publishes this receipt, after the foreground gate exits 0.
+# Include the private evidence identity so drive cannot substitute another run.
+bundled_receipt() {
+    local digest
+    digest=$(sha256sum <"$1/bundled.out" | cut -d' ' -f1) || die 'Cannot hash bundled-engine output.'
+    printf 'package-engines-v1 %s %s %s\n' "$actual" "${1##*/}" "$digest"
+}
+
+verify_bundled_evidence() {
+    local dir receipt_digest
+    [[ ! -L ${bundled_evidence%/} ]] &&
+        dir=$(realpath -e -- "$bundled_evidence") &&
+        [[ ${dir%/*} == "$builds" && ${dir##*/} == dev-evidence.???????? ]] &&
+        owned_dir "$dir" && owned_file "$dir/bundled-passed" &&
+        owned_file "$dir/bundled.out" && [[ -s $dir/bundled.out ]] ||
+        die 'Expected trusted package-engines pass evidence.'
+    bundled_receipt "$dir" >"$evidence/bundled-binding"
+    cmp -s "$dir/bundled-passed" "$evidence/bundled-binding" ||
+        die 'Bundled-engine evidence differs from archive or gate output.'
+    if [[ $mode == drive ]]; then
+        owned_file "$smoke_evidence/bundled-binding" &&
+            cmp -s "$smoke_evidence/bundled-binding" "$evidence/bundled-binding" ||
+            die 'Drive requires smoke evidence bound to the same packaging gate.'
+    fi
+    receipt_digest=$(sha256sum <"$evidence/bundled-binding" | cut -d' ' -f1) || die 'Cannot hash bundled-engine receipt.'
+    ledger "bundled-evidence=$dir receipt-sha256=$receipt_digest archive=$actual"
+}
+
 case ${1:-} in
+    package-engines)
+        [[ $# == 3 && $2 == --archive ]] || { usage >&2; exit 2; }
+        archive_arg "$3"
+        new_evidence
+        scratch=$(mktemp -d /tmp/cwq.XXXXXXXX)
+        trap 'rm -rf --one-file-system -- "$scratch"' EXIT
+        snapshot_dev_archive
+        run_bundled_gate
+        [[ -s $evidence/bundled.out ]] || die 'Empty bundled-engine gate output.'
+        bundled_receipt "$evidence" >"$evidence/.bundled-passed.tmp"
+        mv -T -- "$evidence/.bundled-passed.tmp" "$evidence/bundled-passed"
+        exit 0 ;;
     -h|--help) usage; exit 0 ;;
     probe) probe; exit 0 ;;
     cleanup)
@@ -305,7 +362,7 @@ case ${1:-} in
     *) usage >&2; exit 2 ;;
 esac
 
-archive= archive_spec= smoke_evidence= display_mode=auto
+archive= archive_spec= smoke_evidence= display_mode=auto marketplace=no bundled_evidence=
 inherited_display=${DISPLAY:-}
 while (($#)); do
     case $1 in
@@ -315,6 +372,10 @@ while (($#)); do
         --smoke-evidence)
             [[ $mode == drive && $# -ge 2 && -n $2 ]] || die 'Expected drive --smoke-evidence DIR.'
             smoke_evidence=$2; shift 2 ;;
+        --bundled-evidence)
+            [[ $# -ge 2 && -z $bundled_evidence && -n $2 ]] || die 'Expected one --bundled-evidence DIR.'
+            bundled_evidence=$2; shift 2 ;;
+        --mcp-marketplace) marketplace=yes; shift ;;
         --xvfb) display_mode=xvfb; shift ;;
         --real-display)
             [[ $mode == smoke ]] || die 'Drive requires private authenticated Xvfb; --real-display is not allowed.'
@@ -332,6 +393,14 @@ if [[ $mode == drive ]]; then
     display_mode=xvfb
 else
     (($# == 0)) || die "Unexpected argument for $mode."
+fi
+if [[ $marketplace == yes ]]; then
+    [[ -n $archive_spec ]] || die 'Marketplace qualification requires an existing --archive PATH|newest.'
+    [[ $display_mode != real ]] || die 'Marketplace qualification requires private authenticated Xvfb.'
+    [[ -n $bundled_evidence ]] || die 'Marketplace qualification requires --bundled-evidence DIR.'
+    display_mode=xvfb
+elif [[ -n $bundled_evidence ]]; then
+    die '--bundled-evidence is only for Marketplace qualification.'
 fi
 # Reject missing isolation prerequisites before touching an archive or launching roles.
 if [[ $display_mode == auto ]] && have Xvfb; then display_mode=xvfb; fi
@@ -413,16 +482,23 @@ snapshot_dev_archive
 if [[ $mode == drive ]]; then
     cmp -s "$smoke_evidence/smoke-passed.sha256" <(printf '%s\n' "$actual") ||
         die 'Drive archive differs from the private Xvfb smoke-passed archive.'
+    if [[ $marketplace == yes ]]; then
+        owned_file "$smoke_evidence/docker-preflight.out" &&
+            cmp -s "$smoke_evidence/docker-preflight.out" <(printf '%s\n' "$marketplace_preflight") ||
+            die 'Drive requires Marketplace smoke evidence of Docker preflight omission.'
+    fi
     ledger "smoke pass evidence=$smoke_evidence archive=$actual"
 fi
 
 {
-    local_host_facts
+    local_host_facts "$marketplace"
     github_login_fact
 } >"$evidence/host-facts.txt" 2>&1
-record bundled-engines "$evidence/bundled.out" timeout --kill-after=10 600 \
-    scripts/cortex-xtask.sh check-bundled-engines --archive "$candidate_deb" ||
-    die 'Exact archive bundled-engine gate failed.'
+if [[ $marketplace == yes ]]; then
+    verify_bundled_evidence
+else
+    run_bundled_gate
+fi
 record extract "$evidence/extract.out" dpkg-deb -x "$candidate_deb" "$prefix" || die 'Extraction failed.'
 chmod 0700 "$prefix"
 mkdir -m 0700 "$prefix"/{config,state,run,cache,data,projects}
@@ -480,7 +556,11 @@ start() {
     ledger "started role=$role pgid=$!"
 }
 view=()
-start service "$prefix/usr/bin/cortex-workspace-service-dev" "$prefix/projects" "$runtime"
+service_args=("$prefix/projects" "$runtime")
+# Use an extra argument, not an environment toggle an older candidate would
+# ignore: the older service rejects extra arguments before starting preflight.
+if [[ $marketplace == yes ]]; then service_args+=(--mcp-marketplace-qualification); fi
+start service "$prefix/usr/bin/cortex-workspace-service-dev" "${service_args[@]}"
 for ((i=0; i<450; i++)); do
     [[ -S $socket ]] && break
     kill -0 "${groups[0]}" 2>/dev/null || break
@@ -493,6 +573,12 @@ ledger "$verifier_receipt (same service process, archive=$actual)"
 if [[ ! -S $socket || $(stat -c '%u:%a' "$socket") != "$uid:600" ]]; then
     grep -Eo '[a-z][a-z0-9_]{2,63}' "$scratch/service.err" 2>/dev/null | grep -Fx dev_extraction_invalid >>"$evidence/ledger" || :
     die 'Private Dev socket did not appear with mode 0600.'
+fi
+if [[ $marketplace == yes ]]; then
+    grep '^qualification_docker_preflight=' "$scratch/service.out" >"$evidence/docker-preflight.out" &&
+        cmp -s "$evidence/docker-preflight.out" <(printf '%s\n' "$marketplace_preflight") ||
+        die 'The candidate service did not confirm Docker preflight omission.'
+    ledger "$marketplace_preflight (same service process, archive=$actual)"
 fi
 ledger "socket ready path=$socket"
 

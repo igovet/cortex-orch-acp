@@ -665,7 +665,7 @@ bash scripts/qualify-dev-deb.sh probe
 bash scripts/qualify-dev-deb.sh smoke
 bash scripts/qualify-dev-deb.sh smoke --archive newest
 bash scripts/qualify-dev-deb.sh smoke --archive /absolute/path/to/cortex-workspace-dev_...deb
-bash scripts/qualify-dev-deb.sh drive --archive newest -- /absolute/path/to/foreground-scenario-driver
+bash scripts/qualify-dev-deb.sh drive --archive newest --smoke-evidence .workspace-build/dev-evidence.XXXXXXXX -- /absolute/path/to/foreground-scenario-driver
 bash scripts/qualify-dev-deb.sh install --archive newest
 bash scripts/qualify-dev-deb.sh cleanup build-XXXXXXXX
 ```
@@ -682,9 +682,12 @@ bash scripts/qualify-dev-deb.sh cleanup build-XXXXXXXX
   archive instead of rebuilding: every build is retained (the newest two per
   channel; see [build hygiene](packaging.md#build-output-hygiene)). The launcher
   checks that the package is `cortex-workspace-dev` and that its SHA-256 matches
-  its build manifest, runs the [no-paid bundled-engine check](packaging.md#offline-workspace-engines)
-  and extracts it with `dpkg-deb -x` (no maintainer scripts, no dpkg
-  registration). The [extracted Dev startup contract](../configuration.md#workspace-dev-extracted-package)
+  its build manifest. Ordinary smoke and drive run the Docker-backed
+  [no-paid bundled-engine check](packaging.md#offline-workspace-engines) inline.
+  [Marketplace mode](#mcp-marketplace-qualification-matrix) verifies a separate
+  packaging receipt instead. The launcher then extracts the archive with
+  `dpkg-deb -x` (no maintainer scripts, no dpkg registration).
+  The [extracted Dev startup contract](../configuration.md#workspace-dev-extracted-package)
   gives the run five private XDG roots and its own
   `run/cortex-workspace-dev/service.sock`; the extracted app cannot fall back to
   an installed unit, and `CORTEX_ROUTING` is unset. `GH_CONFIG_DIR` and
@@ -709,7 +712,13 @@ bash scripts/qualify-dev-deb.sh cleanup build-XXXXXXXX
   secrets in argv or evidence and leave no background processes. Before paying,
   the driver reads machine `config.read` on its own socket, checks the owner-selected
   light route and default (also in the rendered app) and checks native login by
-  exit code. `--capture-opener` puts an `xdg-open` recorder first on the desktop's
+  exit code. For a one-call MCP scenario, use the ordinary Start and direct
+  answer path. Count all authorizations and replies for the task: a duplicate,
+  owner question, pending reply or a nonterminal answer fails the cell. Require
+  the [exact-arguments digest](../features/mcp-marketplace/index.md#verification),
+  matching call and answer channel, and durable `COMPLETED` state. Never answer
+  a question or launch a second task to make a failing cell pass.
+  `--capture-opener` puts an `xdg-open` recorder first on the desktop's
   PATH: it records one SHA-256 per HTTPS argument in `opener.sha256` (compare them
   with an independent GitHub URL readback) and proves handoff, not navigation; an
   opener that bypasses PATH is not captured. Without it, external openers may open
@@ -741,6 +750,71 @@ the archive digest, the readiness readback and the screenshot. A desktop window
 does not qualify phone-width behavior. This route is not the
 [installed desktop real-input gate](#installed-desktop-real-input-gate), a
 physical-device check or release acceptance.
+
+#### MCP Marketplace qualification matrix
+
+For a separately owner-authorized paid desktop run, use the wizard to probe,
+grant and install each eligible package, then verify one tool result per cell
+through the rendered app and the disposable project's store.
+
+| Package | Install path | Expected tool | Codex | Claude |
+| --- | --- | --- | --- | --- |
+| Time | PyPI (`uvx`) | `convert_time` | Required | Required |
+| Filesystem | npm (`npx`, one read-only directory) | `list_directory` | Required | Required |
+
+Docker/OCI is excluded from Marketplace qualification. The former Terraform
+cells for Codex and Claude were not run and are excluded, not passed.
+
+Stamp and build the Dev archive separately. Before starting Marketplace
+qualification, run `package-engines` on that exact archive as a separate
+packaging step. It uses `docker build` and `docker run` to run the
+[bundled-engine check](packaging.md#offline-workspace-engines); it makes no paid
+call. Package building can also use Docker. Package cleanup is separate too:
+`qualify-dev-deb.sh cleanup` uses `docker ps` when a build has a `container.cid`
+file, to refuse deletion while that container exists. Do not run the general
+`qualify-dev-deb.sh probe` for this matrix: it calls `docker info`. Check any
+remaining non-Docker prerequisites directly.
+
+```bash
+archive=/absolute/path/to/cortex-workspace-dev_...deb
+# Packaging only (uses Docker):
+bash scripts/qualify-dev-deb.sh package-engines --archive "$archive"
+# Set this to the Evidence directory printed by the successful packaging step:
+bundled_evidence=.workspace-build/dev-evidence.PACKAGED
+bash scripts/qualify-dev-deb.sh smoke --mcp-marketplace --archive "$archive" \
+  --bundled-evidence "$bundled_evidence"
+# Only for a separately authorized paid scenario; use the passing smoke's Evidence directory:
+smoke_evidence=.workspace-build/dev-evidence.SMOKERUN
+bash scripts/qualify-dev-deb.sh drive --mcp-marketplace --archive "$archive" \
+  --bundled-evidence "$bundled_evidence" --smoke-evidence "$smoke_evidence" -- \
+  /absolute/path/to/foreground-scenario-driver
+```
+
+Marketplace smoke and drive require an existing archive and private
+authenticated Xvfb; `--real-display` is not allowed. All three commands accept
+`--archive newest`, but an absolute path prevents a newer build from being
+selected between steps. Retain the packaging and smoke evidence directories.
+Both Marketplace commands refuse missing or mismatched packaging evidence;
+they verify the passing receipt against the exact archive SHA-256 and the
+retained gate output, then record the receipt digest in their run ledgers.
+Drive additionally requires a passing Marketplace smoke bound to the same
+archive and packaging receipt. An older smoke without that binding cannot
+qualify drive.
+
+Marketplace smoke and drive do not run the Docker-backed bundled-engine
+check or the launcher's Docker host check. The extracted Dev service skips
+Docker preflight before executable lookup at startup, on task refresh and on
+recheck. The launcher requires the service's acknowledgement
+`qualification_docker_preflight=not_applicable`, saves it in
+`docker-preflight.out` and binds it to the service process and archive in the
+ledger. Drive requires that marker from the passing smoke. The marker records
+an omitted probe, not a successful Docker check or an audit of all
+subprocesses. This mode is not a general Docker sandbox: ordinary host
+diagnostics and manual MCP are unchanged.
+
+Keep historical results bound to their original archive, task and session.
+A no-paid smoke of a new archive establishes startup observations only; it
+does not renew historical tool-call results or pass any cell above.
 
 ## Paseo plugin (`integrations/paseo/`)
 

@@ -6478,6 +6478,96 @@ async fn configured_external_worker_grants() {
     }
 }
 
+/// A server the owner adds after the project host opened (as a Marketplace install
+/// or a Settings save does, with no service restart): the next session re-reads
+/// the owner files, launches the new entry and authorizes it and its calls from
+/// that same snapshot, not from the host's start-up copy (which would withhold it
+/// as `launch_failed` before any tools/call).
+async fn external_server_added_after_host_open_is_attached_and_called() {
+    let p = Project::new();
+    let config = Project::new(); // Separate from the project; never owner configuration.
+    let registry_dir = config.0.join("cortex");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&registry_dir)
+        .unwrap();
+    let env = workspace_service::native_routes::RouteEnvironment {
+        home: config.0.clone(),
+        config: config.0.clone(),
+        state: config.0.clone(),
+        routing_override: None,
+    };
+    // The host opens with no MCP registry at all.
+    let registry = workspace_service::native_mcp::Registry::load_for_project(&env, &p.0).unwrap();
+    let key = p.key();
+    let h = tokio::task::spawn_blocking(move || NativeHost::open_with_mcp(key, registry))
+        .await
+        .unwrap()
+        .unwrap();
+    let o = h
+        .create("t".into(), "MCP added later".into(), "owner".into())
+        .await
+        .unwrap();
+    std::fs::create_dir(p.0.join("src")).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let path = registry_dir.join("mcp-servers.json");
+    std::fs::write(
+        &path,
+        json!({"version":1,"servers":{"fixture":{
+            "command":exe,"args":["external-fixture"],"allowed_tools":["lookup","write"],
+            "read_only_tools":["lookup"],"read_paths":[exe],"runtime_dir_env":["FIXTURE_RUNTIME"],
+            "roles":["worker"],"env":{"FIXTURE_SECRET":"memory-only-fixture"}
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let store = p.store();
+    store.write(|db|{
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'",[])?;
+        db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'n','worker-explorer','Work','[]',?,'execution','running','a',NULL)",[r#"["src"]"#])?;
+        Ok(())
+    }).unwrap();
+    let mut route = p.route();
+    route.launch.engine = EngineKind::Codex;
+    route.launch.args = vec!["mcp-host".into()];
+    let d = h
+        .dispatch(
+            "t".into(),
+            o,
+            SessionRole::Worker {
+                assignment: "a".into(),
+            },
+            route,
+        )
+        .await
+        .unwrap();
+    let withheld = || {
+        store.read(|db| {
+            Ok(db.query_row("SELECT coalesce(group_concat(payload_json),'') FROM runtime_events WHERE type='NATIVE_EXTERNAL_MCP_WITHHELD'",[],|r|r.get::<_,String>(0))?)
+        }).unwrap()
+    };
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(30), d.prompt("read"))
+            .await
+            .unwrap_or_else(|_| panic!("added server: prompt did not finish; withheld: {}", withheld()))
+            .unwrap_or_else(|e| panic!("added server: {e}; withheld: {}", withheld()))
+            .stop_reason,
+        "end_turn"
+    );
+    assert_eq!(withheld(), "", "the added server is not withheld");
+    store.read(|db|{
+        let offered: i64 = db.query_row("SELECT count(*) FROM runtime_events WHERE type='NATIVE_EXTERNAL_MCP_OFFERED' AND payload_json LIKE '%\"fixture\"%'",[],|r|r.get(0))?;
+        assert_eq!(offered, 1, "the added server is offered");
+        let calls: i64 = db.query_row("SELECT count(*) FROM runtime_requests WHERE operation='external_call' AND result_json IS NOT NULL",[],|r|r.get(0))?;
+        assert_eq!(calls, 1, "its granted read tool was called and its result retained");
+        Ok(())
+    }).unwrap();
+    d.shutdown().await.unwrap();
+    close(h).await;
+}
+
 /// A worker whose scope names a file it has not created yet, an optional server
 /// refused for a protected descendant and one that exits during its own startup
 /// checks: the session starts with only the usable server and records the rest.
@@ -8931,6 +9021,9 @@ fn main() {
             tokio::time::timeout(Duration::from_secs(90), configured_external_worker_grants())
                 .await
                 .expect("external worker grants exceeded deadline");
+            tokio::time::timeout(Duration::from_secs(45), external_server_added_after_host_open_is_attached_and_called())
+                .await
+                .expect("server added after host open exceeded deadline");
             println!("external worker grants, including Claude review discovery, passed");
             return;
         }
@@ -9030,6 +9123,7 @@ fn main() {
             run_case!(route_effort_starts_codex_and_claude_coordinators());
             run_case!(document_tools_through_engine_and_relay());
             run_case!(configured_external_worker_grants(), 90);
+            run_case!(external_server_added_after_host_open_is_attached_and_called());
             run_case!(optional_external_failures_withhold_only_that_server());
             run_case!(uncontained_external_server_runs_with_owner_authority(), 120);
             run_case!(native_workspace_binding_projects_activity_and_scoped_skills());

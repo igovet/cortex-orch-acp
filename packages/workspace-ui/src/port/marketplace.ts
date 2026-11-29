@@ -18,7 +18,8 @@ export type CatalogSummary = { id: CatalogId; title: string | null; description:
 export type SearchPage = { cards: CatalogSummary[]; nextCursor: string | null };
 export type CatalogPackage = { registryType: string; identifier: string; version: string | null };
 export type ArgumentFormat = "string" | "filepath" | "number" | "boolean";
-export type CatalogArgument = { index: number; name: string | null; required: boolean; format: ArgumentFormat; value: string | null };
+/** `repeated`: a catalog-repeatable positional directory; the service accepts exactly one owner value, only in the sandbox, as a read-only grant. */
+export type CatalogArgument = { index: number; name: string | null; required: boolean; format: ArgumentFormat; value: string | null; repeated?: boolean };
 export type Isolation = "contained" | "none";
 export type CatalogPlan = {
   planRevision: string; package: CatalogPackage;
@@ -94,6 +95,16 @@ export function queryProblem(query: string): string | null {
   if (bytes(q) > 256) return "The search is too long.";
   return null;
 }
+const supportedRegistry = (type: unknown) => type === "npm" || type === "pypi";
+const unsupportedPackage = () => refused("mcp_marketplace_plan_changed", "This package is no longer available for Marketplace installation. Reload the card.");
+
+export function availableCatalogCard(card: CatalogCard): CatalogCard {
+  const packages = card.packages.map(row => row.plan && !supportedRegistry(row.plan.package.registryType)
+    ? { index: row.index, unavailableReason: "unsupported_registry" } : row);
+  return { ...card, packages, unavailableReason: packages.length && !packages.some(row => row.plan)
+    ? "no_supported_package" : card.unavailableReason };
+}
+
 export const REMOTE_REFUSED = "Probing and installing run only in the desktop app on the computer itself.";
 const refused = (code: string, message: string, extra: Partial<Refused> = {}): Refused => ({ ok: false, code, message, ...extra });
 
@@ -110,11 +121,11 @@ function summary(v: unknown): CatalogSummary | null {
 function plan(v: unknown): CatalogPlan | null {
   if (!isObj(v) || !str(v.planRevision) || !HEX64.test(v.planRevision) || !isObj(v.package) || !isObj(v.entry) || !str(v.entry.command) || !Array.isArray(v.entry.args)) return null;
   const p = v.package;
-  if (!str(p.registryType) || !str(p.identifier) || !(str(p.version) || (p.registryType === "oci" && p.version === null))) return null;
+  if (!str(p.registryType) || !str(p.identifier) || !str(p.version)) return null;
   // `fromEntries` defines own keys, so a variable named like an object property (`__proto__`, `constructor`) stays an ordinary entry.
   const environment: CatalogPlan["environment"] = Object.fromEntries(Object.entries(isObj(v.environment) ? v.environment : {}).map(([name, d]) => [name, { required: isObj(d) && d.required === true, secret: !isObj(d) || d.secret !== false }]));
   const args = (Array.isArray(v.arguments) ? v.arguments : []).flatMap(a => isObj(a) && typeof a.index === "number" && ["string", "filepath", "number", "boolean"].includes(a.format as string)
-    ? [{ index: a.index, name: str(a.name) ? a.name : null, required: a.required === true, format: a.format as ArgumentFormat, value: str(a.value) ? a.value : null }] : []);
+    ? [{ index: a.index, name: str(a.name) ? a.name : null, required: a.required === true, format: a.format as ArgumentFormat, value: str(a.value) ? a.value : null, ...(a.repeated === true ? { repeated: true } : {}) }] : []);
   const choices = (Array.isArray(v.isolationChoices) ? v.isolationChoices : []).filter((c): c is Isolation => c === "contained" || c === "none");
   if (!choices.length) return null;
   const missing = isObj(v.missingInputs) ? v.missingInputs : {};
@@ -135,11 +146,15 @@ function card(v: unknown, asked: CatalogId): CatalogCard | null {
     // Exactly one of the two: a supported plan, or the reason it cannot be installed.
     if (("plan" in row) === ("unavailableReason" in row)) return null;
     if (str(row.unavailableReason)) { rows.push({ index: row.index, unavailableReason: row.unavailableReason }); continue; }
+    if (isObj(row.plan) && isObj(row.plan.package) && str(row.plan.package.registryType) && !supportedRegistry(row.plan.package.registryType)) {
+      rows.push({ index: row.index, unavailableReason: "unsupported_registry" });
+      continue;
+    }
     const p = plan(row.plan);
     if (!p) return null;
     rows.push({ index: row.index, plan: p });
   }
-  return { ...head, unavailableReason: str(v.unavailableReason) ? v.unavailableReason : null, packages: rows };
+  return availableCatalogCard({ ...head, unavailableReason: str(v.unavailableReason) ? v.unavailableReason : null, packages: rows });
 }
 function probeResult(v: unknown): ProbeResult | null {
   if (!isObj(v) || !str(v.probeId) || !HEX64.test(v.probeId) || typeof v.expiresInSeconds !== "number" || !Array.isArray(v.tools) || !v.tools.length) return null;
@@ -197,10 +212,12 @@ export function createMarketplacePort(deps: MarketplaceDeps): MarketplacePort {
     card(id) { return send(MARKETPLACE_OPS.card, { id: { name: id.name, version: id.version } }, v => card(v, id)); },
     probe(draft) {
       if (!deps.local) return Promise.resolve(refused("remote_operation_refused", REMOTE_REFUSED));
+      if (!supportedRegistry(draft.package.registryType)) return Promise.resolve(unsupportedPackage());
       return send(MARKETPLACE_OPS.probe, { draft }, probeResult);
     },
     async install(request) {
       if (!deps.local) return refused("remote_operation_refused", REMOTE_REFUSED);
+      if (!supportedRegistry(request.draft.package.registryType)) return unsupportedPackage();
       const token = request.expectedRevision;
       if (!str(token) || !TOKEN.test(token)) return refused("registry_revision_unknown", "The server list has not been read yet. Wait for it, then confirm again.");
       const sent = await send(MARKETPLACE_OPS.install, request, installResult);

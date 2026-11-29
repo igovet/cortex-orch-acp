@@ -7,7 +7,11 @@ The Marketplace finds stdio MCP servers in the Official MCP Registry
 (`registry.modelcontextprotocol.io/v0.1`), translates one pinned package into a
 local registry entry, proves it starts and lists tools, and only then appends one
 entry to the machine MCP registry with grants the owner confirmed. Catalog
-metadata never grants anything and never runs anything.
+metadata never grants anything and never runs anything. Only pinned npm and PyPI
+stdio packages are eligible. Docker (OCI) rows remain visible without a plan or
+install action; mixed cards keep their eligible alternatives and original package
+indexes. This does not change manual MCP, including existing registry entries,
+host Docker or package building.
 
 All four operations are `machine.call` operations: the request is
 `{op, params}`, a success is `{ok:true, result}` and an application refusal is
@@ -111,7 +115,9 @@ nonempty, at most 128 bytes, with no control characters, and cannot be `.`,
 ```
 
 The `entry` preview holds no local cache path, env value or grant; `format` is
-`string`, `filepath`, `number` or `boolean`. Echo the card `id`, selected `package`, `planRevision` and row `index` (as
+`string`, `filepath`, `number` or `boolean`. An argument row carries
+`"repeated": true` only for the one supported repeatable shape (see below); the
+key is absent otherwise. Echo the card `id`, selected `package`, `planRevision` and row `index` (as
 `packageIndex`) in the probe draft. A
 package row is exactly `{index, plan}` when supported and exactly
 `{index, unavailableReason}` (no `plan` key) when it cannot be installed; a
@@ -159,12 +165,12 @@ Example of a card with a rejected package row:
       "version": "1.0.0"
     },
     "title": "Too Many Inputs",
-    "description": "32 package environment names plus one distinct Docker -e name.",
+    "description": "33 package environment descriptors.",
     "unavailableReason": "no_supported_package",
     "packages": [
       {
         "index": 0,
-        "unavailableReason": "unsupported_environment"
+        "unavailableReason": "unsupported_package_metadata"
       }
     ]
   }
@@ -176,30 +182,36 @@ Card-level reasons: `remote_only` (only HTTP remotes, no packages),
 package row is unavailable), `null`. Package-level reasons: `invalid_package`
 (malformed package record), `stdio_required` (transport is not stdio),
 `invalid_package_pin` (missing, ambiguous or unpinned version/identifier),
-`unsupported_registry` (registry type other than npm, PyPI or OCI),
+`unsupported_registry` (registry type other than npm or PyPI, including Docker/OCI),
 `unsupported_registry_base` (non-default registry base URL),
 `unsupported_package_metadata` (unsupported runtime hint, more than 32 runtime or package arguments, or more than 32 package environment descriptors),
-`unsupported_environment` (unsupported or duplicate environment name, or more than 32 names after merging package environment descriptors and supported Docker `-e` descriptors, if the earlier metadata check passed),
+`unsupported_environment` (unsupported or duplicate environment name),
 `unsupported_runtime_argument` (runtime argument outside the supported list) and
 `unsupported_package_argument` (secret, complex or unsupported package argument).
+An `npx` or `uvx` plan may have at most one repeatable package argument. It
+must be a required positional `filepath` with no catalog value (for example
+the Filesystem server's allowed directory). The owner supplies exactly one
+directory, passed as one literal argv element; the plan offers only
+`isolationChoices: ["contained"]`. Optional, multiple, named, literal or non-path
+repeatable arguments return `unsupported_package_argument`.
 The preview `args` contain launcher arguments and any accepted catalog-literal
 package arguments, but omit owner-entered argument values and local cache paths. Unsupported shapes (ambiguous pins, unsupported registry
-types or runtime metadata, secret or complex command-line arguments, Docker
-flags other than `-e NAME`) fail closed with a reason, not a guess.
+types or runtime metadata, secret or complex command-line arguments) fail closed with a reason, not a guess.
 
 Supported launchers (each displayed token is a separate argv element):
 
-- npm (`npx` and `node`): `npx --yes --userconfig=/dev/null --globalconfig=/dev/null --registry=https://registry.npmjs.org -- IDENTIFIER@VERSION`.
-  The local launch adds `--prefix=CACHE_LEAF` before `--` and sets `npm_config_cache` to that leaf.
+- npm (`npx` and `node`): `npx --yes --prefix=/proc/self --userconfig=/dev/null --globalconfig=/proc/self/root/dev/null --registry=https://registry.npmjs.org -- IDENTIFIER@VERSION`.
+  Probe and the saved launch use the same fixed Linux procfs prefix for npm's
+  project lookup; it cannot hold a project `.npmrc` or local `node_modules`.
+  Two distinct paths to the null device suppress user and global config.
+  `npm_config_cache` points separately to the writable package-specific leaf.
+  Removing only the global-location flag would still let npm look for project
+  configuration under the writable prefix. Keeping that flag makes npm 11.11.0
+  treat execution as global and breaks a first install from an empty cache.
+  Previously saved entries retain their arguments; remove and reinstall an
+  older catalog entry to use the updated launcher.
 - PyPI (`uvx` and `python3`): `uvx --no-config --isolated --no-python-downloads --default-index https://pypi.org/simple --from IDENTIFIER==VERSION -- IDENTIFIER`.
   The local launch sets `UV_CACHE_DIR` to the leaf and `UV_LINK_MODE=copy`.
-- OCI (`docker`): `docker run -i --rm [-e NAME ...] IMAGE [ARGS]`. The preview can
-  show declared names; local argv lists only supplied names, never values.
-Docker arguments after the image are limited to the literal `stdio` and
-`--log-level` (`debug`, `info`, `warn`, `error`) or `--log-format` (`text`, `json`). Both named flags
-require string format (explicit or omitted); other formats return
-`unsupported_package_argument` with no plan. Named package values are passed as
-`flag=value`.
 
 ## Probe
 
@@ -223,17 +235,26 @@ Request: `{draft}`. Complete local request using the supported card above:
 `planRevision` is the returned 64 lowercase hex digits, without a prefix.
 `isolation` is `contained` or `none`; set `noneConfirmed` to true only after the
 owner's separate opt-out.
-Docker permits only `none`. `environment` maps declared names to strings and
+`environment` maps declared names to strings and
 `arguments` maps decimal argument indexes to non-secret strings; each map has
 at most 32 entries and defaults to empty. Environment values are at most 16,384
 bytes, may not contain NUL, and cannot be empty for required names. Do not
 supply unknown arguments or overwrite a catalog literal. Argument values are
 nonempty, at most 1,024 bytes, must not start with `-`, and contain only ASCII
 alphanumerics or `._-/:+`. `filepath` must be absolute, `number` finite, and
-`boolean` exactly `true` or `false`; the Docker argument allowlist still applies. Unknown fields and direct executable, cache or grant inputs are
-refused.
+`boolean` exactly `true` or `false`. Unknown fields and direct executable, cache or grant inputs are
+refused. The value of a repeated directory argument must be an existing
+directory written exactly as its canonical path (no symbolic link, trailing slash
+or `.` part) that is not, does not contain and does not directly hold private or
+Cortex state (for example `/`, the home directory or a folder with `.git`).
+It must not equal, contain or be inside the writable package cache.
+Otherwise probe and install refuse with `mcp_marketplace_invalid_draft`. `none`
+is refused for such a plan with `mcp_marketplace_unsupported_containment`.
 
-The service re-reads the exact card, requires the same package and
+Direct or stale Docker/OCI drafts are refused with
+`mcp_marketplace_plan_changed` before the probe reads the card or looks up
+executables, and before install looks up proof, applies grants or writes the
+registry. For eligible drafts, the service re-reads the exact card at probe, requires the same package and
 `planRevision`, validates the reconstructed entry with the attachment loader,
 checks that the executables exist on the owner's tool path, creates the private
 cache and starts the server under the chosen isolation. It sends only
@@ -250,9 +271,12 @@ include an object `inputSchema`, as required by the installed relay.
 
 Cache and grants: for `npx` and `uvx` the leaf
 `$XDG_CACHE_HOME/<channel namespace>/mcp-marketplace/<package digest>` (fallback
-`$HOME/.cache`) is the only absolute read and write grant in contained mode.
-Docker receives no host-path grants and gets env by name only (`-e NAME`); the
-value is never in argv. Contained mode shares the host network: it is not egress
+`$HOME/.cache`) is the only absolute write grant in contained mode, and the only
+read grant apart from a repeated directory argument. That directory is added to
+`read_paths` only: the sandbox lets the server read it but not write it. At
+session start a missing directory means the server is not offered, and one that
+became a symbolic link or moved into the project withholds it.
+Contained mode shares the host network: it is not egress
 control. A `none` entry runs uncontained as the owner. Never send env values to
 a paired device or the registry catalog, put them in argv, or log the draft.
 
@@ -273,18 +297,9 @@ read error listed under "Read errors" (for example `mcp_marketplace_not_found`,
 `_timeout`, `_rate_limited`, `_curl_missing`) can also be returned, as can the
 helper errors `machine_busy` and `machine_tool_timeout`. Plan, consent and executable checks
 run before any process starts. `plan_changed` means re-read the card.
-`probe_cleanup_unconfirmed` (it names the generated Docker container where
-applicable) is not permission to install and is not retried automatically.
-After a completed Docker listing, if forced removal fails, the service accepts
-auto-removal only when a bounded check on the same Docker endpoint confirms the
-exact probe container is absent. While Docker still lists the container (its own
-removal in progress), the check repeats after a short pause for up to 5 seconds
-within the probe deadline. Only a query that exits successfully with complete
-output counts: empty means absent; exactly the generated name followed by a
-newline means still present. Malformed or oversized output, failure or timeout
-ends the check without proof, even if the query already printed the name.
-Killing a stalled query does not confirm cleanup. An incomplete or empty tool
-listing or an unreaped launcher cannot use the absence check.
+`probe_cleanup_unconfirmed` means the probe could not confirm that the local
+process stopped. It grants no permission to install and is not retried
+automatically.
 
 The paired-device tunnel refuses the same probe request before processing its
 `draft`. The JSON-RPC reply has `error.message: "remote_operation_refused"`,
@@ -369,7 +384,10 @@ registry, rechecks the launch identity and cache, then uses the normal owner
 lock, revision check and atomic writer to append exactly one entry, preserving
 others. It fails if the name exists and stores the containment mode explicitly.
 Ordinary workers receive `allowedTools`; the coordinator and read-only roles are
-limited to `readOnlyTools`.
+limited to `readOnlyTools`. No restart is needed: each session start re-reads the
+owner registry files and both launches the new entry and authorizes its tool
+calls from that same read, so an entry installed after the project was opened is
+attached to the next eligible session.
 
 Errors: `mcp_marketplace_probe_required` (absent, expired or substituted proof),
 `mcp_marketplace_grants_unconfirmed`, `mcp_marketplace_grants_invalid`,
@@ -427,14 +445,40 @@ use only `/usr/bin/curl` (no shell, cleared environment, HTTPS only, no
 redirects, no curlrc), a 2 MiB response limit and a ten-second transfer limit
 inside the 30-second operation limit.
 
+## Verification
+
+The offline Rust tests cover the cold launch plan, cache preparation and grants
+with a stand-in peer. An opt-in offline test uses installed npm and a local
+fixture tarball to check that probe and attachment ignore npm config markers.
+A separate opt-in test starts with no cache leaf, downloads the exact Filesystem
+2.4.1 package from the public npm registry, and verifies a contained probe, save,
+fresh attachment and one permitted `list_directory` call on a disposable fixture.
+It needs installed npm/Node and registry access, but uses no model or desktop.
+
+Use the [Marketplace desktop qualification procedure](../../project/verification.md#mcp-marketplace-qualification-matrix)
+for the four Time and Filesystem cells. Marketplace smoke and drive omit
+Docker preflight and verify an exact-archive receipt from a separate Docker-backed
+packaging check. Ordinary host diagnostics are unchanged.
+
+A desktop tool-call check must bind the exact tool and argument object to one
+authorized call, complete reply and terminal answer on the same task and
+session. Compare the known argument object against `arguments_digest_v1`:
+SHA-256 over the UTF-8 domain prefix `cortex:mcp-arguments:v1` followed by a NUL
+byte and recursively key-sorted compact JSON of the argument object. An absent
+or non-object value has no argument digest. Keep the full parsed-params digest
+separate: it binds request identity and includes any other params fields.
+Neither a matching reply nor a completed task establishes exact input on its
+own. Older evidence without a captured argument digest cannot be backfilled
+from the full digest.
+
 ## Risks
 
 A pinned version is not package authentication: it does not lock transitive
-dependencies, make an OCI tag immutable or prove what the launcher downloads.
-Probe and the installed server execute publisher code as the owner, contained
-only by the existing Landlock/seccomp attachment boundary, which has no network
-control. Docker and `none` run uncontained and need the owner's explicit
-consent before probe and install. Exact configured env values are suppressed in
+dependencies or prove what the launcher downloads. Probe and the installed
+server execute publisher code as the owner. The existing Landlock/seccomp
+attachment boundary does not control the network. Choosing `none` runs
+uncontained and needs the owner's explicit consent before probe and install.
+Exact configured env values are suppressed in
 attachment exit diagnostics; transformed fragments in untrusted tool output
 are not recognized. Env values live in the existing private registry file and the
 read view shows presence only. See [permissions and

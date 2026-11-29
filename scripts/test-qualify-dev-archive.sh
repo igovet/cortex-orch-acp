@@ -15,7 +15,7 @@ archive="$build/cortex-workspace-dev_1.0.6_all.deb"
 printf 'current archive fixture\n' >"$archive"
 digest=$(sha256sum <"$archive" | cut -d' ' -f1)
 other=$(printf 'different smoke archive fixture\n' | sha256sum | cut -d' ' -f1)
-for tool in awk bash basename cat cmp cp cut df dirname find flock id jq mkdir mktemp realpath rm sha256sum stat tee timeout; do
+for tool in awk bash basename cat cmp cp cut df dirname find flock id jq mkdir mktemp mv realpath rm sha256sum stat tee timeout; do
     ln -s "$(command -v "$tool")" "$fixture/bin/$tool"
 done
 for tool in Xvfb xauth mcookie xdpyinfo xdotool xprop; do
@@ -46,6 +46,10 @@ EOF
 cat >"$fixture/scripts/cortex-xtask.sh" <<'EOF'
 #!/bin/bash
 sha256sum <"$3" | cut -d' ' -f1 >"$FIXTURE/bundled.started"
+if [[ -f $FIXTURE/allow-gate ]]; then
+    printf 'fixture bundled gate completed\n'
+    exit 0
+fi
 exit 98
 EOF
 cat >"$fixture/bin/setsid" <<'EOF'
@@ -129,6 +133,45 @@ for fact in "${facts[@]}"; do
         printf 'GitHub CLI output leaked into host facts\n' >&2
         exit 1
     fi
+done
+
+# Marketplace smoke and drive import the separately produced result; neither
+# may call the packaging stub, even if its evidence is missing or incorrect.
+market=(--mcp-marketplace --archive newest)
+rm "$fixture/bundled.started"
+refuses 'Marketplace qualification requires --bundled-evidence DIR.' smoke "${market[@]}"
+refuses 'Expected trusted package-engines pass evidence.' smoke "${market[@]}" --bundled-evidence "$smoke"
+refuses 'Exact archive bundled-engine gate failed.' package-engines --archive newest
+[[ -z $(find "$fixture/.workspace-build" -name bundled-passed -print -quit) ]]
+touch "$fixture/allow-gate"
+gate_output=$(env -i HOME="$fixture/home" PATH="$fixture/bin" FIXTURE="$fixture" \
+    /bin/bash "$launcher" package-engines --archive newest)
+gate=${gate_output#Evidence: }
+[[ -f $gate/bundled-passed && $(<"$fixture/bundled.started") == "$digest" ]]
+rm "$fixture/bundled.started" "$fixture/allow-gate"
+market+=(--bundled-evidence "$gate")
+cp "$gate/bundled.out" "$fixture/original.out"
+printf 'tamper\n' >>"$gate/bundled.out"
+refuses 'Bundled-engine evidence differs' smoke "${market[@]}"
+cp "$fixture/original.out" "$gate/bundled.out"
+cp "$archive" "$fixture/previous.deb"
+printf 'different but manifest-valid\n' >>"$archive"
+write_manifest "$(sha256sum <"$archive" | cut -d' ' -f1)"
+refuses 'Bundled-engine evidence differs' smoke "${market[@]}"
+cp "$fixture/previous.deb" "$archive"
+write_manifest "$digest"
+printf '%s\n' 'qualification_docker_preflight=not_applicable' >"$smoke/docker-preflight.out"
+refuses 'Drive requires smoke evidence bound' drive "${market[@]}" --smoke-evidence "$smoke" -- "$fixture/driver"
+cp "$gate/bundled-passed" "$smoke/bundled-binding"
+for invocation in smoke drive; do
+    args=("$invocation" "${market[@]}")
+    if [[ $invocation == drive ]]; then args+=(--smoke-evidence "$smoke" -- "$fixture/driver"); fi
+    rc=0
+    output=$(env -i HOME="$fixture/home" PATH="$fixture/bin" FIXTURE="$fixture" \
+        /bin/bash "$launcher" "${args[@]}" 2>&1) || rc=$?
+    [[ $rc == 1 && $output == *'Dev qualification: Extraction failed.'* &&
+        -f $fixture/extraction.started && ! -e $fixture/bundled.started && ! -e $fixture/diagnostics ]]
+    rm "$fixture/extraction.started"
 done
 
 # The separately requested broad probe must still report gaps and exit zero.

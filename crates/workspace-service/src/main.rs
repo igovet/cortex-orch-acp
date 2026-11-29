@@ -2,7 +2,11 @@ mod project_release_cli;
 mod release_cli;
 
 use std::path::PathBuf;
-use workspace_service::{dev_extraction::DevExtraction, Config, LaunchSpec, Service};
+use workspace_service::{
+    dev_extraction::DevExtraction,
+    native_preflight::{self, DockerProbe},
+    Config, LaunchSpec, Service,
+};
 
 fn main() {
     // Before any thread exists: every process this service starts inherits it.
@@ -17,7 +21,8 @@ fn main() {
 
 #[tokio::main]
 async fn service_main() {
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("release-qualification")) {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("release-qualification"))
+    {
         if let Err(e) = release_cli::execute(std::env::args_os().skip(2).collect()).await {
             eprintln!("{e}");
             std::process::exit(1);
@@ -29,7 +34,10 @@ async fn service_main() {
         let status = match project_release_cli::run(&args).await {
             Ok(status) => status,
             Err(error) => {
-                eprintln!("{}: {error}", workspace_protocol::channel::current().service_binary);
+                eprintln!(
+                    "{}: {error}",
+                    workspace_protocol::channel::current().service_binary
+                );
                 1
             }
         };
@@ -75,11 +83,9 @@ async fn run() -> std::io::Result<()> {
             .await
             .map_err(|_| std::io::Error::other("native_relay_refused"));
     }
-    // Trusted native/systemd launch only, never socket or webview arguments.
-    if args.len() != 2 {
-        return Err(std::io::Error::other("expected allowed-root runtime-root"));
-    }
     let extraction = DevExtraction::from_env()?;
+    let docker = preflight_mode(&args, extraction.is_some())?;
+    let marketplace = matches!(docker, DockerProbe::MarketplaceQualification);
     let checkout = runtime_root(PathBuf::from(&args[1]), extraction.as_ref())?;
     let mut launch = LaunchSpec::native(checkout)?;
     if let Some(extraction) = &extraction {
@@ -90,7 +96,9 @@ async fn run() -> std::io::Result<()> {
     // blocking or failing start.
     workspace_service::tool_path::start(&config.state_dir);
     if let Some(extraction) = &extraction {
-        if std::env::var_os("CORTEX_WORKSPACE_QUALIFICATION_VERIFIER").is_some() {
+        if marketplace || std::env::var_os("CORTEX_WORKSPACE_QUALIFICATION_VERIFIER").is_some() {
+            // This also checks the exact extracted Dev binary and the launcher's
+            // disposable project root and fixture before Marketplace mode can run.
             match extraction
                 .qualification_verifier(&config.allowed_root)
                 .await
@@ -105,8 +113,11 @@ async fn run() -> std::io::Result<()> {
             }
         }
     }
-    // Host facts for task-start preflights, cached once per service start.
-    workspace_service::native_preflight::warm();
+    // Bind the policy before the background pass or any task can run.
+    native_preflight::warm(docker)?;
+    if marketplace {
+        println!("qualification_docker_preflight=not_applicable");
+    }
     let service = {
         let environment =
             workspace_service::native_routes::RouteEnvironment::for_workspace(&config)
@@ -142,6 +153,17 @@ async fn run() -> std::io::Result<()> {
     }
 }
 
+// Trusted native/systemd launch only, never socket or webview arguments.
+fn preflight_mode(args: &[std::ffi::OsString], extracted: bool) -> std::io::Result<DockerProbe> {
+    match args {
+        [_, _] => Ok(DockerProbe::Enabled),
+        [_, _, flag] if extracted && flag == "--mcp-marketplace-qualification" => {
+            Ok(DockerProbe::MarketplaceQualification)
+        }
+        _ => Err(std::io::Error::other("expected allowed-root runtime-root")),
+    }
+}
+
 fn runtime_root(
     requested: PathBuf,
     extraction: Option<&DevExtraction>,
@@ -168,7 +190,28 @@ fn runtime_root(
 
 #[cfg(test)]
 mod tests {
-    use super::runtime_root;
+    use super::{preflight_mode, runtime_root, DockerProbe};
+
+    #[test]
+    fn marketplace_preflight_requires_an_explicit_extracted_dev_launch() {
+        let mut args = ["/projects", "/runtime"]
+            .map(std::ffi::OsString::from)
+            .to_vec();
+        for extracted in [false, true] {
+            assert!(matches!(
+                preflight_mode(&args, extracted),
+                Ok(DockerProbe::Enabled)
+            ));
+        }
+        args.push("--mcp-marketplace-qualification".into());
+        assert!(preflight_mode(&args, false).is_err());
+        assert!(matches!(
+            preflight_mode(&args, true),
+            Ok(DockerProbe::MarketplaceQualification)
+        ));
+        args[2] = "--unknown-qualification".into();
+        assert!(preflight_mode(&args, true).is_err());
+    }
     use std::{fs, os::unix::fs::DirBuilderExt};
 
     #[test]

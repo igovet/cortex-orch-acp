@@ -25,9 +25,6 @@ static NPM_PIN: LazyLock<Regex> = LazyLock::new(|| {
 static PYPI_PIN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^[0-9]+(?:\.[0-9]+)*(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?(?:\.dev[0-9]+)?(?:\+[a-z0-9]+(?:[._-][a-z0-9]+)*)?$").unwrap()
 });
-static OCI: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]*[a-z0-9])?/(?:[a-z0-9]+(?:[._-][a-z0-9]+)*/)*[a-z0-9]+(?:[._-][a-z0-9]+)*(?::v?[0-9]+(?:[._-][0-9A-Za-z]+)*|@sha256:[a-f0-9]{64})$").unwrap()
-});
 static ENV: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$").unwrap());
 static NAMED: LazyLock<Regex> =
@@ -37,7 +34,6 @@ static NAMED: LazyLock<Regex> =
 enum Launcher {
     Npx,
     Uvx,
-    Docker,
 }
 
 impl Launcher {
@@ -45,15 +41,13 @@ impl Launcher {
         match self {
             Self::Npx => "npx",
             Self::Uvx => "uvx",
-            Self::Docker => "docker",
         }
     }
 
-    fn cache_env(self) -> Option<&'static str> {
+    fn cache_env(self) -> &'static str {
         match self {
-            Self::Npx => Some("npm_config_cache"),
-            Self::Uvx => Some("UV_CACHE_DIR"),
-            Self::Docker => None,
+            Self::Npx => "npm_config_cache",
+            Self::Uvx => "UV_CACHE_DIR",
         }
     }
 }
@@ -129,6 +123,11 @@ struct Argument {
     required: bool,
     format: Format,
     value: Option<String>,
+    /// A catalog-repeatable positional directory. Only one owner value is
+    /// supported (one literal argv element), only in the sandbox, and that
+    /// directory is a validated read grant, never a write grant.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    repeated: bool,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -213,48 +212,16 @@ fn add_env(env: &mut BTreeMap<String, Env>, name: String, input: &Input) -> Plan
     Ok(())
 }
 
-// In Docker's runtime argv the sole supported registry descriptor is -e,
-// either NAME or NAME={one_variable}. The value is always sourced from local
-// explicit env, even when the publisher suggests a literal or default.
-fn docker_runtime(env: &mut BTreeMap<String, Env>, arg: RawArg) -> PlanResult<()> {
-    let bad = "unsupported_runtime_argument";
-    if arg.kind != "named" || arg.name.as_deref() != Some("-e") || arg.is_repeated {
-        return Err(bad);
-    }
-    let value = arg.input.value.as_deref().ok_or(bad)?;
-    let (name, var) = if let Some((name, rest)) = value.split_once('=') {
-        let key = rest
-            .strip_prefix('{')
-            .and_then(|s| s.strip_suffix('}'))
-            .ok_or(bad)?;
-        if arg.variables.len() != 1 {
-            return Err(bad);
-        }
-        (name, Some(arg.variables.get(key).ok_or(bad)?))
-    } else if arg.variables.is_empty() {
-        (value, None)
-    } else {
-        return Err(bad);
-    };
-    add_env(
-        env,
-        name.into(),
-        &Input {
-            is_required: arg.input.is_required || var.is_some_and(|v| v.is_required),
-            is_secret: arg.input.is_secret || var.is_some_and(|v| v.is_secret),
-            ..Input::default()
-        },
-    )
+pub(super) fn is_docker_package(value: &Value) -> bool {
+    value["registryType"].as_str().is_some_and(|kind| {
+        kind.eq_ignore_ascii_case("oci") || kind.eq_ignore_ascii_case("docker")
+    })
 }
 
 impl Argument {
-    fn new(index: usize, arg: RawArg, launcher: Launcher) -> PlanResult<Self> {
+    fn new(index: usize, arg: RawArg) -> PlanResult<Self> {
         let bad = "unsupported_package_argument";
-        if arg.is_repeated
-            || arg.input.is_secret
-            || !arg.input.choices.is_empty()
-            || !arg.variables.is_empty()
-        {
+        if arg.input.is_secret || !arg.input.choices.is_empty() || !arg.variables.is_empty() {
             return Err(bad);
         }
         let name = match (arg.kind.as_str(), arg.name) {
@@ -263,6 +230,16 @@ impl Argument {
             _ => return Err(bad),
         };
         let format = Format::parse(arg.input.format.as_deref())?;
+        // The only repeated shape is a required, owner-entered positional
+        // directory for npx or uvx (for example Filesystem's allowed directory).
+        if arg.is_repeated
+            && (name.is_some()
+                || !matches!(format, Format::Filepath)
+                || arg.input.value.is_some()
+                || !arg.input.is_required)
+        {
+            return Err(bad);
+        }
         if let Some(value) = &arg.input.value {
             // Do not project catalog literals that look like URLs, paths, or
             // structured substitutions back to a remote client.
@@ -270,39 +247,14 @@ impl Argument {
                 return Err(bad);
             }
         }
-        let result = Self {
+        Ok(Self {
             index,
             name,
             required: arg.input.is_required,
             format,
             value: arg.input.value,
-        };
-        if launcher == Launcher::Docker {
-            match (result.name.as_deref(), result.value.as_deref()) {
-                (None, Some("stdio")) => {}
-                (Some("--log-level" | "--log-format"), _) if matches!(format, Format::String) => {}
-                _ => return Err(bad),
-            }
-        }
-        if result
-            .value
-            .as_deref()
-            .is_some_and(|v| !result.accepts(launcher, v))
-        {
-            return Err(bad);
-        }
-        Ok(result)
-    }
-
-    fn accepts(&self, launcher: Launcher, value: &str) -> bool {
-        self.format.accepts(value)
-            && (launcher != Launcher::Docker
-                || match self.name.as_deref() {
-                    None => value == "stdio",
-                    Some("--log-level") => matches!(value, "debug" | "info" | "warn" | "error"),
-                    Some("--log-format") => matches!(value, "text" | "json"),
-                    Some(_) => false,
-                })
+            repeated: arg.is_repeated,
+        })
     }
 
     fn append(&self, args: &mut Vec<String>, value: &str) {
@@ -327,6 +279,9 @@ pub(in crate::machine) struct Plan {
 
 impl Plan {
     pub(in crate::machine) fn from_package(value: &Value) -> PlanResult<Self> {
+        if is_docker_package(value) {
+            return Err("unsupported_registry");
+        }
         let package: Package =
             serde_json::from_value(value.clone()).map_err(|_| "invalid_package")?;
         if package.transport.kind != "stdio" {
@@ -358,22 +313,7 @@ impl Plan {
                 }
                 Launcher::Uvx
             }
-            "oci" if OCI.is_match(&package.identifier) => {
-                let pin = if let Some((_, digest)) = package.identifier.split_once('@') {
-                    digest
-                } else {
-                    package.identifier.rsplit_once(':').unwrap().1
-                };
-                if !version.is_empty() && version != pin {
-                    return Err("invalid_package_pin");
-                }
-                let host = package.identifier.split_once('/').unwrap().0;
-                if base.is_some_and(|base| base.strip_prefix("https://") != Some(host)) {
-                    return Err("unsupported_registry_base");
-                }
-                Launcher::Docker
-            }
-            "npm" | "pypi" | "oci" => return Err("invalid_package_pin"),
+            "npm" | "pypi" => return Err("invalid_package_pin"),
             _ => return Err("unsupported_registry"),
         };
         if package
@@ -392,7 +332,6 @@ impl Plan {
         }
         for arg in package.runtime_arguments {
             match launcher {
-                Launcher::Docker => docker_runtime(&mut environment, arg)?,
                 Launcher::Npx
                     if arg.kind == "named"
                         && matches!(arg.name.as_deref(), Some("-y" | "--yes"))
@@ -403,15 +342,15 @@ impl Plan {
                 _ => return Err("unsupported_runtime_argument"),
             }
         }
-        if environment.len() > MAX_ENVIRONMENT_NAMES {
-            return Err("unsupported_environment");
-        }
         let arguments = package
             .package_arguments
             .into_iter()
             .enumerate()
-            .map(|(index, arg)| Argument::new(index, arg, launcher))
-            .collect::<PlanResult<_>>()?;
+            .map(|(index, arg)| Argument::new(index, arg))
+            .collect::<PlanResult<Vec<_>>>()?;
+        if arguments.iter().filter(|arg| arg.repeated).count() > 1 {
+            return Err("unsupported_package_argument");
+        }
         Ok(Self {
             launcher,
             registry_type: package.registry_type,
@@ -422,28 +361,23 @@ impl Plan {
         })
     }
 
-    fn argv(
-        &self,
-        environment_names: impl Iterator<Item = impl AsRef<str>>,
-        prefix: Option<&str>,
-    ) -> Vec<String> {
+    fn argv(&self) -> Vec<String> {
         match self.launcher {
-            Launcher::Npx => {
-                let mut args = vec![
-                    "--yes".into(),
-                    "--userconfig=/dev/null".into(),
-                    "--globalconfig=/dev/null".into(),
-                    "--registry=https://registry.npmjs.org".into(),
-                ];
-                if let Some(prefix) = prefix {
-                    args.push(format!("--prefix={prefix}"));
-                }
-                args.extend([
-                    "--".into(),
-                    format!("{}@{}", self.identifier, self.version.as_deref().unwrap()),
-                ]);
-                args
-            }
+            Launcher::Npx => vec![
+                "--yes".into(),
+                // A CLI prefix fixes npm's project lookup, including local bins.
+                // procfs cannot hold a project .npmrc or node_modules. Keep the
+                // writable package cache out of that lookup, and stay in local
+                // mode: npm exec's cold install does not work in global mode.
+                "--prefix=/proc/self".into(),
+                // npm rejects duplicate config filenames. Use distinct names for
+                // the null device rather than npm's user and global defaults.
+                "--userconfig=/dev/null".into(),
+                "--globalconfig=/proc/self/root/dev/null".into(),
+                "--registry=https://registry.npmjs.org".into(),
+                "--".into(),
+                format!("{}@{}", self.identifier, self.version.as_deref().unwrap()),
+            ],
             Launcher::Uvx => vec![
                 "--no-config".into(),
                 "--isolated".into(),
@@ -455,14 +389,6 @@ impl Plan {
                 "--".into(),
                 self.identifier.clone(),
             ],
-            Launcher::Docker => {
-                let mut args = vec!["run".into(), "-i".into(), "--rm".into()];
-                for name in environment_names {
-                    args.extend(["-e".into(), name.as_ref().into()]);
-                }
-                args.push(self.identifier.clone());
-                args
-            }
         }
     }
 
@@ -471,12 +397,7 @@ impl Plan {
     }
 
     pub(in crate::machine) fn preview(&self) -> Value {
-        let mut args = self.argv(
-            self.environment
-                .iter()
-                .filter_map(|(name, input)| input.required.then_some(name)),
-            None,
-        );
+        let mut args = self.argv();
         for arg in &self.arguments {
             if let Some(value) = &arg.value {
                 arg.append(&mut args, value);
@@ -492,16 +413,14 @@ impl Plan {
             .iter()
             .filter_map(|arg| (arg.required && arg.value.is_none()).then_some(arg.index))
             .collect();
-        let docker = self.launcher == Launcher::Docker;
-        let choices = if docker {
-            &["none"][..]
+        let choices = if self.repeated() {
+            &["contained"][..]
         } else {
             &["contained", "none"][..]
         };
         let executables = match self.launcher {
             Launcher::Npx => &["npx", "node"][..],
             Launcher::Uvx => &["uvx", "python3"][..],
-            Launcher::Docker => &["docker"][..],
         };
         let mut preview = json!({
             "package": self.identity(),
@@ -510,7 +429,7 @@ impl Plan {
             "missingInputs": {"environment": required_env, "arguments": required_args},
             "requiredExecutables": executables, "cacheEnv": self.launcher.cache_env(),
             "isolationChoices": choices, "noneRequiresConsent": true,
-            "requiresNone": docker,
+            "requiresNone": false,
         });
         // The owner approves the displayed launch plan, not just a pin whose
         // arguments or environment descriptors could change at the same URL.
@@ -518,12 +437,26 @@ impl Plan {
         preview
     }
 
+    fn repeated(&self) -> bool {
+        self.arguments.iter().any(|a| a.repeated)
+    }
+
+    /// The owner-entered directories of repeated positional arguments: each must
+    /// be verified by the caller as an existing, canonical, unprotected directory.
+    pub(in crate::machine) fn roots<'a>(
+        &self,
+        arguments: &'a BTreeMap<usize, String>,
+    ) -> Vec<&'a str> {
+        self.arguments
+            .iter()
+            .filter(|a| a.repeated)
+            .filter_map(|a| arguments.get(&a.index).map(String::as_str))
+            .collect()
+    }
+
     /// Derive a dedicated, package-specific cache path under the service's
     /// trusted channel cache root, not from a catalog or client path.
-    pub(in crate::machine) fn cache_path(&self, cache_root: &Path) -> PlanResult<Option<PathBuf>> {
-        if self.launcher.cache_env().is_none() {
-            return Ok(None);
-        }
+    pub(in crate::machine) fn cache_path(&self, cache_root: &Path) -> PlanResult<PathBuf> {
         if !cache_root.is_absolute()
             || cache_root.parent().is_none()
             || cache_root
@@ -547,7 +480,7 @@ impl Plan {
         if !path.to_str().is_some_and(|s| field(s, 4096)) {
             return Err("invalid_cache_path");
         }
-        Ok(Some(path))
+        Ok(path)
     }
 
     /// Pure local reconstruction. The caller must validate/create the private
@@ -561,9 +494,11 @@ impl Plan {
         arguments: &BTreeMap<usize, String>,
         cache_root: &Path,
     ) -> PlanResult<Value> {
-        match (self.launcher, isolation, none_confirmed) {
-            (_, "none", true) | (Launcher::Npx | Launcher::Uvx, "contained", _) => {}
-            (_, "none", false) => return Err("containment_none_consent_required"),
+        match (isolation, none_confirmed) {
+            // Without the sandbox the owner's directory would be writable.
+            ("none", _) if self.repeated() => return Err("unsupported_containment"),
+            ("none", true) | ("contained", _) => {}
+            ("none", false) => return Err("containment_none_consent_required"),
             _ => return Err("unsupported_containment"),
         }
         if environment.len() > self.environment.len()
@@ -574,7 +509,7 @@ impl Plan {
             || arguments.iter().any(|(index, value)| {
                 self.arguments
                     .get(*index)
-                    .is_none_or(|a| a.value.is_some() || !a.accepts(self.launcher, value))
+                    .is_none_or(|a| a.value.is_some() || !a.format.accepts(value))
             })
         {
             return Err("invalid_draft_inputs");
@@ -588,19 +523,12 @@ impl Plan {
         }
         let mut env = environment.clone();
         let cache_path = self.cache_path(cache_root)?;
-        let cache = cache_path
-            .as_ref()
-            .map(|path| path.to_str().expect("validated cache path"));
-        if let (Some(key), Some(path)) = (self.launcher.cache_env(), cache) {
-            env.insert(key.into(), path.into());
-            if self.launcher == Launcher::Uvx {
-                env.insert("UV_LINK_MODE".into(), "copy".into());
-            }
+        let cache = cache_path.to_str().expect("validated cache path");
+        env.insert(self.launcher.cache_env().into(), cache.into());
+        if self.launcher == Launcher::Uvx {
+            env.insert("UV_LINK_MODE".into(), "copy".into());
         }
-        let mut args = self.argv(
-            environment.keys(),
-            cache.filter(|_| self.launcher == Launcher::Npx),
-        );
+        let mut args = self.argv();
         for arg in &self.arguments {
             if let Some(value) = arg.value.as_ref().or_else(|| arguments.get(&arg.index)) {
                 arg.append(&mut args, value);
@@ -608,16 +536,30 @@ impl Plan {
                 return Err("required_argument_missing");
             }
         }
-        let grants: Vec<_> = cache
-            .filter(|_| isolation == "contained")
-            .into_iter()
-            .collect();
+        let grants = if isolation == "contained" {
+            vec![cache]
+        } else {
+            vec![]
+        };
+        let roots = self.roots(arguments);
+        // A nominal read grant cannot override a writable cache subtree.
+        if roots.iter().any(|root| {
+            let root = Path::new(root);
+            grants.iter().any(|grant| {
+                let grant = Path::new(grant);
+                root.starts_with(grant) || grant.starts_with(root)
+            })
+        }) {
+            return Err("directory_overlaps_cache");
+        }
+        let mut reads = grants.clone();
+        reads.extend(roots);
         Ok(json!({
             "command": self.launcher.command(),
             "args": args,
             "env": env,
             "containment": isolation,
-            "read_paths": grants,
+            "read_paths": reads,
             "write_paths": grants,
         }))
     }

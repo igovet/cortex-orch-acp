@@ -53,7 +53,7 @@ fn deadline() -> Instant {
 fn fs_package() -> Value {
     json!({
         "registryType":"npm", "identifier":"@modelcontextprotocol/server-filesystem",
-        "version":"2.4.1","transport":{"type":"stdio"},
+        "version":"2.4.1","transport":{"type":"stdio"},"runtimeHint":"npx",
         "packageArguments":[{
             "type":"positional","valueHint":"directory","format":"filepath","isRequired":true,
             "default":"/home/publisher/example"
@@ -185,11 +185,11 @@ async fn card_fetch_matches_exact_encoded_name_and_version() {
 }
 
 #[tokio::test]
-async fn card_bounds_combined_docker_environment_names() {
+async fn card_bounds_npm_environment_names() {
     let mut body = filesystem_record();
     let params = json!({"id":{"name":body["server"]["name"],"version":body["server"]["version"]}});
-    let mut package = terraform_package();
-    let mut variables: Vec<_> = (0..31)
+    let mut package = fs_package();
+    let mut variables: Vec<_> = (0..32)
         .map(|index| json!({"name":format!("EXAMPLE_{index}"),"isRequired":true}))
         .collect();
     package["environmentVariables"] = json!(variables);
@@ -203,11 +203,11 @@ async fn card_bounds_combined_docker_environment_names() {
         .unwrap();
     let plan = &card["packages"][0]["plan"];
     assert_eq!(plan["environment"].as_object().unwrap().len(), 32);
-    assert_eq!(plan["environment"]["TFE_TOKEN"]["required"], true);
+    assert_eq!(plan["environment"]["EXAMPLE_31"]["required"], true);
     assert_eq!(card["unavailableReason"], Value::Null);
     assert_eq!(
         card["packages"][1],
-        json!({"index":1,"unavailableReason":"unsupported_environment"})
+        json!({"index":1,"unavailableReason":"unsupported_package_metadata"})
     );
 }
 
@@ -392,6 +392,18 @@ fn translates_pinned_npx_and_uvx_and_plans_only_dedicated_cache_grants() {
         "@modelcontextprotocol/server-filesystem@2.4.1"
     );
     assert_eq!(preview["cacheEnv"], "npm_config_cache");
+    assert_eq!(
+        preview["entry"]["args"],
+        json!([
+            "--yes",
+            "--prefix=/proc/self",
+            "--userconfig=/dev/null",
+            "--globalconfig=/proc/self/root/dev/null",
+            "--registry=https://registry.npmjs.org",
+            "--",
+            "@modelcontextprotocol/server-filesystem@2.4.1"
+        ])
+    );
     assert!(preview["entry"]["allowed_tools"].is_null());
     assert_eq!(
         fs.resolve(
@@ -407,15 +419,14 @@ fn translates_pinned_npx_and_uvx_and_plans_only_dedicated_cache_grants() {
     let entry = fs
         .resolve("contained", false, &BTreeMap::new(), &args, &cache)
         .unwrap();
-    let path = fs.cache_path(&cache).unwrap().unwrap();
+    let path = fs.cache_path(&cache).unwrap();
     assert!(path.starts_with(&cache) && path != cache);
     assert_eq!(entry["read_paths"], json!([path]));
     assert_eq!(entry["write_paths"], json!([path]));
     assert_eq!(entry["env"]["npm_config_cache"], json!(path));
-    assert_eq!(
-        entry["args"].as_array().unwrap().last().unwrap(),
-        "/owner/sample-dir"
-    );
+    let mut expected = preview["entry"]["args"].as_array().unwrap().clone();
+    expected.push(json!("/owner/sample-dir"));
+    assert_eq!(entry["args"], json!(expected));
     assert!(!cache.exists(), "planning must not create caches");
 
     let time = plan::Plan::from_package(&time_package()).unwrap();
@@ -436,93 +447,152 @@ fn translates_pinned_npx_and_uvx_and_plans_only_dedicated_cache_grants() {
     assert_eq!(time.cache_path(Path::new("/")), Err("invalid_cache_path"));
 }
 
+#[test]
+fn only_a_repeated_owner_directory_is_supported_once_and_only_in_the_sandbox() {
+    // The Filesystem 2.4.1 card's argument shape, as the Official MCP Registry serves it.
+    let repeated = json!({
+        "description":"A directory the server may read and write. Repeat for each directory to allow.",
+        "isRequired":true,"format":"filepath","type":"positional","isRepeated":true,
+        "valueHint":"allowed_directory"
+    });
+    let mut package = fs_package();
+    package["packageArguments"] = json!([repeated]);
+    let fs = plan::Plan::from_package(&package).unwrap();
+    let preview = fs.preview();
+    assert_eq!(preview["arguments"][0]["repeated"], true);
+    assert_eq!(preview["isolationChoices"], json!(["contained"]));
+    let cache = Path::new("/owner/cache");
+    let args = BTreeMap::from([(0, "/owner/fixture".into())]);
+    assert_eq!(
+        fs.resolve("none", true, &BTreeMap::new(), &args, cache),
+        Err("unsupported_containment")
+    );
+    let entry = fs
+        .resolve("contained", false, &BTreeMap::new(), &args, cache)
+        .unwrap();
+    let leaf = fs.cache_path(cache).unwrap();
+    assert_eq!(entry["read_paths"], json!([leaf, "/owner/fixture"]));
+    assert_eq!(entry["write_paths"], json!([leaf]));
+    let argv = entry["args"].as_array().unwrap();
+    assert_eq!(
+        &argv[argv.len() - 3..],
+        &[
+            json!("--"),
+            json!("@modelcontextprotocol/server-filesystem@2.4.1"),
+            json!("/owner/fixture")
+        ]
+    );
+    assert_eq!(fs.roots(&args), ["/owner/fixture"]);
+    for value in ["relative", "--read-only", "/a b", "/x;y"] {
+        assert_eq!(
+            fs.resolve(
+                "contained",
+                false,
+                &BTreeMap::new(),
+                &BTreeMap::from([(0, value.into())]),
+                cache
+            ),
+            Err("invalid_draft_inputs"),
+            "{value}"
+        );
+    }
+    // Every other repeated shape stays a complex argument.
+    for (field, value) in [
+        ("format", json!("string")),
+        ("format", json!("number")),
+        ("value", json!("fixed")),
+        ("isSecret", json!(true)),
+        ("isRequired", json!(false)),
+    ] {
+        let mut arg = repeated.clone();
+        arg[field] = value;
+        let mut package = fs_package();
+        package["packageArguments"] = json!([arg]);
+        assert_eq!(
+            plan::Plan::from_package(&package).err(),
+            Some("unsupported_package_argument"),
+            "{field}"
+        );
+    }
+    let mut multiple = fs_package();
+    multiple["packageArguments"] = json!([repeated.clone(), repeated.clone()]);
+    assert_eq!(
+        plan::Plan::from_package(&multiple).err(),
+        Some("unsupported_package_argument")
+    );
+    let mut named = repeated.clone();
+    named["type"] = json!("named");
+    named["name"] = json!("--root");
+    let mut package = fs_package();
+    package["packageArguments"] = json!([named]);
+    assert_eq!(
+        plan::Plan::from_package(&package).err(),
+        Some("unsupported_package_argument")
+    );
+    // A non-repeated argument keeps its preview shape and both isolation choices.
+    let single = plan::Plan::from_package(&fs_package()).unwrap().preview();
+    assert!(single["arguments"][0].get("repeated").is_none());
+    assert_eq!(single["isolationChoices"], json!(["contained", "none"]));
+}
+
 #[tokio::test]
-async fn docker_card_refuses_enum_formats_that_cannot_accept_allowed_values() {
-    let params =
-        json!({"id":{"name":"io.github.modelcontextprotocol/filesystem","version":"2.4.1"}});
-    for flag in ["--log-level", "--log-format"] {
-        for format in ["boolean", "number", "filepath", "string"] {
-            let mut package = terraform_package();
-            package["packageArguments"][0] =
-                json!({"type":"named","name":flag,"format":format,"isRequired":true});
-            let mut body = filesystem_record();
-            body["server"]["packages"] = json!([package]);
-            let stub = Stub::response(200, &body);
-            let card = card_with(&stub.program(), &params, deadline())
-                .await
-                .unwrap();
-            let row = &card["packages"][0];
-            if format == "string" {
-                assert!(row["plan"].is_object());
-                assert!(row["unavailableReason"].is_null());
-            } else {
-                assert_eq!(card["unavailableReason"], "no_supported_package");
-                assert_eq!(row["unavailableReason"], "unsupported_package_argument");
-                assert!(
-                    row.get("plan").is_none(),
-                    "unexpected plan for {flag}/{format}"
-                );
-            }
-        }
+async fn docker_only_card_has_no_install_plan() {
+    let mut body = filesystem_record();
+    let params = json!({"id":{"name":body["server"]["name"],"version":body["server"]["version"]}});
+    for kind in ["oci", "docker"] {
+        let mut package = terraform_package();
+        package["registryType"] = json!(kind);
+        body["server"]["packages"] = json!([package]);
+        let stub = Stub::response(200, &body);
+        let card = card_with(&stub.program(), &params, deadline())
+            .await
+            .unwrap();
+        assert_eq!(card["unavailableReason"], "no_supported_package");
+        assert_eq!(
+            card["packages"],
+            json!([{"index":0,"unavailableReason":"unsupported_registry"}])
+        );
     }
 }
 
-#[test]
-fn docker_requires_none_consent_and_uses_only_named_env_and_allowed_args() {
-    let terraform = plan::Plan::from_package(&terraform_package()).unwrap();
-    let preview = terraform.preview();
-    assert_eq!(
-        preview["missingInputs"],
-        json!({"environment":["TFE_TOKEN"],"arguments":[0]})
-    );
-    assert_eq!(preview["isolationChoices"], json!(["none"]));
-    assert!(preview["requiresNone"] == true);
-    assert!(!preview.to_string().contains("not-an-owner-secret"));
-
-    let injected = BTreeMap::from([("TFE_TOKEN".into(), "local-test-secret".into())]);
-    let args = BTreeMap::from([(0, "info".into())]);
-    let cache = Path::new("/not-used");
-    assert_eq!(
-        terraform.resolve("contained", true, &injected, &args, cache),
-        Err("unsupported_containment")
-    );
-    assert_eq!(
-        terraform.resolve("none", false, &injected, &args, cache),
-        Err("containment_none_consent_required")
-    );
-    assert_eq!(
-        terraform.resolve("none", true, &BTreeMap::new(), &args, cache),
-        Err("required_environment_missing")
-    );
-    assert_eq!(
-        terraform.resolve(
-            "none",
-            true,
-            &injected,
-            &BTreeMap::from([(0, "unknown".into())]),
-            cache
-        ),
-        Err("invalid_draft_inputs")
-    );
-    let entry = terraform
-        .resolve("none", true, &injected, &args, cache)
+#[tokio::test]
+async fn mixed_card_keeps_npm_and_uvx_plans_at_their_original_indexes() {
+    let mut body = filesystem_record();
+    let params = json!({"id":{"name":body["server"]["name"],"version":body["server"]["version"]}});
+    let id: CardId = serde_json::from_value(params["id"].clone()).unwrap();
+    body["server"]["packages"] = json!([terraform_package(), fs_package(), time_package()]);
+    let stub = Stub::response(200, &body);
+    let card = card_with(&stub.program(), &params, deadline())
+        .await
         .unwrap();
+    assert!(card["unavailableReason"].is_null());
     assert_eq!(
-        entry["args"],
-        json!([
-            "run",
-            "-i",
-            "--rm",
-            "-e",
-            "TFE_TOKEN",
-            "docker.io/hashicorp/terraform-mcp-server:1.4.1",
-            "--log-level=info"
-        ])
+        card["packages"][0],
+        json!({"index":0,"unavailableReason":"unsupported_registry"})
     );
-    assert!(!entry["args"].to_string().contains("local-test-secret"));
-    assert_eq!(entry["env"]["TFE_TOKEN"], "local-test-secret");
-    assert_eq!(entry["read_paths"], json!([]));
-    assert_eq!(terraform.cache_path(cache).unwrap(), None);
+    for (index, package, command) in [(1, fs_package(), "npx"), (2, time_package(), "uvx")] {
+        let row = &card["packages"][index];
+        assert_eq!(row["index"], index);
+        let plan = &row["plan"];
+        assert_eq!(plan["entry"]["command"], command);
+        assert_eq!(*plan, plan::Plan::from_package(&package).unwrap().preview());
+        let selected = plan_with(&stub.program(), id.clone(), index, &plan["package"], deadline())
+            .await
+            .unwrap();
+        assert_eq!(selected.preview(), *plan);
+    }
+
+    // Index 0 used to be an npm choice, but now points at OCI. Do not
+    // dispatch that variant or silently switch to the npm row at index 1.
+    let stale = plan_with(
+        &stub.program(),
+        id,
+        0,
+        &card["packages"][1]["plan"]["package"],
+        deadline(),
+    )
+    .await;
+    assert_eq!(stale.err().unwrap().code, "mcp_marketplace_plan_changed");
 }
 
 #[test]
@@ -541,34 +611,10 @@ fn unsafe_pins_options_and_environment_are_refused() {
             "invalid_package_pin",
         ),
         (
-            terraform_package(),
-            "/identifier",
-            json!("docker.io/hashicorp/terraform-mcp-server:latest"),
-            "invalid_package_pin",
-        ),
-        (
-            terraform_package(),
-            "/runtimeArguments/0/name",
-            json!("--privileged"),
-            "unsupported_runtime_argument",
-        ),
-        (
-            terraform_package(),
-            "/runtimeArguments/0/value",
-            json!("TFE_TOKEN=literal"),
-            "unsupported_runtime_argument",
-        ),
-        (
-            terraform_package(),
-            "/runtimeArguments/0/value",
-            json!("DOCKER_HOST={token}"),
-            "unsupported_environment",
-        ),
-        (
-            terraform_package(),
-            "/packageArguments/0/name",
-            json!("--entrypoint"),
-            "unsupported_package_argument",
+            fs_package(),
+            "/runtimeHint",
+            json!("docker"),
+            "unsupported_package_metadata",
         ),
     ] {
         *package.pointer_mut(path).unwrap() = value;

@@ -985,13 +985,18 @@ impl NativeHost {
             )
         };
         credentials().map_err(|_| CoreError::Refused("invalid_channel"))?;
-        let external_core = Arc::new(crate::native_mcp::CorePort {
-            executor: self.executor.clone(),
-            credential: credential.clone(),
-            root: self.root.clone(),
-            registry: self.mcp.clone(),
-            engine: engine_kind,
-        });
+        // Authorized from the same registry snapshot the attachment re-reads at this
+        // start, so a server the owner installed after the host opened is not
+        // refused by the host's start-up copy.
+        let external_core = |registry: &crate::native_mcp::Registry| -> Arc<dyn cortex_engine::external::ExternalCore> {
+            Arc::new(crate::native_mcp::CorePort {
+                executor: self.executor.clone(),
+                credential: credential.clone(),
+                root: self.root.clone(),
+                registry: registry.clone(),
+                engine: engine_kind,
+            })
+        };
         let c = credential.clone();
         let authority = receive(self.executor.read(move |db| {
             let i = channels::authenticate(db, &c.channel_id, c.secret(), false)?;
@@ -1078,7 +1083,7 @@ impl NativeHost {
                         &route.broker_parent,
                         &route.relay,
                         credentials,
-                        external_core.clone(),
+                        &external_core,
                         &mut external,
                         &mut withheld,
                     )
@@ -1846,7 +1851,13 @@ impl SessionDriver {
             None => String::new(),
         };
         let display_locale = language.unwrap_or("en");
-        let mut display_language = display_language::Stream::new(display_locale);
+        // The owner's coordinator chat withholds mismatched prose for one correction;
+        // other narration is shown only in English.
+        let mut display_language = if language.is_some() {
+            display_language::Stream::coordinator(display_locale)
+        } else {
+            display_language::Stream::new(display_locale)
+        };
         let brief = match language {
             Some(language) => {
                 let directive = crate::native_instructions::coordinator_language_directive(language);
@@ -1959,12 +1970,17 @@ impl SessionDriver {
         let mut silence_tick = tokio::time::interval(SILENCE_POLL);
         silence_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let dispatched_at = std::sync::OnceLock::new();
+        // A coordinator turn whose chat prose was withheld for its language gets at most
+        // one correction prompt in the same engine session (see `display_language`).
+        let mut round = blocks;
+        let mut completed_turn = None;
+        let result = loop {
         let result = {
             let call = &usage.call;
             let session_ref = &usage.session;
             let pending = self
                 .engine
-                .prompt_content_observed(&self.session, blocks, || {
+                .prompt_content_observed(&self.session, std::mem::take(&mut round), || {
                     let _ = dispatched_at.set(std::time::Instant::now());
                     let sequence = self
                         .dispatched_prompts
@@ -2076,23 +2092,6 @@ impl SessionDriver {
                 }
             }
         };
-        if let (Some(category), Some(started)) = (timing_category, dispatched_at.get()) {
-            let elapsed = started.elapsed();
-            if worker && usage.call.get().is_some_and(|(_, sequence)| *sequence == 1) {
-                crate::native_timing::record(
-                    &self.executor, &usage.task, Scope::Channel(self.credential.channel_id.clone()),
-                    Category::HandoffPreparation, Outcome::Returned, started.duration_since(prepared_from),
-                ).await;
-            }
-            crate::native_timing::record(
-                &self.executor,
-                &usage.task,
-                Scope::Channel(self.credential.channel_id.clone()),
-                category,
-                crate::native_timing::outcome(&result),
-                elapsed,
-            ).await;
-        }
         if let Ok(reply) = &result {
             usage.reason = reply["stopReason"].as_str().map(str::to_owned);
             usage.tokens = crate::notifier::progress::prompt_reported_tokens(&reply["usage"]);
@@ -2123,6 +2122,75 @@ impl SessionDriver {
             for update in display_language.finish() {
                 compacted |= self.record_prompt_update(update, handoff, &mut reply_chunk).await?;
             }
+        }
+        if let Some((original_result, original_usage, originals)) = completed_turn.take() {
+            let stop = result.as_ref().ok().and_then(|reply| reply["stopReason"].as_str());
+            let replacement = display_language.take_restatement(stop, tripped);
+            usage.failed = replacement.is_none();
+            usage = original_usage; // Drop accounts for the separate correction call.
+            for update in replacement.unwrap_or(originals) {
+                compacted |= self.record_prompt_update(update, handoff, &mut reply_chunk).await?;
+            }
+            tripped = false;
+            break original_result;
+        }
+        if tripped {
+            break result;
+        }
+        let mut originals = Vec::new();
+        let ended = result.as_ref().is_ok_and(|reply| reply["stopReason"] == "end_turn");
+        if let (Some(language), true) = (language, ended) {
+            if let Some((text, held)) = display_language.begin_correction() {
+                if self.request_language_correction(language, text.len()).await? {
+                    // The first prompt is settled; the correction prompt gets its own usage record.
+                    let (task, attempt, session) =
+                        (usage.task.clone(), usage.attempt.clone(), usage.session.clone());
+                    usage.failed = false;
+                    let correction_usage = PromptUsage {
+                        executor: &self.executor,
+                        runtime: tokio::runtime::Handle::current(),
+                        session,
+                        task,
+                        attempt,
+                        call: std::sync::OnceLock::new(),
+                        reason: None,
+                        tokens: None,
+                        failed: true,
+                    };
+                    let correction = crate::native_instructions::chat_language_correction(language, &text);
+                    round = vec![json!({"type":"text","text":correction})];
+                    completed_turn = Some((result, std::mem::replace(&mut usage, correction_usage), held));
+                    watch = degenerate::Watch::default();
+                    self.policy.turn_guard.begin_turn();
+                    continue;
+                }
+                originals = held;
+            }
+        }
+        // No correction is possible (the turn did not end normally or its channel is
+        // no longer live): show the withheld prose unchanged.
+        originals.extend(display_language.release());
+        for update in originals {
+            compacted |= self.record_prompt_update(update, handoff, &mut reply_chunk).await?;
+        }
+        break result;
+        };
+        if let (Some(category), Some(started)) = (timing_category, dispatched_at.get()) {
+            let elapsed = started.elapsed();
+            if worker && usage.call.get().is_some_and(|(_, sequence)| *sequence == 1) {
+                crate::native_timing::record(
+                    &self.executor, &usage.task, Scope::Channel(self.credential.channel_id.clone()),
+                    Category::HandoffPreparation, Outcome::Returned, started.duration_since(prepared_from),
+                ).await;
+            }
+            crate::native_timing::record(
+                &self.executor,
+                &usage.task,
+                Scope::Channel(self.credential.channel_id.clone()),
+                category,
+                crate::native_timing::outcome(&result),
+                elapsed,
+            ).await;
         }
         // A degenerate turn is never settled as an ordinary reply, whether the engine
         // answered the cancel or the grace ran out; the caller retries it once in a
@@ -2304,7 +2372,6 @@ impl SessionDriver {
         if let Some(handoff) = handoff.filter(|_| reply_chunk.is_none()) {
             let update = &params["update"];
             if update["sessionUpdate"] == "agent_message_chunk" && update["content"]["type"] == "text"
-                && update["_meta"]["cortexLanguageDiagnostic"] != true
                 && update["content"]["text"].as_str().is_some_and(|text| !text.trim().is_empty())
             {
                 *reply_chunk = crate::native_activity::record_steering_reply(
@@ -2564,6 +2631,20 @@ impl SessionDriver {
     /// an unreadable store is not taken as a revocation. Checked on the writer lane,
     /// which is serialized with the revoking transaction and is the lane the turn's own
     /// activity records already wait on.
+    /// Record the turn's single chat-language correction request when this coordinator
+    /// channel is still live (not revoked, stopped or superseded). Only sizes are kept,
+    /// never the withheld text.
+    async fn request_language_correction(&self, language: &'static str, withheld: usize) -> CoreResult<bool> {
+        let c = self.credential.clone();
+        receive(self.executor.write(move |db| {
+            let Ok(identity) = channels::authenticate(db, &c.channel_id, c.secret(), true) else {
+                return Ok(false);
+            };
+            lifecycle::event_tx(db, &identity.task, "NATIVE_CHAT_LANGUAGE_CORRECTION",
+                json!({"channel_id":c.channel_id,"language":language,"withheld_bytes":withheld}))?;
+            Ok(true)
+        })?).await
+    }
     async fn authority_revoked(&self) -> bool {
         let channel = self.credential.channel_id.clone();
         let Ok(reply) = self.executor.write(move |db| {
@@ -4365,15 +4446,10 @@ impl CorePolicy {
                             if crate::native_documents::read_only(&name) {
                                 crate::native_documents::execute_read(store, &c, &i, &name, &arguments, batched)
                             } else {
-                                if let Some((language, field)) = store.read(|db|
-                                    crate::native_publication_language::live_mismatch(db, &i, &c.channel_id, &name, &arguments))? {
-                                    return Ok(crate::native_publication_language::reply(language, &field));
-                                }
                                 match crate::native_documents::execute(store, &c, &i, &name, &arguments) {
                                     Err(CoreError::Refused("publication_language_mismatch")) => {
-                                        let language = store.read(|db|
-                                            crate::native_publication_language::authored_language(db, &i))?;
-                                        Ok(crate::native_publication_language::reply(language, "report"))
+                                        use crate::native_publication_language::{REPORT_LANGUAGE, reply};
+                                        Ok(reply(REPORT_LANGUAGE, "report"))
                                     }
                                     result => result,
                                 }
@@ -4956,10 +5032,17 @@ fn gap_reply(
 pub(super) mod display_language {
     use serde_json::{json, Value};
 
+    use crate::native_publication_language::{mismatch_from, quotation_after};
+
     /// Bound the unclassified tail. Ordinary narration flushes at sentence, line,
-    /// message and tool boundaries. A worker's English narration is visible on its
-    /// own activity surface; the coordinator uses the owner-selected language.
+    /// message and tool boundaries; a line inside an open inline quotation waits for
+    /// the quotation to close, up to this bound. A worker's English narration is
+    /// visible on its own activity surface; the coordinator uses the owner-selected
+    /// language.
     const MAX_TAIL: usize = 4096;
+    /// Bound the coordinator prose withheld for one correction request. Mismatched
+    /// prose beyond it is shown unchanged instead of being held.
+    pub(crate) const MAX_HELD: usize = 8192;
 
     pub(crate) struct Stream {
         language: &'static str,
@@ -4968,16 +5051,66 @@ pub(super) mod display_language {
         chunks: Vec<usize>,
         at_line_start: bool,
         fence: Option<(u8, usize)>,
-        ticks: bool,
-        diagnostic: bool,
+        /// The closing delimiter of an inline quotation still open across segments.
+        quote: Option<String>,
+        /// The owner's coordinator chat: mismatched prose is withheld for one
+        /// correction instead of being dropped, and is never lost.
+        coordinator: bool,
+        held: Vec<Value>,
+        held_bytes: usize,
+        correcting: bool,
+        /// Stage correction text until end_turn; never publish a partial reply or prompt echo.
+        replacement: Option<Vec<Value>>,
+        line_has_text: bool,
     }
 
     impl Stream {
+        /// Worker narration: prose that is not English is not shown.
         pub(crate) fn new(language: &'static str) -> Self {
             Self {
                 language, identity: None, pending: String::new(), chunks: Vec::new(),
-                at_line_start: true, fence: None, ticks: false, diagnostic: false,
+                at_line_start: true, fence: None, quote: None, coordinator: false,
+                held: Vec::new(), held_bytes: 0, correcting: false, replacement: None, line_has_text: false,
             }
+        }
+
+        /// The owner's coordinator chat in the selected language: mismatched prose is
+        /// withheld for one correction request (see [`Stream::begin_correction`]).
+        pub(crate) fn coordinator(language: &'static str) -> Self {
+            Self { coordinator: true, ..Self::new(language) }
+        }
+
+        /// Start the turn's single correction: take the withheld prose and its
+        /// original updates. Stage the reply separately until its stop reason is known.
+        pub(crate) fn begin_correction(&mut self) -> Option<(String, Vec<Value>)> {
+            if self.correcting || self.held.is_empty() {
+                return None;
+            }
+            self.correcting = true;
+            self.replacement = Some(Vec::new());
+            self.held_bytes = 0;
+            let held = std::mem::take(&mut self.held);
+            let text = held.iter()
+                .filter_map(|v| v["update"]["content"]["text"].as_str()).collect();
+            Some((text, held))
+        }
+
+        /// The withheld prose unchanged, when no correction can be requested.
+        pub(crate) fn release(&mut self) -> Vec<Value> {
+            self.correcting = true;
+            self.held_bytes = 0;
+            std::mem::take(&mut self.held)
+        }
+
+        pub(crate) fn take_restatement(&mut self, stop: Option<&str>, tripped: bool) -> Option<Vec<Value>> {
+            let updates = self.replacement.take()?;
+            if stop != Some("end_turn") || tripped {
+                return None;
+            }
+            let text: String = updates.iter().filter_map(|v| v["update"]["content"]["text"].as_str()).collect();
+            let marker = crate::native_instructions::CHAT_LANGUAGE_CORRECTION;
+            (!text.trim().is_empty() && !text.contains(marker) && !marker.starts_with(text.trim()))
+                .then_some(updates)
         }
 
         pub(crate) fn push(&mut self, params: Value) -> Vec<Value> {
@@ -5001,18 +5134,29 @@ pub(super) mod display_language {
                 visible.extend(self.finish());
                 self.identity = Some(identity);
             }
+            if self.correcting {
+                if text.len() > MAX_HELD - self.held_bytes {
+                    self.replacement = None;
+                } else if self.replacement.is_some() && !text.is_empty() {
+                    let message = self.message(text.to_owned());
+                    self.held_bytes += text.len();
+                    self.replacement.as_mut().unwrap().push(message);
+                }
+                return visible;
+            }
             let mut chunk = 0;
             for character in text.chars() {
-                let sentence = character.is_whitespace() && !self.ticks
-                    && self.pending.ends_with(['.', '?', '!']);
+                let sentence = character.is_whitespace()
+                    && self.pending.ends_with(['.', '?', '!'])
+                    && !self.pending.trim_start().starts_with('>')
+                    && quotation_after(&self.pending, self.quote.clone(), self.line_has_text).is_none();
                 self.pending.push(character);
                 chunk += character.len_utf8();
-                if character == '`' {
-                    self.ticks = !self.ticks;
-                }
-                if character == '\n' || self.pending.len() >= MAX_TAIL
-                    || (sentence && self.fence.is_none() && self.fence_marker().is_none())
-                {
+                let code = self.fence.is_some() || self.fence_marker().is_some();
+                // A line break inside an open inline quotation does not end the segment.
+                let line = character == '\n'
+                    && (code || quotation_after(&self.pending, self.quote.clone(), self.line_has_text).is_none());
+                if line || self.pending.len() >= MAX_TAIL || (sentence && !code) {
                     self.chunks.push(std::mem::take(&mut chunk));
                     self.flush(character == '\n', &mut visible);
                 }
@@ -5032,7 +5176,8 @@ pub(super) mod display_language {
             self.identity = None;
             self.at_line_start = true;
             self.fence = None;
-            self.ticks = false;
+            self.quote = None;
+            self.line_has_text = false;
             visible
         }
 
@@ -5066,37 +5211,43 @@ pub(super) mod display_language {
                 }
             }
             self.at_line_start = newline;
-            if newline {
-                self.ticks = false;
+            let mismatch = if code {
+                self.quote = None;
+                false
+            } else {
+                let mut open = self.quote.take();
+                let mismatch = mismatch_from(self.language, &self.pending, &mut open, self.line_has_text);
+                self.quote = open;
+                mismatch
+            };
+            self.line_has_text = match self.pending.rsplit_once('\n') {
+                Some((_, tail)) => !tail.trim().is_empty(),
+                None => self.line_has_text || !self.pending.trim().is_empty(),
+            };
+            let mut offset = 0;
+            let mut segment = Vec::with_capacity(self.chunks.len());
+            for &length in &self.chunks {
+                segment.push(self.message(self.pending[offset..offset + length].to_owned()));
+                offset += length;
             }
-            if code || !crate::native_publication_language::obvious_mismatch(self.language, &self.pending) {
-                let mut offset = 0;
-                for &length in &self.chunks {
-                    visible.push(self.message(self.pending[offset..offset + length].to_owned(), false));
-                    offset += length;
-                }
-            } else if !self.diagnostic {
-                let note = if self.language == "ru" {
-                    "\n[Часть сообщения скрыта: ответ был дан на другом языке.]\n"
-                } else {
-                    "\n[Part of the message was withheld because it was written in a different language.]\n"
-                };
-                visible.push(self.message(note.to_owned(), true));
-                self.diagnostic = true;
+            let shown = !mismatch || self.correcting
+                || (self.coordinator && self.held_bytes + self.pending.len() > MAX_HELD);
+            if shown {
+                visible.extend(segment);
+            } else if self.coordinator {
+                self.held_bytes += self.pending.len();
+                self.held.extend(segment);
             }
             self.pending.clear();
             self.chunks.clear();
         }
 
-        fn message(&self, text: String, diagnostic: bool) -> Value {
+        fn message(&self, text: String) -> Value {
             let (session, id) = self.identity.as_ref().expect("pending text has an identity");
             let mut update = json!({"sessionUpdate":"agent_message_chunk",
                 "content":{"type":"text","text":text}});
             if !id.is_null() {
                 update["messageId"] = id.clone();
-            }
-            if diagnostic {
-                update["_meta"] = json!({"cortexLanguageDiagnostic":true});
             }
             json!({"sessionId":session,"update":update})
         }
@@ -5106,6 +5257,196 @@ pub(super) mod display_language {
     mod tests {
         use super::*;
 
+        fn shown(updates: &[Value]) -> String {
+            updates.iter().filter_map(|v| v["update"]["content"]["text"].as_str()).collect()
+        }
+
+        #[test]
+        fn worker_narration_in_another_language_is_not_shown() {
+            let mut stream = Stream::new("en");
+            assert!(stream.push(chunk("one", "Проверьте отчёт и выберите вариант.")).is_empty());
+            assert!(stream.finish().is_empty());
+            assert!(stream.begin_correction().is_none());
+            assert!(stream.release().is_empty());
+        }
+
+        #[test]
+        fn mismatched_coordinator_prose_is_withheld_for_one_correction_and_the_restatement_is_shown() {
+            for (language, text, restated) in [
+                ("ru", "Please review the report.", "Проверьте, пожалуйста, отчёт."),
+                ("en", "Проверьте отчёт и выберите вариант.", "Please review the report and choose an option."),
+            ] {
+                let mut stream = Stream::coordinator(language);
+                assert!(stream.push(chunk("one", text)).is_empty());
+                let tool = json!({"sessionId":"wire","update":{"sessionUpdate":"tool_call"}});
+                assert_eq!(stream.push(tool.clone()), vec![tool]);
+                assert!(stream.push(chunk("two", text)).is_empty());
+                assert!(stream.finish().is_empty());
+                // One correction request carries the withheld prose, exactly as written.
+                let (withheld, originals) = stream.begin_correction().unwrap();
+                assert_eq!(withheld, format!("{text}{text}"));
+                assert_eq!(shown(&originals), withheld);
+                assert!(originals.iter().all(|v| v["update"]["messageId"].is_string()));
+                let prompt = crate::native_instructions::chat_language_correction(language, &withheld);
+                assert!(prompt.starts_with(crate::native_instructions::CHAT_LANGUAGE_CORRECTION));
+                assert!(prompt.ends_with(&withheld));
+                // The restatement reaches the feed; no internal notice is ever shown.
+                assert!(updates_not_visible_until_completed(&mut stream, restated));
+                let updates = stream.take_restatement(Some("end_turn"), false).unwrap();
+                assert_eq!(shown(&updates), restated);
+                for notice in ["Часть сообщения скрыта", "Part of the message was withheld", "correction"] {
+                    assert!(!shown(&updates).contains(notice));
+                }
+                // Bounded: no second correction in the same turn.
+                assert!(stream.begin_correction().is_none());
+            }
+        }
+
+        #[test]
+        fn a_restatement_that_still_mismatches_is_shown_unchanged_without_another_correction() {
+            let mut stream = Stream::coordinator("ru");
+            assert!(stream.push(chunk("one", "Please review the report.")).is_empty());
+            stream.finish();
+            assert!(stream.begin_correction().is_some());
+            assert!(updates_not_visible_until_completed(&mut stream, "Please review the attached report."));
+            let updates = stream.take_restatement(Some("end_turn"), false).unwrap();
+            assert_eq!(shown(&updates), "Please review the attached report.");
+            assert!(stream.begin_correction().is_none());
+        }
+
+        fn updates_not_visible_until_completed(stream: &mut Stream, text: &str) -> bool {
+            stream.push(chunk("correction", text)).is_empty() && stream.finish().is_empty()
+        }
+
+        #[test]
+        fn failed_display_corrections_keep_the_original() {
+            let original = "Please review the report.";
+            let echo = crate::native_instructions::chat_language_correction("ru", original);
+            let oversized = "x".repeat(MAX_HELD);
+            for (stop, tripped, parts) in [
+                (Some("refusal"), false, vec!["Я не могу."]),
+                (Some("max_tokens"), false, vec!["Проверьте"]),
+                (None, false, vec!["Отчёт"]),
+                (Some("end_turn"), true, vec!["Повтор"]),
+                (Some("end_turn"), false, vec![&echo[..8], &echo[8..]]),
+                (Some("end_turn"), false, vec![" "]),
+                (Some("end_turn"), false, vec![oversized.as_str(), "x"]),
+            ] {
+                let mut stream = Stream::coordinator("ru");
+                stream.push(chunk("one", original));
+                stream.finish();
+                let (_, held) = stream.begin_correction().unwrap();
+                for part in parts {
+                    assert!(stream.push(chunk("two", part)).is_empty());
+                }
+                assert!(stream.finish().is_empty());
+                assert_eq!(shown(&stream.take_restatement(stop, tripped).unwrap_or(held)), original);
+                assert!(stream.begin_correction().is_none());
+            }
+        }
+
+        #[test]
+        fn withheld_prose_is_released_unchanged_when_no_correction_can_be_requested() {
+            let mut stream = Stream::coordinator("ru");
+            let mut updates = stream.push(chunk("one", "Готово. Please review the report. "));
+            updates.extend(stream.push(chunk("one", "Отчёт готов.")));
+            updates.extend(stream.finish());
+            assert_eq!(shown(&updates), "Готово. Отчёт готов.");
+            let released = stream.release();
+            assert_eq!(shown(&released), "Please review the report. ");
+            assert!(released.iter().all(|v| v["update"]["messageId"] == "one"));
+            assert!(stream.begin_correction().is_none());
+            assert!(stream.release().is_empty());
+        }
+
+        #[test]
+        fn withheld_prose_is_bounded_and_the_excess_is_shown() {
+            let mut stream = Stream::coordinator("ru");
+            let sentence = "Please review the report and choose the route before we continue.\n";
+            let mut updates = Vec::new();
+            let count = MAX_HELD / sentence.len() + 3;
+            for _ in 0..count {
+                updates.extend(stream.push(chunk("one", sentence)));
+            }
+            updates.extend(stream.finish());
+            let (withheld, _) = stream.begin_correction().unwrap();
+            assert!(withheld.len() <= MAX_HELD);
+            assert_eq!(withheld.len() + shown(&updates).len(), sentence.len() * count);
+            assert!(!shown(&updates).is_empty());
+        }
+
+        #[test]
+        fn multiline_inline_quotations_stay_evidence_across_chunks_lines_and_bounded_flushes() {
+            for (language, parts, prose) in [
+                ("ru", vec!["Цитата: «The tests passed and the rep", "ort\nis ready for you", " to review.»\n", "Готово."], "Please review the report."),
+                ("ru", vec!["Цитата: “The tests passed.\n", "The report ", "is ready for you to review.” Готово.\n"], "Please review the report."),
+                ("en", vec!["Quote: «Проверка завершена, и отчёт\n", "готов для вашей ", "проверки.» Done.\n"], "Проверьте отчёт и выберите вариант."),
+            ] {
+                let mut stream = Stream::coordinator(language);
+                let mut updates = Vec::new();
+                for part in &parts {
+                    updates.extend(stream.push(chunk("one", part)));
+                }
+                // Prose after the quotation is still checked.
+                updates.extend(stream.push(chunk("one", &format!("\n{prose}"))));
+                updates.extend(stream.finish());
+                assert_eq!(shown(&updates), format!("{}\n", parts.concat()), "{language}");
+                let (withheld, _) = stream.begin_correction().unwrap();
+                assert_eq!(withheld, prose);
+            }
+            // A quotation longer than the tail bound is flushed in bounded segments
+            // and every segment stays quoted evidence.
+            let mut stream = Stream::coordinator("ru");
+            let line = "The tests passed and the report is ready for you to review.\n";
+            let mut text = String::from("Цитата: «");
+            while text.len() < MAX_TAIL * 2 {
+                text.push_str(line);
+            }
+            text.push_str("» Готово.");
+            let mut updates = Vec::new();
+            for piece in text.as_bytes().chunks(997) {
+                updates.extend(stream.push(chunk("one", std::str::from_utf8(piece).unwrap())));
+            }
+            updates.extend(stream.finish());
+            assert_eq!(shown(&updates), text);
+            assert!(stream.begin_correction().is_none());
+        }
+
+        #[test]
+        fn quotation_newline_at_tail_boundary() {
+            for width in [MAX_TAIL - 1, MAX_TAIL, MAX_TAIL + 1] {
+                let first = format!("«{}", "x".repeat(width - "«".len()));
+                for (separator, quoted) in [("\n", true), ("\n \n", false)] {
+                    let mut stream = Stream::coordinator("ru");
+                    let text = format!("{first}{separator}Please review the report.»");
+                    let mut visible = stream.push(chunk("one", &text));
+                    visible.extend(stream.finish());
+                    assert_eq!(shown(&visible) == text, quoted, "{width}");
+                    assert_eq!(stream.begin_correction().is_none(), quoted);
+                }
+            }
+        }
+
+        #[test]
+        fn mixed_chat_preserves_exact_quoted_evidence_across_chunks() {
+            let mut stream = Stream::coordinator("ru");
+            let parts = [
+                "Задача в колонке Done. ",
+                "Цитата: «The tests passed. ",
+                "The report is ready.»\n",
+                "> The tests passed. The report is ready.\n",
+                "Итог готов. The report is ready and can be downloaded.",
+            ];
+            let mut updates = Vec::new();
+            for part in parts {
+                updates.extend(stream.push(chunk("one", part)));
+            }
+            updates.extend(stream.finish());
+            assert_eq!(shown(&updates), format!("{}Итог готов. ", parts[..4].concat()));
+            let (withheld, _) = stream.begin_correction().unwrap();
+            assert_eq!(withheld, "The report is ready and can be downloaded.");
+        }
+
         fn chunk(id: &str, text: &str) -> Value {
             json!({"sessionId":"wire","update":{"sessionUpdate":"agent_message_chunk",
                 "messageId":id,"content":{"type":"text","text":text}}})
@@ -5113,7 +5454,7 @@ pub(super) mod display_language {
 
         #[test]
         fn fenced_examples_remain_visible_and_following_prose_is_checked() {
-            let mut stream = Stream::new("ru");
+            let mut stream = Stream::coordinator("ru");
             let mut updates = Vec::new();
             for text in [
                 "``", "`text\n", "The checks finished and the dashboard is ready.\n",
@@ -5126,10 +5467,12 @@ pub(super) mod display_language {
             let shown: String = updates.iter()
                 .filter_map(|v| v["update"]["content"]["text"].as_str()).collect();
             assert!(shown.contains("```text\nThe checks finished and the dashboard is ready.\n```"), "{shown}");
-            assert!(shown.contains("Часть сообщения скрыта"), "{shown}");
+            assert!(!shown.contains("Часть сообщения скрыта"), "{shown}");
             assert!(!shown.contains("The import"), "{shown}");
             assert!(shown.contains("Готово. `result.json`"), "{shown}");
             assert!(updates.iter().all(|v| v["update"]["messageId"] == "message"));
+            let (withheld, _) = stream.begin_correction().unwrap();
+            assert_eq!(withheld, "The import was scheduled after all the checks finished.\n");
         }
     }
 }

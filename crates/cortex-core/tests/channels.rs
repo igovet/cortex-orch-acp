@@ -22,18 +22,20 @@ fn external_calls_reserve_once_replay_exactly_and_fail_closed() {
         .write(|db| issue_tx(db, "t", &owner, Principal::Coordinator))
         .unwrap();
     let digest = "a".repeat(64);
+    let arguments = "c".repeat(64);
+    let digests = (digest.as_str(), Some(arguments.as_str()));
     assert!(s
-        .write(|db| external::reserve_tx(db, &c, "fixture", &json!(1), &digest, "lookup", true))
+        .write(|db| external::reserve_tx(db, &c, "fixture", &json!(1), digests, "lookup", true))
         .is_err());
     s.write(|db| bind_session_tx(db, &c, "session")).unwrap();
     assert!(matches!(
-        s.write(|db| external::reserve_tx(db, &c, "fixture", &json!(1), &digest, "lookup", true))
+        s.write(|db| external::reserve_tx(db, &c, "fixture", &json!(1), digests, "lookup", true))
             .unwrap(),
         Reservation::Dispatch
     ));
     // A pending call is unknown, never sent again.
     assert!(matches!(
-        s.write(|db| external::reserve_tx(db, &c, "fixture", &json!(1), &digest, "lookup", true))
+        s.write(|db| external::reserve_tx(db, &c, "fixture", &json!(1), digests, "lookup", true))
             .unwrap(),
         Reservation::Unknown
     ));
@@ -43,7 +45,7 @@ fn external_calls_reserve_once_replay_exactly_and_fail_closed() {
             &c,
             "fixture",
             &json!(1),
-            &"b".repeat(64),
+            (&"b".repeat(64), Some(&arguments)),
             "lookup",
             true
         ))
@@ -58,26 +60,46 @@ fn external_calls_reserve_once_replay_exactly_and_fail_closed() {
         ))
         .is_err());
     let reply = json!({"jsonrpc":"2.0","id":1,"result":{"fixture":true}});
+    let other = TaskMachine::new(&s).create("other", "other goal", "owner").unwrap();
+    let wrong_channel = s.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='other'", [])?;
+        let wrong_channel = issue_tx(db, "other", &other, Principal::Coordinator)?;
+        bind_session_tx(db, &wrong_channel, "other-session")?;
+        Ok(wrong_channel)
+    }).unwrap();
+    assert_eq!(s.write(|db| external::complete_tx(db, &wrong_channel, "fixture", &json!(1), &reply))
+        .unwrap_err().code(), "external_mcp_reservation_missing");
     s.write(|db| external::complete_tx(db, &c, "fixture", &json!(1), &reply))
         .unwrap();
     match s
-        .write(|db| external::reserve_tx(db, &c, "fixture", &json!(1), &digest, "lookup", true))
+        .write(|db| external::reserve_tx(db, &c, "fixture", &json!(1), digests, "lookup", true))
         .unwrap()
     {
         Reservation::Replay(saved) => assert_eq!(saved, reply),
         _ => panic!("missing replay"),
     }
+    s.read(|db| {
+        let (params, input): (String, String) = db.query_row(
+            "SELECT digest,json_extract(result_json,'$.arguments_digest_v1') FROM runtime_requests
+             WHERE task_id='t' AND operation='external_call'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(params, digest);
+        assert_eq!(input, arguments);
+        Ok(())
+    }).unwrap();
     // String and numeric IDs and different servers cannot alias.
     for (server, id) in [("fixture", json!("1")), ("other", json!(1))] {
         assert!(matches!(
-            s.write(|db| external::reserve_tx(db, &c, server, &id, &digest, "lookup", true))
+            s.write(|db| external::reserve_tx(db, &c, server, &id, digests, "lookup", true))
                 .unwrap(),
             Reservation::Dispatch
         ));
     }
     s.write(|db| revoke_tx(db, &c.channel_id)).unwrap();
     assert!(s
-        .write(|db| external::reserve_tx(db, &c, "fixture", &json!(1), &digest, "lookup", true))
+        .write(|db| external::reserve_tx(db, &c, "fixture", &json!(1), digests, "lookup", true))
         .is_err());
     assert!(s
         .write(|db| external::complete_tx(db, &c, "other", &json!(1), &reply))

@@ -23,12 +23,13 @@ pub fn reserve_tx(
     c: &Credential,
     server: &str,
     id: &Value,
-    digest: &str,
+    digests: (&str, Option<&str>),
     tool: &str,
     read_only: bool,
 ) -> CoreResult<Reservation> {
     let i = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
     let key = key(server, id)?;
+    let (digest, arguments_digest) = digests;
     let old: Option<(String,String,String)> = db.query_row(
         "SELECT operation,digest,result_json FROM runtime_requests WHERE task_id=? AND actor=? AND request_key=?",
         (&i.task,&c.channel_id,&key),|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
@@ -43,7 +44,8 @@ pub fn reserve_tx(
             Reservation::Unknown
         });
     }
-    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) || tool.is_empty() {
+    let sha256 = |digest: &str| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit());
+    if !sha256(digest) || arguments_digest.is_some_and(|digest| !sha256(digest)) || tool.is_empty() {
         return Err(CoreError::Refused("external_mcp_identity_invalid"));
     }
     db.execute(
@@ -54,14 +56,15 @@ pub fn reserve_tx(
             &c.channel_id,
             "external_call",
             digest,
-            json!({"complete":false,"read_only":read_only}).to_string(),
+            json!({"complete":false,"read_only":read_only,"arguments_digest_v1":arguments_digest}).to_string(),
         ),
     )?;
     event_tx(
         db,
         &i.task,
         "EXTERNAL_TOOL_AUTHORIZED",
-        json!({"channel_id":c.channel_id,"server":server,"tool":tool,"request_id":id,"digest":digest}),
+        json!({"channel_id":c.channel_id,"server":server,"tool":tool,"request_id":id,"digest":digest,
+            "arguments_digest_v1":arguments_digest}),
     )?;
     Ok(Reservation::Dispatch)
 }
@@ -93,7 +96,7 @@ pub fn complete_tx(
     db.execute(
         "UPDATE runtime_requests SET result_json=? WHERE task_id=? AND actor=? AND request_key=?",
         (
-            json!({"complete":true,"receipt":reply}).to_string(),
+            json!({"complete":true,"receipt":reply,"arguments_digest_v1":saved["arguments_digest_v1"]}).to_string(),
             &i.task,
             &c.channel_id,
             &key,

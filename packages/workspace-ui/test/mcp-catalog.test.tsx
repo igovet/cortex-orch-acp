@@ -320,46 +320,20 @@ describe("MCP catalog", () => {
     expect(text()).toContain("nothing was installed");
   });
 
-  it.each(["docker.io/example/time:1.0.0", `docker.io/example/time@sha256:${"e".repeat(64)}`])("requires explicit Docker consent through the real port: %s", async identifier => {
-    const docker = plan({ package: { registryType: "oci", identifier, version: null }, entry: { command: "docker", args: ["run", "-i", "--rm", identifier], env: {} },
-      environment: {}, arguments: [], missingInputs: { environment: [], arguments: [] }, requiredExecutables: ["docker"], cacheEnv: null, isolationChoices: ["none"], requiresNone: true });
+  it.each(["oci", "docker"])("direct Catalog navigation shows a stale %s-only card without a wizard", async registryType => {
     const mk = market();
-    const transport = scriptedTransport({
-      "service.capabilities": () => ({ methods: ["machine.call"], machine: true }),
-      "projects.list": () => [],
-      "capabilities.get": () => capabilitiesWire(["capabilities.get", "project.snapshot"]),
-      "machine.call": message => {
-        const { op } = message as { op: string };
-        if (op === "config.read") return { ok: true, result: { machineName: "Desk", config: { active: null, unavailable: null, projects: {}, revisions: { mcp_servers: 0 }, surfaces: { mcp_servers: [] } }, connections: [], tokens: { mcp_servers: "absent" } } };
-        if (op.endsWith(".card")) return { ok: true, result: timeCard(docker) };
-        if (op.endsWith(".probe")) return { ok: true, result: probed };
-        if (op.endsWith(".install")) return { ok: true, result: { name: "time", revision: `sha256:${"c".repeat(64)}`, changed: true } };
-        throw Error("Unexpected operation");
-      },
-    });
-    const real = createRealPort({ transport: transport.transport, actorId: "local-peer", registry: true, localCode: true });
-    await real.query("capabilities.get", {});
-    const [observed] = await real.query("machine.facts", {});
-    Object.assign(mk.port, { card: real.marketplace!.card, probe: real.marketplace!.probe, install: real.marketplace!.install });
-    const calls = (suffix: string) => transport.calls.filter(c => c.operation === "machine.call")
-      .map(c => c.message as { op: string; params: { draft: ProbeDraft } }).filter(c => c.op.endsWith(suffix));
-    await wizard(mk, world(w => Object.assign(w.machines[0].config, observed.patch.config)));
-    expect(button("In the sandbox")?.getAttribute("data-why")).toBe("Docker servers run only without the sandbox");
-    expect(why("Probe")).toBe("Confirm running without the sandbox first");
-    await press("Probe");
-    expect(calls(".probe")).toEqual([]);
-    expect(text()).toContain(docker.package.identifier);
-    expect(text()).not.toContain("null");
-    await tick("Run without the sandbox");
-    await press("Probe");
-    expect(calls(".probe")[0].params.draft).toMatchObject({ package: docker.package, isolation: "none", noneConfirmed: true, environment: {}, arguments: {} });
-    // Taking the consent back drops the probe.
-    await tick("Run without the sandbox");
-    expect(document.querySelector("[data-grants]")).toBeNull();
-    await tick("Run without the sandbox"); await press("Probe");
-    await tick("Allow plain"); await tick("Confirm the allowed tools"); await tick("Confirm the read-only tools");
-    await press("Install");
-    expect(calls(".install").map(c => c.params)).toEqual([{ draft: calls(".probe")[1].params.draft, probeId: PROOF, expectedRevision: "absent", allowedTools: ["plain"], readOnlyTools: [], allowedToolsConfirmed: true, readOnlyToolsConfirmed: true }]);
+    const stale = plan({ package: { registryType, identifier: "example/time:1.0.0", version: null },
+      entry: { command: "docker", args: [], env: {} } });
+    mk.answers.search = () => ({ ok: true, value: { cards: [timeCard()], nextCursor: null } });
+    mk.answers.card = () => ({ ok: true, value: timeCard(stale) });
+    await open(mk, world(), CATALOG);
+    await search("time");
+    await press("Open Time");
+    expect(text()).toContain("None of its packages can be installed here.");
+    expect(text()).toContain("Docker (OCI) is not supported here.");
+    for (const action of ["Install package 1", "Probe", "Install"]) expect(button(action)).toBeUndefined();
+    expect(mk.calls.probe).toEqual([]);
+    expect(mk.calls.install).toEqual([]);
   });
 
   it("a contained package needs its own consent before probing without the sandbox", async () => {
@@ -391,6 +365,22 @@ describe("MCP catalog", () => {
     expect(mk.calls.probe[0]).toMatchObject({ serverName: "my-time", arguments: { "0": "/data" } });
   });
 
+  it("asks for one read-only directory for a repeated argument and probes it only in the sandbox", async () => {
+    const mk = market();
+    mk.answers.card = () => ({ ok: true, value: timeCard(plan({ environment: {}, missingInputs: { environment: [], arguments: [0] }, isolationChoices: ["contained"],
+      arguments: [{ index: 0, name: null, required: true, format: "filepath", value: null, repeated: true }] })) });
+    await wizard(mk);
+    expect(text()).toContain("one existing directory by absolute path, readable but not writable by the server");
+    expect(why("Without the sandbox")).toBe("This package runs only in the sandbox");
+    expect(why("Probe")).toBe("Enter Argument 1.");
+    await type("Argument Argument 1", "fixture");
+    expect(text()).toContain("Enter an absolute path");
+    await type("Argument Argument 1", "/srv/fixture");
+    await press("Probe");
+    expect(mk.calls.probe).toHaveLength(1);
+    expect(mk.calls.probe[0]).toMatchObject({ isolation: "contained", noneConfirmed: false, arguments: { "0": "/srv/fixture" } });
+  });
+
   it("rejects a number the service cannot parse and probes once it is decimal", async () => {
     const mk = market();
     mk.answers.card = () => ({ ok: true, value: timeCard(plan({ arguments: [{ index: 0, name: "--count", required: true, format: "number", value: null }] })) });
@@ -405,22 +395,28 @@ describe("MCP catalog", () => {
     expect(mk.calls.probe[0]).toMatchObject({ arguments: { "0": "1.5" } });
   });
 
-  it.each([["--log-level", "warning", "warn", "debug, info, warn, error"], ["--log-format", "yaml", "json", "text, json"]])("shows and enforces the Docker choices of %s", async (flag, bad, good, choices) => {
-    const identifier = "docker.io/example/time:1.0.0";
-    const docker = plan({ package: { registryType: "oci", identifier, version: null }, entry: { command: "docker", args: ["run", "-i", "--rm", identifier], env: {} },
-      environment: {}, arguments: [{ index: 0, name: flag, required: false, format: "string", value: null }], missingInputs: { environment: [], arguments: [] }, requiredExecutables: ["docker"], cacheEnv: null, isolationChoices: ["none"], requiresNone: true });
-    const mk = market();
-    mk.answers.card = () => ({ ok: true, value: timeCard(docker) });
-    await wizard(mk);
-    await tick("Run without the sandbox");
-    expect(text()).toContain(`one of ${choices}`);
-    await type(`Argument ${flag}`, bad);
-    expect(text()).toContain(`Use one of: ${choices}.`);
+  it("after a stale Time selection, rereads the card and offers only the npm Filesystem variant", async () => {
+    const { mk } = await wizard();
+    mk.answers.probe = () => ({ ok: false, code: "mcp_marketplace_plan_changed", message: "" });
+    await type("Value of EXAMPLE_TOKEN", "example-not-a-secret");
     await press("Probe");
-    expect(mk.calls.probe).toEqual([]);
-    await type(`Argument ${flag}`, good);
+    expect(mk.calls.probe[0]).toMatchObject({ packageIndex: 0, package: { registryType: "pypi" } });
+    const stale = plan({ package: { registryType: "oci", identifier: "example/time:1.0.0", version: null } });
+    const filesystem = plan({ package: { registryType: "npm", identifier: "@modelcontextprotocol/server-filesystem", version: "2026.1.14" },
+      entry: { command: "npx", args: [], env: {} }, environment: {}, isolationChoices: ["contained"],
+      missingInputs: { environment: [], arguments: [0] }, requiredExecutables: ["npx", "node"], cacheEnv: "npm_config_cache",
+      arguments: [{ index: 0, name: null, required: true, format: "filepath", value: null, repeated: true }] });
+    mk.answers.card = () => ({ ok: true, value: { ...timeCard(), packages: [{ index: 0, plan: stale }, { index: 2, plan: filesystem }] } });
+    mk.answers.probe = () => ({ ok: true, value: probed });
+    await press("Read the card again");
+    expect(button("Install package 1")).toBeUndefined();
+    expect(button("Probe")).toBeUndefined();
+    expect(button("Install")).toBeUndefined();
+    await press("Install package 3");
+    await type("Argument Argument 1", "/srv/fixture");
     await press("Probe");
-    expect(mk.calls.probe[0]).toMatchObject({ arguments: { "0": good } });
+    expect(mk.calls.probe[1]).toMatchObject({ packageIndex: 2, package: filesystem.package, isolation: "contained", arguments: { "0": "/srv/fixture" } });
+    expect(mk.calls.install).toEqual([]);
   });
 
   it("requires both confirmations again when the displayed registry token changes", async () => {

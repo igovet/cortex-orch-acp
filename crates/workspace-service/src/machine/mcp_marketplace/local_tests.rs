@@ -2,7 +2,7 @@ use super::*;
 use crate::{native_mcp::Registry, native_routes::RouteEnvironment};
 use cortex_engine::{
     environment::EngineKind,
-    external::{ExternalCore, Reservation},
+    external::{CallDigests, ExternalCore, Reservation},
     gateway::{Channel, Credentials},
     Error, FutureResult,
 };
@@ -208,7 +208,7 @@ async fn marketplace_install_appends_exactly_one_and_attaches_explicit_role_gran
     f.peer(r#"[{"name":"read","inputSchema":{"type":"object"},"description":"fixture-only-value","annotations":{"destructiveHint":true}},{"name":"write","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]"#);
     let plan = npm();
     let request = draft(&plan);
-    let cache = plan.cache_path(&f.cache).unwrap().unwrap();
+    let cache = plan.cache_path(&f.cache).unwrap();
     let probes = Probes::default();
     let observed = probes
         .observe(
@@ -338,7 +338,7 @@ async fn marketplace_install_appends_exactly_one_and_attaches_explicit_role_gran
                         "fixture-secret-for-broker".into(),
                     )
                 },
-                Arc::new(ObserveOnlyCore(channel.clone())),
+                |_: &Registry| Arc::new(ObserveOnlyCore(channel.clone())) as Arc<dyn ExternalCore>,
                 &mut attached,
                 &mut withheld,
             )
@@ -434,7 +434,7 @@ async fn marketplace_install_appends_exactly_one_and_attaches_explicit_role_gran
                     "fixture-secret-for-broker".into(),
                 )
             },
-            Arc::new(ObserveOnlyCore(channel.clone())),
+            |_: &Registry| Arc::new(ObserveOnlyCore(channel.clone())) as Arc<dyn ExternalCore>,
             &mut attached,
             &mut vec![],
         )
@@ -453,6 +453,632 @@ async fn marketplace_install_appends_exactly_one_and_attaches_explicit_role_gran
     .await
     .unwrap();
     entry.shutdown().await.unwrap();
+}
+
+// Run explicitly with CORTEX_TEST_NPX set to an installed npx (node beside it).
+// Ordinary Rust tests do not require Node, npm or package downloads.
+#[tokio::test]
+#[ignore = "requires an installed npx and its sibling node"]
+async fn marketplace_real_npx_ignores_writable_configuration_at_probe_and_attach() {
+    let f = Fixture::new();
+    let npx = PathBuf::from(std::env::var_os("CORTEX_TEST_NPX").expect("set CORTEX_TEST_NPX"));
+    let node = npx.with_file_name("node");
+    assert!(npx.is_absolute() && npx.is_file() && node.is_file());
+    let quote = |path: &Path| format!("'{}'", path.to_str().unwrap().replace('\'', r"'\''"));
+    let plan = npm();
+    let leaf = plan.cache_path(&f.cache).unwrap();
+    let package = f.base.join("package");
+    crate::local::private_tree(&package).unwrap();
+    crate::local::private_tree(&leaf.join("etc")).unwrap();
+    // Either config would make a successful npx spawn impossible if loaded.
+    fs::write(leaf.join(".npmrc"), "script-shell=/missing-project-shell\n").unwrap();
+    fs::write(leaf.join("etc/npmrc"), "script-shell=/missing-global-shell\n").unwrap();
+    fs::write(
+        package.join("package.json"),
+        r#"{"name":"fixture","version":"1.2.3","bin":{"fixture":"fixture"}}"#,
+    )
+    .unwrap();
+    f.peer(r#"[{"name":"read","inputSchema":{"type":"object"}}]"#);
+    let peer = fs::read_to_string(&f.launcher).unwrap();
+    let peer = peer.strip_prefix("#!/bin/sh\n").unwrap();
+    super::super::write_fixture_program(
+        &package.join("fixture"),
+        &format!("#!/bin/sh\nprintf 'started\\n' >> \"$npm_config_cache/starts\"\n{peer}"),
+    );
+    // Supply a local tarball in place of the public pin for this offline test.
+    // Preserve every launcher setting, and let npm install/link the binary.
+    let tarball = f.base.join("fixture.tgz");
+    assert!(
+        std::process::Command::new("tar")
+            .arg("-czf")
+            .arg(&tarball)
+            .arg("-C")
+            .arg(&f.base)
+            .arg("package")
+            .status()
+            .unwrap()
+            .success()
+    );
+    f.script(&format!(
+        r#"test "$#" = 7 && test "$7" = fixture@1.2.3 || exit 64
+exec {} {} --offline --package={} "$1" "$2" "$3" "$4" "$5" "$6" fixture"#,
+        quote(&node),
+        quote(&npx),
+        quote(&tarball),
+    ));
+
+    let request = draft(&plan);
+    let probes = Probes::default();
+    let locate = |name: &str| f.locate(name);
+    let probe = probes
+        .observe(
+            serde_json::from_value(request.clone()).unwrap(),
+            plan,
+            &f.cache,
+            &locate,
+            f.deadline(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(probe["tools"], json!([{"name":"read","hint":null}]));
+    let starts = leaf.join("starts");
+    assert_eq!(fs::read_to_string(&starts).unwrap(), "started\n");
+    let revision = crate::machine::project_config_save::token(Some(&fs::read(&f.registry).unwrap()));
+    let mut params = install(request, &probe["probeId"], &revision);
+    params["allowedTools"] = json!(["read"]);
+    probes
+        .commit(
+            &f.config,
+            serde_json::from_value(params).unwrap(),
+            &f.cache,
+            &locate,
+            f.deadline(),
+        )
+        .unwrap();
+
+    let env = RouteEnvironment {
+        home: f.base.clone(),
+        config: f.base.join("settings"),
+        state: f.base.join("state"),
+        routing_override: None,
+    };
+    let project = f.base.join("project");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join(".npmrc"), "script-shell=/missing-cwd-shell\n").unwrap();
+    fs::write(f.base.join(".npmrc"), "script-shell=/missing-user-shell\n").unwrap();
+    let channel = Channel {
+        task: "fixture".into(),
+        attempt: "npm-attachment".into(),
+        owner_epoch: 1,
+        principal: "worker".into(),
+        role: "worker".into(),
+        profile: Some("worker-general".into()),
+        stage: Some("execution".into()),
+    };
+    let mut attached = vec![];
+    let mut withheld = vec![];
+    Registry::load(&env)
+        .unwrap()
+        .attach(
+            &channel,
+            EngineKind::Claude,
+            &project,
+            &[],
+            &f.base,
+            &f.launcher,
+            || {
+                Credentials::new(
+                    "ch_000000000001".into(),
+                    project.clone(),
+                    "fixture-secret-for-broker".into(),
+                )
+            },
+            |_: &Registry| Arc::new(ObserveOnlyCore(channel.clone())) as Arc<dyn ExternalCore>,
+            &mut attached,
+            &mut withheld,
+        )
+        .await
+        .unwrap();
+    assert!(withheld.is_empty());
+    assert_eq!(attached.len(), 1);
+    let started = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if fs::read_to_string(&starts).unwrap() == "started\nstarted\n" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let entry = attached.pop().unwrap();
+    let detail = entry.stderr_line();
+    entry.shutdown().await.unwrap();
+    assert!(started.is_ok(), "saved npm launch did not start: {detail:?}");
+}
+
+/// The Official MCP Registry Filesystem 2.4.1 card: one required, repeated,
+/// positional `filepath` (synthetic copy; no network).
+fn filesystem_241() -> Plan {
+    Plan::from_package(&json!({
+        "registryType":"npm","identifier":"@modelcontextprotocol/server-filesystem","version":"2.4.1",
+        "transport":{"type":"stdio"},
+        "packageArguments":[{
+            "description":"A directory the server may read and write. Repeat for each directory to allow.",
+            "isRequired":true,"format":"filepath","type":"positional","isRepeated":true,
+            "valueHint":"allowed_directory"
+        }]
+    }))
+    .unwrap()
+}
+
+fn filesystem_draft(plan: &Plan, fixture: &Path) -> Value {
+    json!({
+        "id":{"name":"io.github.modelcontextprotocol/server-filesystem","version":"2.4.1"},
+        "packageIndex":0,"package":plan.identity(),"planRevision":plan.preview()["planRevision"],
+        "serverName":"files","isolation":"contained","noneConfirmed":false,
+        "environment":{},"arguments":{"0":fixture}
+    })
+}
+
+#[tokio::test]
+async fn marketplace_cold_npm_launch_uses_only_a_data_cache() {
+    let f = Fixture::new();
+    let fixture = f.base.join("fixture");
+    fs::create_dir(&fixture).unwrap();
+    let fixture = fixture.canonicalize().unwrap();
+    let plan = filesystem_241();
+    let leaf = plan.cache_path(&f.cache).unwrap();
+    assert!(!leaf.exists());
+    f.peer(r#"[{"name":"list_directory","inputSchema":{"type":"object"}}]"#);
+    let peer = fs::read_to_string(&f.launcher).unwrap();
+    let peer = peer.strip_prefix("#!/bin/sh\n").unwrap();
+    f.script(&format!(
+        r#"set -eu
+[ "$#" -eq 8 ]
+[ "$1" = --yes ]
+[ "$2" = --prefix=/proc/self ]
+[ "$3" = --userconfig=/dev/null ]
+[ "$4" = --globalconfig=/proc/self/root/dev/null ]
+[ "$5" = --registry=https://registry.npmjs.org ]
+[ "$6" = -- ]
+[ "$7" = @modelcontextprotocol/server-filesystem@2.4.1 ]
+[ "$8" = '{}' ]
+[ "$npm_config_cache" = '{}' ]
+[ -d "$npm_config_cache" ]
+[ -z "$(ls -A -- "$npm_config_cache")" ]
+printf 'package-data\n' > "$npm_config_cache/cold-start"
+{peer}"#,
+        fixture.display(),
+        leaf.display()
+    ));
+    let request = filesystem_draft(&plan, &fixture);
+    let observed = Probes::default()
+        .observe(
+            serde_json::from_value(request).unwrap(),
+            plan,
+            &f.cache,
+            &|name| f.locate(name),
+            f.deadline(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(observed["tools"], json!([{"name":"list_directory","hint":null}]));
+    assert_eq!(fs::read_to_string(leaf.join("cold-start")).unwrap(), "package-data\n");
+}
+
+// Live npm registry qualification, never part of the offline suite. The
+// engine-facing transport below is a local fixture client, not a model.
+#[tokio::test]
+#[ignore = "requires an installed npx and public npm registry access; no model"]
+async fn marketplace_real_npx_cold_filesystem_probe_save_attach_and_read() {
+    let f = Fixture::new();
+    let npx = PathBuf::from(std::env::var_os("CORTEX_TEST_NPX").expect("set CORTEX_TEST_NPX"));
+    let node = npx.with_file_name("node");
+    assert!(npx.is_absolute() && npx.is_file() && node.is_file());
+    let fixture = f.base.join("fixture");
+    fs::create_dir(&fixture).unwrap();
+    let fixture = fixture.canonicalize().unwrap();
+    fs::write(fixture.join("sample.txt"), "disposable sample\n").unwrap();
+
+    let plan = filesystem_241();
+    let leaf = plan.cache_path(&f.cache).unwrap();
+    assert!(!leaf.exists(), "the probe must receive a genuinely cold cache");
+    let request = filesystem_draft(&plan, &fixture);
+    let expected = plan.resolve(
+        "contained",
+        false,
+        &BTreeMap::new(),
+        &BTreeMap::from([(0, fixture.to_str().unwrap().into())]),
+        &f.cache,
+    ).unwrap();
+    let locate = |name: &str| match name {
+        "npx" => Some(npx.clone()),
+        "node" => Some(node.clone()),
+        _ => None,
+    };
+    let before = fs::read(&f.registry).unwrap();
+    let probes = Probes::default();
+    let observed = probes
+        .observe(
+            serde_json::from_value(request.clone()).unwrap(),
+            plan,
+            &f.cache,
+            &locate,
+            Instant::now() + Duration::from_secs(100),
+        )
+        .await
+        .unwrap();
+    assert!(leaf.join("_npx").is_dir());
+    assert!(observed["tools"].as_array().unwrap().iter().any(|t| t["name"] == "list_directory"));
+    assert_eq!(fs::read(&f.registry).unwrap(), before);
+    let revision = crate::machine::project_config_save::token(Some(&before));
+    let mut params = install(request, &observed["probeId"], &revision);
+    params["allowedTools"] = json!(["list_directory"]);
+    params["readOnlyTools"] = json!(["list_directory"]);
+    let saved = probes
+        .commit(
+            &f.config,
+            serde_json::from_value(params).unwrap(),
+            &f.cache,
+            &locate,
+            f.deadline(),
+        )
+        .unwrap();
+    assert_eq!(saved["changed"], true);
+    let stored: Value = serde_json::from_slice(&fs::read(&f.registry).unwrap()).unwrap();
+    let server = &stored["servers"]["files"];
+    assert_eq!(server["command"], json!(npx));
+    assert_eq!(server["args"], expected["args"]);
+    assert_eq!(server["containment"], "contained");
+    assert_eq!(server["env"], json!({"npm_config_cache":leaf}));
+    assert_eq!(server["write_paths"], json!([leaf]));
+    assert_eq!(server["read_paths"], json!([leaf, fixture]));
+    assert_eq!(server["allowed_tools"], json!(["list_directory"]));
+    assert_eq!(server["read_only_tools"], json!(["list_directory"]));
+
+    let project = f.base.join("project");
+    fs::create_dir(&project).unwrap();
+    let env = RouteEnvironment {
+        home: f.base.clone(),
+        config: f.base.join("settings"),
+        state: f.base.join("state"),
+        routing_override: None,
+    };
+    let channel = Channel {
+        task: "fixture".into(),
+        attempt: "cold-npm-attachment".into(),
+        owner_epoch: 1,
+        principal: "worker".into(),
+        role: "worker".into(),
+        profile: Some("worker-general".into()),
+        stage: Some("execution".into()),
+    };
+    // The test client connects to the broker directly; the relay command is
+    // validated by the broker but never executed.
+    let unused_relay = Path::new("/bin/false");
+    let core = Arc::new(FixtureReadCore(channel.clone(), Default::default()));
+    let mut attached = vec![];
+    let mut withheld = vec![];
+    Registry::load(&env)
+        .unwrap()
+        .attach(
+            &channel,
+            EngineKind::Claude,
+            &project,
+            &[],
+            &f.base,
+            unused_relay,
+            || {
+                Credentials::new(
+                    "ch_000000000001".into(),
+                    project.clone(),
+                    "fixture-secret-for-broker".into(),
+                )
+            },
+            |_: &Registry| core.clone(),
+            &mut attached,
+            &mut withheld,
+        )
+        .await
+        .unwrap();
+    assert!(withheld.is_empty(), "{:?}", withheld.iter().map(|w| w.reason).collect::<Vec<_>>());
+    assert_eq!(attached.len(), 1);
+    let entry = attached.pop().unwrap();
+    assert_eq!(entry.offered(), Some(json!({"server":"files","tools":1})));
+    entry.bind(std::process::id()).unwrap();
+    let endpoint = serde_json::to_value(entry.entry()).unwrap()["args"][0]
+        .as_str().map(PathBuf::from).unwrap();
+    let token = fs::read_to_string(endpoint.parent().unwrap().join("relay.token")).unwrap();
+    let observed = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut relay = BufReader::new(UnixStream::connect(endpoint).await.unwrap());
+        relay.write_all(format!("{token}\n").as_bytes()).await.unwrap();
+        for (method, id, params) in [
+            ("initialize", Some(1), json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}})),
+            ("notifications/initialized", None, json!({})),
+            ("tools/list", Some(2), json!({})),
+            ("tools/call", Some(3), json!({"name":"list_directory","arguments":{"path":fixture}})),
+        ] {
+            let mut request = json!({"jsonrpc":"2.0","method":method,"params":params});
+            if let Some(id) = id {
+                request["id"] = json!(id);
+            }
+            relay.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+            let Some(id) = id else { continue };
+            let mut line = String::new();
+            assert_ne!(relay.read_line(&mut line).await.unwrap(), 0);
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply["id"], id);
+            let result = &reply["result"];
+            assert!(result.is_object(), "{method}: {reply}");
+            match method {
+                "initialize" => assert_eq!(result["serverInfo"]["version"], "2.4.1"),
+                "tools/list" => {
+                    let names: Vec<_> = result["tools"].as_array().unwrap().iter().map(|t| &t["name"]).collect();
+                    assert_eq!(names, [&json!("list_directory")]);
+                }
+                "tools/call" => {
+                    assert_ne!(result["isError"], true);
+                    assert_eq!(result["content"], json!([{"type":"text","text":"[FILE] sample.txt"}]));
+                }
+                _ => unreachable!(),
+            }
+        }
+    }).await;
+    entry.shutdown().await.unwrap();
+    observed.unwrap();
+    assert_eq!(core.1.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+struct FixtureReadCore(Channel, std::sync::atomic::AtomicU8);
+impl ExternalCore for FixtureReadCore {
+    fn authorize<'a>(&'a self, _: &'a Credentials, server: &'a str) -> FutureResult<'a, Channel> {
+        Box::pin(async move {
+            assert_eq!(server, "files");
+            Ok(self.0.clone())
+        })
+    }
+
+    fn reserve<'a>(
+        &'a self,
+        _: &'a Credentials,
+        _: &'a Channel,
+        _: &'a str,
+        _: Value,
+        _: String,
+    ) -> FutureResult<'a, Reservation> {
+        Box::pin(async { Err(Error::Forbidden) })
+    }
+
+    fn reserve_tool<'a>(
+        &'a self,
+        _: &'a Credentials,
+        _: &'a Channel,
+        server: &'a str,
+        id: Value,
+        _: CallDigests,
+        tool: &'a str,
+        read_only: bool,
+    ) -> FutureResult<'a, Reservation> {
+        Box::pin(async move {
+            assert_eq!(server, "files");
+            assert_eq!(id, 3);
+            assert_eq!(tool, "list_directory");
+            assert!(read_only);
+            assert_eq!(self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst), 0);
+            Ok(Reservation::Dispatch)
+        })
+    }
+
+    fn complete<'a>(
+        &'a self,
+        _: &'a Credentials,
+        _: &'a str,
+        id: Value,
+        _: Value,
+    ) -> FutureResult<'a, ()> {
+        Box::pin(async move {
+            assert_eq!(id, 3);
+            assert_eq!(self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst), 1);
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn marketplace_repeated_directory_is_one_verified_read_only_grant() {
+    let f = Fixture::new();
+    let fixture = f.base.join("fixture");
+    fs::create_dir(&fixture).unwrap();
+    fs::write(fixture.join("sample.txt"), "synthetic sample\n").unwrap();
+    let fixture = fixture.canonicalize().unwrap();
+    let root = fixture.to_str().unwrap().to_owned();
+    // The stand-in launcher gets the directory as its one last argument, can read
+    // it and cannot write it, then lists one tool.
+    f.script(&format!(
+        r#"for a; do last=$a; done
+[ "$last" = '{root}' ] || exit 1
+read -r sample < "$last/sample.txt" || exit 1
+if (: > "$last/written") 2>/dev/null; then exit 1; fi
+read -r line || exit 1
+printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2024-11-05"}}}}'
+read -r line || exit 1
+read -r line || exit 1
+printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"tools":[{{"name":"list_directory","inputSchema":{{"type":"object"}},"annotations":{{"readOnlyHint":true}}}},{{"name":"write_file","inputSchema":{{"type":"object"}}}}]}}}}'
+read -r line
+"#
+    ));
+    let preview = filesystem_241().preview();
+    assert_eq!(preview["arguments"][0]["repeated"], true);
+    assert_eq!(preview["isolationChoices"], json!(["contained"]));
+    assert_eq!(preview["missingInputs"]["arguments"], json!([0]));
+    let draft = |isolation: &str, dir: &str| {
+        let plan = filesystem_241();
+        json!({
+            "id":{"name":"io.github.modelcontextprotocol/server-filesystem","version":"2.4.1"},
+            "packageIndex":0,"package":plan.identity(),"planRevision":plan.preview()["planRevision"],
+            "serverName":"files","isolation":isolation,"noneConfirmed":isolation == "none",
+            "environment":{},"arguments":{"0":dir}
+        })
+    };
+    let probes = Probes::default();
+    let locate = |name: &str| f.locate(name);
+    let observe = |request: Value| {
+        probes.observe(
+            serde_json::from_value(request).unwrap(),
+            filesystem_241(),
+            &f.cache,
+            &locate,
+            f.deadline(),
+        )
+    };
+    let before = fs::read(&f.registry).unwrap();
+    // Without the sandbox the directory would be writable: refused before any start.
+    assert_eq!(
+        observe(draft("none", &root)).await.unwrap_err().code,
+        "mcp_marketplace_unsupported_containment"
+    );
+    let link = f.base.join("link");
+    std::os::unix::fs::symlink(&fixture, &link).unwrap();
+    let private = f.base.join("private");
+    fs::create_dir_all(private.join(".git")).unwrap();
+    for refused in [
+        format!("{root}/"),
+        link.to_str().unwrap().to_owned(),
+        f.base.join("missing").to_str().unwrap().to_owned(),
+        fixture.join("sample.txt").to_str().unwrap().to_owned(),
+        private.to_str().unwrap().to_owned(),
+        "/".into(),
+    ] {
+        assert_eq!(
+            observe(draft("contained", &refused)).await.unwrap_err().code,
+            "mcp_marketplace_invalid_draft",
+            "{refused}"
+        );
+    }
+    assert!(probes.0.lock().unwrap().is_empty());
+    assert!(!f.cache.exists(), "refused drafts prepare no cache");
+
+    // An earlier probe may already have populated the writable leaf.
+    let writable = filesystem_241().cache_path(&f.cache).unwrap();
+    let child = writable.join("nested");
+    crate::local::private_tree(&child).unwrap();
+    for dir in [writable.as_path(), writable.parent().unwrap(), child.as_path()] {
+        let refused = observe(draft("contained", dir.to_str().unwrap()))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "mcp_marketplace_invalid_draft");
+        assert_eq!(
+            refused.message,
+            "The read-only directory must not overlap the writable package cache."
+        );
+    }
+    assert!(probes.0.lock().unwrap().is_empty());
+
+    let request = draft("contained", &root);
+    let observed = observe(request.clone()).await.unwrap();
+    assert_eq!(
+        observed["tools"],
+        json!([{"name":"list_directory","hint":"read"},{"name":"write_file","hint":null}])
+    );
+    assert!(!fixture.join("written").exists());
+    assert_eq!(fs::read(&f.registry).unwrap(), before, "a probe writes no registry");
+    let revision = crate::machine::project_config_save::token(Some(&before));
+    let mut params = install(request, &observed["probeId"], &revision);
+    params["allowedTools"] = json!(["list_directory"]);
+    params["readOnlyTools"] = json!(["list_directory"]);
+    // Re-resolving the same probed draft with a cache under its chosen root
+    // must refuse without consuming the proof or writing the registry.
+    let overlapping_cache = fixture.join("cache");
+    let refused = probes
+        .commit(
+            &f.config,
+            serde_json::from_value(params.clone()).unwrap(),
+            &overlapping_cache,
+            &locate,
+            f.deadline(),
+        )
+        .unwrap_err();
+    assert_eq!(refused.code, "mcp_marketplace_invalid_draft");
+    assert!(!overlapping_cache.exists());
+    assert_eq!(fs::read(&f.registry).unwrap(), before);
+    let saved = probes
+        .commit(
+            &f.config,
+            serde_json::from_value(params).unwrap(),
+            &f.cache,
+            &|name| f.locate(name),
+            f.deadline(),
+        )
+        .unwrap();
+    assert_eq!(saved["name"], "files");
+    let data: Value = serde_json::from_slice(&fs::read(&f.registry).unwrap()).unwrap();
+    let installed = &data["servers"]["files"];
+    let cache = filesystem_241().cache_path(&f.cache).unwrap();
+    assert_eq!(installed["containment"], "contained");
+    assert_eq!(installed["args"].as_array().unwrap().last().unwrap(), &json!(root));
+    assert_eq!(
+        installed["args"].as_array().unwrap().iter().filter(|a| a.as_str() == Some(root.as_str())).count(),
+        1,
+        "one literal argv element"
+    );
+    assert_eq!(installed["read_paths"], json!([cache, root]));
+    assert_eq!(installed["write_paths"], json!([cache]));
+    assert_eq!(installed["allowed_tools"], json!(["list_directory"]));
+    assert_eq!(installed["read_only_tools"], json!(["list_directory"]));
+
+    // Attachment launches the saved entry with the directory; once the directory
+    // is gone the server is not offered at all.
+    let env = RouteEnvironment {
+        home: f.base.clone(),
+        config: f.base.join("settings"),
+        state: f.base.join("state"),
+        routing_override: None,
+    };
+    let project = f.base.join("project");
+    fs::create_dir(&project).unwrap();
+    let channel = Channel {
+        task: "fixture".into(),
+        attempt: "probe".into(),
+        owner_epoch: 1,
+        principal: "worker".into(),
+        role: "worker".into(),
+        profile: Some("worker-general".into()),
+        stage: Some("execution".into()),
+    };
+    for present in [true, false] {
+        if !present {
+            fs::remove_dir_all(&fixture).unwrap();
+        }
+        let mut attached = vec![];
+        let mut withheld = vec![];
+        Registry::load(&env)
+            .unwrap()
+            .attach(
+                &channel,
+                EngineKind::Claude,
+                &project,
+                &[],
+                &f.base,
+                &f.launcher,
+                || {
+                    Credentials::new(
+                        "ch_000000000001".into(),
+                        project.clone(),
+                        "fixture-secret-for-broker".into(),
+                    )
+                },
+                |_: &Registry| Arc::new(ObserveOnlyCore(channel.clone())) as Arc<dyn ExternalCore>,
+                &mut attached,
+                &mut withheld,
+            )
+            .await
+            .unwrap();
+        assert!(withheld.is_empty(), "{:?}", withheld.iter().map(|w| w.reason).collect::<Vec<_>>());
+        assert_eq!(attached.len(), usize::from(present));
+        for a in attached {
+            a.shutdown().await.unwrap();
+        }
+    }
 }
 
 struct ObserveOnlyCore(Channel);
@@ -484,24 +1110,16 @@ impl ExternalCore for ObserveOnlyCore {
 }
 
 #[tokio::test]
-async fn marketplace_install_docker_consent_plan_and_executable_checked_before_spawn() {
+async fn marketplace_npm_consent_plan_and_executable_checked_before_spawn() {
     let f = Fixture::new();
     let probes = Probes::default();
-    let plan = || {
-        Plan::from_package(&json!({
-            "registryType":"oci","identifier":"docker.io/hashicorp/terraform-mcp-server:1.4.1",
-            "transport":{"type":"stdio"},
-            "environmentVariables":[{"name":"SERVICE_TOKEN","isRequired":true}]
-        }))
-        .unwrap()
-    };
-    let mut request = draft(&plan());
+    let mut request = draft(&npm());
     request["isolation"] = json!("none");
     assert_eq!(
         probes
             .observe(
                 serde_json::from_value(request.clone()).unwrap(),
-                plan(),
+                npm(),
                 &f.cache,
                 &|_| panic!("unconsented draft reached executable discovery"),
                 f.deadline()
@@ -518,7 +1136,7 @@ async fn marketplace_install_docker_consent_plan_and_executable_checked_before_s
         probes
             .observe(
                 serde_json::from_value(request).unwrap(),
-                plan(),
+                npm(),
                 &f.cache,
                 &|_| panic!("changed plan reached executable discovery"),
                 f.deadline()
@@ -532,7 +1150,7 @@ async fn marketplace_install_docker_consent_plan_and_executable_checked_before_s
         probes
             .observe(
                 serde_json::from_value(consented.clone()).unwrap(),
-                plan(),
+                npm(),
                 &f.cache,
                 &|_| None,
                 f.deadline()
@@ -543,117 +1161,136 @@ async fn marketplace_install_docker_consent_plan_and_executable_checked_before_s
         "mcp_marketplace_executable_missing"
     );
     assert!(!f.cache.exists());
+}
 
-    // Replays a local Docker CLI shape only; no Docker binary, daemon or image.
-    let script = r#"if [ "$1" = container ]; then
-    [ -z "${SERVICE_TOKEN+x}" ] || exit 1
-    IFS= read -r name < .docker-probe-name || exit 1
-    case "$2" in
-        rm)
-            [ "$#" -eq 4 ] && [ "$3" = --force ] && [ "$4" = "$name" ] || exit 1
-            [ MODE = forced ]
-            exit
-            ;;
-        ls)
-            [ "$#" -eq 7 ] && [ "$3" = --all ] && [ "$4" = --filter ] &&
-                [ "$5" = "name=^/?${name}\$" ] && [ "$6" = --format ] &&
-                [ "$7" = '{{.Names}}' ] || exit 1
-            printf '%s\n' checked > "$0.checked"
-            queries=0
-            [ ! -e "$0.count" ] || read -r queries < "$0.count" || exit 1
-            queries=$((queries + 1))
-            printf '%s\n' "$queries" > "$0.count"
-            case MODE in
-                absent | incomplete) exit 0;;
-                present) printf '%s\n' "$name"; exit 0;;
-                removing) [ "$queries" -ge 3 ] || printf '%s\n' "$name"; exit 0;;
-                output_error | output_stall | exit_stall | malformed | overlong)
-                    # A mistaken retry would see an empty successful response.
-                    [ "$queries" -eq 1 ] || exit 0
-                    case MODE in
-                        output_error) printf '%s\n' "$name"; exit 1;;
-                        output_stall) printf '%s\n' "$name"; exec sleep 20;;
-                        exit_stall) exec 1>&-; exec sleep 20;;
-                        malformed) printf 'wrong\n'; exit 0;;
-                        overlong) printf '%s\nextra\n' "$name"; exit 0;;
-                    esac
-                    ;;
-                timed_out) exec sleep 20;;
-                *) exit 1;;
-            esac
-            ;;
-        *) exit 1;;
-    esac
-fi
-[ "$1" = run ] && [ "$2" = -i ] && [ "$3" = --rm ] && [ "$4" = --name ] || exit 1
-case "$5" in cortex-mcp-probe-*) ;; *) exit 1;; esac
-[ "$6" = -e ] && [ "$7" = SERVICE_TOKEN ] && [ "$8" = docker.io/hashicorp/terraform-mcp-server:1.4.1 ] || exit 1
-[ "$#" -eq 8 ] && [ "$SERVICE_TOKEN" = fixture-only-value ] || exit 1
-printf '%s\n' "$5" > .docker-probe-name
-[ MODE = incomplete ] && exit 1
-read -r line || exit 1
-printf '%s\n' '{"id":1,"result":{"protocolVersion":"2024-11-05"}}'
-read -r line || exit 1
-read -r line || exit 1
-printf '%s\n' '{"id":2,"result":{"tools":[{"name":"read","inputSchema":{"type":"object"}}]}}'
-[ MODE = absent ] && exit 0
-read -r line
-"#;
+fn stale_docker_draft(kind: &str) -> Value {
+    json!({
+        "id":{"name":"io.example/terraform","version":"1.4.1"},
+        "packageIndex":0,
+        "package":{"registryType":kind,"identifier":"docker.io/example/terraform:1.4.1","version":null},
+        "planRevision":"a".repeat(64),
+        "serverName":"terraform",
+        "isolation":"none",
+        "noneConfirmed":true,
+        "environment":{"SERVICE_TOKEN":"fixture-only-value"}
+    })
+}
+
+#[tokio::test]
+async fn marketplace_machine_routes_refuse_docker_probe_and_install() {
+    let f = Fixture::new();
+    let mut existing: Value = serde_json::from_slice(&fs::read(&f.registry).unwrap()).unwrap();
+    existing["servers"]["manual-docker"] =
+        json!({"enabled":false,"command":"/usr/bin/docker","allowed_tools":["read"]});
+    f.write_registry(&existing);
     let before = fs::read(&f.registry).unwrap();
-    let checked = f.launcher.with_extension("checked");
-    let count = f.launcher.with_extension("count");
-    // Expected absence queries: Some(n) exactly, None for repeated until the
-    // bounded window closes. `removing` models Docker's own `--rm` removal
-    // still in progress: listed twice, then gone.
-    for (mode, succeeds, checks_absence, queries) in [
-        ("forced", true, false, Some(0)),
-        ("absent", true, true, Some(1)),
-        ("removing", true, true, Some(3)),
-        ("present", false, true, None),
-        ("unavailable", false, true, Some(1)),
-        ("output_error", false, true, Some(1)),
-        ("output_stall", false, true, Some(1)),
-        ("exit_stall", false, true, Some(1)),
-        ("malformed", false, true, Some(1)),
-        ("overlong", false, true, Some(1)),
-        ("timed_out", false, true, Some(1)),
-        ("incomplete", false, false, Some(0)),
-    ] {
-        for stale in [&checked, &count] {
-            if stale.exists() {
-                fs::remove_file(stale).unwrap();
-            }
+    let service = crate::Service::bind(f.config.clone()).await.unwrap();
+    for kind in ["oci", "docker"] {
+        let draft = stale_docker_draft(kind);
+        for (op, params) in [
+            (workspace_protocol::mcp_marketplace::PROBE, json!({"draft":draft})),
+            (
+                "config.mcp.marketplace.install",
+                install(draft, &json!("b".repeat(64)), "absent"),
+            ),
+        ] {
+            let reply = service
+                .machine(serde_json::from_value(json!({"op":op,"params":params})).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(reply["ok"], false);
+            assert_eq!(reply["code"], "mcp_marketplace_plan_changed");
+            assert!(!reply.to_string().contains("fixture-only-value"));
+            assert!(!reply.to_string().contains("docker.io"));
         }
-        f.script(&script.replace("MODE", mode));
-        let probes = Probes::default();
-        let result = probes
-            .observe(
-                serde_json::from_value(consented.clone()).unwrap(),
-                plan(),
-                &f.cache,
-                &|name| f.locate(name),
-                f.deadline(),
-            )
-            .await;
-        if succeeds {
-            let observed = result.unwrap_or_else(|_| panic!("{mode}: probe refused"));
-            assert_eq!(observed["tools"], json!([{"name":"read","hint":null}]), "{mode}");
-            assert_eq!(probes.0.lock().unwrap().len(), 1, "{mode}");
-        } else {
-            let error = result.unwrap_err();
-            assert_eq!(error.code, "mcp_marketplace_probe_cleanup_unconfirmed", "{mode}");
-            assert!(error.message.contains("cortex-mcp-probe-"), "{mode}");
-            assert!(!error.message.contains("fixture-only-value"), "{mode}");
-            assert!(probes.0.lock().unwrap().is_empty(), "{mode}");
-        }
-        assert_eq!(checked.exists(), checks_absence, "{mode}");
-        let observed = fs::read_to_string(&count).map_or(0, |n| n.trim().parse::<u32>().unwrap());
-        match queries {
-            Some(n) => assert_eq!(observed, n, "{mode}"),
-            None => assert!(observed > 1, "{mode}: absence was queried once"),
-        }
-        assert_eq!(fs::read(&f.registry).unwrap(), before, "{mode}");
     }
+    assert_eq!(fs::read(&f.registry).unwrap(), before);
+    service.stop().await.unwrap();
+}
+
+#[test]
+fn marketplace_docker_draft_is_refused_even_with_a_current_cached_proof() {
+    let f = Fixture::new();
+    let before = fs::read(&f.registry).unwrap();
+    let probes = Probes::default();
+    let draft = stale_docker_draft("oci");
+    let request = install(draft, &json!("b".repeat(64)), "absent");
+    let request: InstallRequest = serde_json::from_value(request).unwrap();
+    let id = request.probe_id.clone();
+    // Model a matching receipt; the current Plan type cannot hold a Docker
+    // launcher. Cache membership and an exact draft digest aren't authority.
+    probes.0.lock().unwrap().insert(
+        id.clone(),
+        Arc::new(Proof {
+            created: Instant::now(),
+            draft_digest: request.draft.digest(),
+            resolved_digest: String::new(),
+            plan: npm(),
+            tools: BTreeSet::from(["read".into(), "write".into()]),
+        }),
+    );
+    let error = probes
+        .commit(
+            &f.config,
+            request,
+            &f.cache,
+            &|_| panic!("Docker draft reached executable lookup"),
+            f.deadline(),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, "mcp_marketplace_plan_changed");
+    assert!(probes.0.lock().unwrap().contains_key(&id));
+    assert!(!f.cache.exists());
+    assert_eq!(fs::read(&f.registry).unwrap(), before);
+}
+
+#[tokio::test]
+async fn marketplace_time_uvx_can_probe_and_install_with_explicit_grants() {
+    let f = Fixture::new();
+    f.peer(r#"[{"name":"read","inputSchema":{"type":"object"}},{"name":"write","inputSchema":{"type":"object"}}]"#);
+    let plan = Plan::from_package(&json!({
+        "registryType":"pypi","identifier":"mcp-server-time","version":"2026.11.27",
+        "transport":{"type":"stdio"},"runtimeHint":"uvx"
+    }))
+    .unwrap();
+    let cache = plan.cache_path(&f.cache).unwrap();
+    let mut draft = draft(&plan);
+    draft["environment"] = json!({});
+    let locate = |name: &str| {
+        assert!(matches!(name, "uvx" | "python3"));
+        f.locate(name)
+    };
+    let probes = Probes::default();
+    let observed = probes
+        .observe(
+            serde_json::from_value(draft.clone()).unwrap(),
+            plan,
+            &f.cache,
+            &locate,
+            f.deadline(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(observed["tools"].as_array().unwrap().len(), 2);
+    let revision = crate::machine::project_config_save::token(Some(&fs::read(&f.registry).unwrap()));
+    let request = install(draft, &observed["probeId"], &revision);
+    let installed = probes
+        .commit(
+            &f.config,
+            serde_json::from_value(request).unwrap(),
+            &f.cache,
+            &locate,
+            f.deadline(),
+        )
+        .unwrap();
+    assert_eq!(installed["name"], "fixture");
+    let saved: Value = serde_json::from_slice(&fs::read(&f.registry).unwrap()).unwrap();
+    let entry = &saved["servers"]["fixture"];
+    assert_eq!(entry["env"]["UV_CACHE_DIR"], json!(cache));
+    assert_eq!(entry["env"]["UV_LINK_MODE"], "copy");
+    assert_eq!(entry["allowed_tools"], json!(["read", "write"]));
+    assert_eq!(entry["read_only_tools"], json!(["read"]));
+    assert_eq!(saved["servers"]["retained"]["custom"], "retained");
 }
 
 #[tokio::test]

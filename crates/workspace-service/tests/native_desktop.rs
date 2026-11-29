@@ -68,6 +68,7 @@ impl NativeRoutes for Routes {
                 "service-regression-peer"
             }
             _ if scenario.trim() == "batch" => "desktop-auto",
+            "orchestrator" if scenario.starts_with("mcp-terminal-") => "desktop-terminal-mcp",
             "orchestrator" => "desktop-coordinator",
             "worker-code-reviewer" => "desktop-reviewer",
             _ => "desktop-worker",
@@ -77,7 +78,7 @@ impl NativeRoutes for Routes {
         let other = role != "orchestrator" && root.join("worker-route.txt").exists();
         Ok(SessionRoute {
             launch: EngineLaunch {
-                engine: if other
+                engine: if other || scenario == "mcp-terminal-claude"
                     || (role != "orchestrator"
                         && (matches!(scenario.trim(), "pending-result" | "pending-end-turn") || scenario.starts_with("command-wait-")))
                 {
@@ -2600,7 +2601,16 @@ async fn positive_owner_control(action: &str) {
         "worker_message" => "guidance",
         "worker_stop" => "stop-siblings",
         "task_settings" => "hold",
-        "command_stop" => "slow-check",
+        "command_stop" => {
+            // Keep the real verifier alive until cancellation. Comparing /dev/zero
+            // with itself can exit immediately via cmp's same-file shortcut.
+            std::fs::write(
+                f.0.join("project").join(peer::VERIFICATION_STOP_SCRIPT),
+                "exec /bin/sleep 120\n",
+            )
+            .unwrap();
+            "slow-check"
+        }
         _ => "complete",
     };
     std::fs::write(f.0.join("project/scenario.txt"), scenario).unwrap();
@@ -2642,7 +2652,7 @@ async fn positive_owner_control(action: &str) {
     let checkpoint = match action {
         "rerun_check" => "SELECT EXISTS(SELECT 1 FROM runtime_tasks WHERE state='COMPLETED')",
         "command_stop" => {
-            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='NATIVE_COMMAND_STARTED' AND json_extract(payload_json,'$.argv[0]')='/usr/bin/cmp')"
+            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='NATIVE_COMMAND_STARTED')"
         }
         _ => {
             "SELECT EXISTS(SELECT 1 FROM delegation_provisioning WHERE role_id='worker-general' AND status='ready')"
@@ -2696,7 +2706,15 @@ async fn positive_owner_control(action: &str) {
             json!({"settings":{"model":"fixture-other","effort":"","mode":"guarded","language":"ru"}})
         }
         "command_stop" => {
-            let reference:String=store.read(|db|Ok(db.query_row("SELECT json_extract(payload_json,'$.ref') FROM runtime_events WHERE type='NATIVE_COMMAND_STARTED' AND json_extract(payload_json,'$.argv[0]')='/usr/bin/cmp' ORDER BY id DESC LIMIT 1",[],|r|r.get(0))?)).unwrap();
+            let (reference, argv): (String, String) = store.read(|db| Ok(db.query_row(
+                "SELECT json_extract(payload_json,'$.ref'), json_extract(payload_json,'$.argv')
+                 FROM runtime_events WHERE type='NATIVE_COMMAND_STARTED' ORDER BY id LIMIT 1",
+                [], |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&argv).unwrap(),
+                json!(["/bin/sh", peer::VERIFICATION_STOP_SCRIPT])
+            );
             // The exact gateway ref is visible as a stoppable command, not native activity:
             // under its worker, or on the Runtime verification page when no worker owns it.
             let running = |a: &Value| a["toolCallRef"] == reference && a["command"]["state"] == "running";
@@ -2863,6 +2881,14 @@ async fn positive_owner_control(action: &str) {
                 "SELECT EXISTS(SELECT 1 FROM runtime_tasks WHERE state='WAITING_USER')",
             )
             .await;
+            // Replaying the original request is idempotent, but a fresh
+            // request must not treat this settled reference as live.
+            let mut settled = payload.clone();
+            settled["requestId"] = json!("stop-settled-verifier");
+            assert_eq!(
+                service.control_execution(settled).await.unwrap_err().to_string(),
+                "native_command_not_live"
+            );
             let rerun = json!({"projectId":id,"executionId":execution,"requestId":"rerun-stopped","action":"rerun_check",
                 "checkIndex":0,"checkName":r["checks"][0]["name"],"digest":r["digest"],"resultVersion":r["sourceVersion"]});
             let running_service = service.clone();
@@ -5440,6 +5466,156 @@ async fn bound_worktree_journey(attachment_store: Option<&cortex_core::store::St
     service.stop().await.unwrap();
 }
 
+async fn terminal_mcp_server() {
+    use cortex_engine::wire;
+    let mut input = tokio::io::BufReader::new(tokio::io::stdin());
+    let mut output = tokio::io::stdout();
+    while let Some(request) = wire::read_frame(&mut input).await.unwrap() {
+        let result = match request["method"].as_str().unwrap() {
+            "initialize" => json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{}},
+                "serverInfo":{"name":"terminal-fixture","version":"1"}}),
+            "tools/list" => json!({"tools":[{"name":"lookup","inputSchema":{"type":"object"}}]}),
+            "tools/call" => {
+                assert_eq!(request["params"]["name"], "lookup");
+                assert_eq!(request["params"]["arguments"], json!({"sample":"one"}));
+                json!({"content":[{"type":"text","text":"The fixture returned one sample."}]})
+            }
+            _ if request.get("id").is_none() => continue,
+            _ => panic!("unexpected fixture request"),
+        };
+        wire::write_frame(&mut output,
+            &json!({"jsonrpc":"2.0","id":request["id"],"result":result})).await.unwrap();
+    }
+}
+
+struct TerminalRoutes(workspace_service::native_routes::RouteEnvironment);
+impl NativeRoutes for TerminalRoutes {
+    fn route(&self, root: &Path, role: &str) -> CoreResult<SessionRoute> {
+        let mut route = Routes.route(root, role)?;
+        if route.launch.engine == EngineKind::Codex {
+            // The fixture ACP peer consumes the launcher's relay handoff just as
+            // the packaged Codex route does, without starting real App Server.
+            let launcher = std::env::current_exe()?;
+            route.launch.codex_launcher = Some(cortex_engine::environment::CodexLauncher::new(
+                move || Ok(launcher.clone()),
+            ));
+        }
+        Ok(route)
+    }
+
+    fn mcp_registry_for(&self, root: &Path) -> CoreResult<workspace_service::native_mcp::Registry> {
+        workspace_service::native_mcp::Registry::load_for_project(&self.0, root)
+    }
+}
+
+async fn terminal_mcp_journey(scenario: &str, engine: &str) {
+    use sha2::{Digest, Sha256};
+    let f = Fixture::new();
+    let root = f.0.join("project");
+    std::fs::write(root.join("scenario.txt"), scenario).unwrap();
+    let config = f.config();
+    let env = workspace_service::native_routes::RouteEnvironment::for_workspace(&config).unwrap();
+    assert!(hermetic::is_private_home(&env.home));
+    let registry = workspace_service::native_mcp::project_registry_path(&env.config.join("cortex"), &root).unwrap();
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700)
+        .create(registry.parent().unwrap()).unwrap();
+    let executable = std::env::current_exe().unwrap();
+    std::fs::write(&registry, json!({"version":1,"servers":{"terminal-fixture":{
+        "command":executable,"args":["terminal-mcp-server"],"read_paths":[executable],
+        "allowed_tools":["lookup"],"read_only_tools":["lookup"],"roles":["coordinator"],
+        "containment":"contained"}}}).to_string()).unwrap();
+    std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let service = Service::bind_native(config, Arc::new(TerminalRoutes(env))).await.unwrap();
+    let project = service.register(&root, "Terminal MCP fixture").await.unwrap();
+    let id = project["projectId"].as_str().unwrap();
+    service.activate(id).await.unwrap();
+    let runner = tokio::spawn(service.clone().serve());
+    let created = service.workspace(command(id, "tasks.create", json!(id), "terminal-create",
+        json!({"description":"Read the fixture once and submit the direct answer.",
+            "checkout":{"kind":"main"}}))).await.unwrap();
+    let start = service.workspace(command(id, "tasks.start", created["target"].clone(),
+        "terminal-start", json!({}))).await.unwrap();
+    assert_eq!(start["outcome"], "recorded");
+    let store = f.store();
+    let state = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let state: String = store.read(|db| Ok(db.query_row(
+                "SELECT state FROM runtime_tasks", [], |row| row.get(0),
+            )?)).unwrap();
+            if matches!(state.as_str(), "COMPLETED" | "FAILED" | "WAITING_USER" | "CANCELLED") {
+                break state;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await;
+    let state = state.unwrap_or_else(|_| {
+        let diagnostics = store.read(|db| Ok(db.query_row(
+            "SELECT group_concat(type || ':' || coalesce(json_extract(payload_json,'$.reason'),
+                 json_extract(payload_json,'$.state'), json_extract(payload_json,'$.code'), ''))
+             FROM runtime_events", [], |row| row.get::<_, String>(0),
+        )?)).unwrap();
+        panic!("{scenario} task did not settle: {diagnostics}");
+    });
+    store.read(|db| {
+        let events = |kind: &str| -> CoreResult<Vec<(i64, Value)>> {
+            let mut stmt = db.prepare("SELECT id,payload_json FROM runtime_events WHERE type=? ORDER BY id")?;
+            let rows = stmt.query_map([kind], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?;
+            rows.map(|row| {
+                let (id, payload) = row?;
+                Ok((id, serde_json::from_str(&payload)?))
+            }).collect()
+        };
+        assert_eq!(state, "COMPLETED", "{:?} {:?}",
+            events("NATIVE_EXTERNAL_MCP_WITHHELD")?, events("NATIVE_DRIVER_STOPPED")?);
+        let ([(session_id, session)], [(auth_id, auth)], [(result_id, result)], [(answer_id, answer)]) = (
+            &events("NATIVE_SESSION_CONFIGURED")?[..], &events("EXTERNAL_TOOL_AUTHORIZED")?[..],
+            &events("EXTERNAL_TOOL_RESULT")?[..], &events("ANSWER_SUBMITTED")?[..],
+        ) else { panic!("expected one session, authorization, result and answer") };
+        assert_eq!(session["engine"], engine);
+        let channel = session["channel_id"].as_str().unwrap();
+        assert_eq!(auth["channel_id"], channel);
+        assert_eq!(result["channel_id"], channel);
+        assert_eq!(answer["actor"], channel);
+        assert_eq!(auth["tool"], "lookup");
+        assert_eq!(auth["server"], "terminal-fixture");
+        assert_eq!(auth["request_id"], 42);
+        assert_eq!(result["request_id"], 42);
+        assert_eq!(answer["strategy"], json!({"mode":"direct","ground":"informational"}));
+        assert_eq!(answer["text"], "The fixture returned one sample.");
+        let complete = events("TASK_STATE_CHANGED")?.pop().unwrap();
+        assert_eq!(complete.1["state"], "COMPLETED");
+        assert!(session_id < auth_id && auth_id < result_id && result_id < answer_id && *answer_id < complete.0);
+        assert!(events("PLAN_ACCEPTED")?.is_empty());
+        let arguments = format!("{:x}", Sha256::digest(b"cortex:mcp-arguments:v1\0{\"sample\":\"one\"}"));
+        let params = if engine == "codex-acp" {
+            json!({"_meta":{"progressToken":"fixture-progress"},"arguments":{"sample":"one"},"name":"lookup"})
+        } else {
+            json!({"arguments":{"sample":"one"},"name":"lookup"})
+        };
+        let full = format!("{:x}", Sha256::digest(serde_json::to_vec(&params)?));
+        assert_eq!(auth["arguments_digest_v1"], arguments);
+        assert_eq!(auth["digest"], full);
+        let (n, digest, receipt): (i64, String, String) = db.query_row(
+            "SELECT count(*),digest,result_json FROM runtime_requests WHERE operation='external_call' AND actor=?",
+            [channel], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let total: i64 = db.query_row("SELECT count(*) FROM runtime_requests WHERE operation='external_call'", [], |row| row.get(0))?;
+        assert_eq!((n, total), (1, 1));
+        assert_eq!(digest, full);
+        let saved: Value = serde_json::from_str(&receipt)?;
+        assert_eq!(saved["complete"], true);
+        assert_eq!(saved["arguments_digest_v1"], arguments);
+        assert_eq!(saved["receipt"]["id"], 42);
+        assert_eq!(saved["receipt"]["result"]["content"][0]["text"], answer["text"]);
+        assert!(!receipt.contains("fixture-progress"));
+        Ok(())
+    }).unwrap();
+    drop(store);
+    service.stop().await.unwrap();
+    runner.await.unwrap().unwrap();
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref()
         == Some(workspace_service::native_command_supervisor::MODE)
@@ -5453,6 +5629,21 @@ fn main() {
         );
     }
     let mode = std::env::args().nth(1).unwrap_or_default();
+    if mode == "terminal-mcp-server" {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+            .block_on(terminal_mcp_server());
+        return;
+    }
+    if mode.is_empty() || mode == "terminal-mcp-probe" {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            terminal_mcp_journey("mcp-terminal-codex", "codex-acp").await;
+            terminal_mcp_journey("mcp-terminal-claude", "claude-agent-acp").await;
+        });
+        println!("Both adapter routes recorded one external call and one completed direct answer");
+        if !mode.is_empty() {
+            return;
+        }
+    }
     if matches!(mode.as_str(), "typed-deliverables-probe" | "typed-deliverables-replan-probe" | "typed-deliverables-auto-probe") {
         assert!(!namespace_host::assert_unavailable_view(), "typed deliverables need the real plan-admission namespace");
         tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -5714,6 +5905,16 @@ fn main() {
     let namespace_restricted = namespace_host::assert_unavailable_view();
     if namespace_restricted {
         assert_ne!(mode, "active-steering-probe", "the explicit steering probe needs the real plan-admission namespace");
+        assert_ne!(mode, "verification-command-stop-probe", "the explicit stop probe needs the real plan-admission namespace");
+        return;
+    }
+    if mode == "verification-command-stop-probe" {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            tokio::time::timeout(Duration::from_secs(30), positive_owner_control("command_stop"))
+                .await
+                .expect("positive control timeout");
+        });
+        println!("Verification command and its owner rerun stopped");
         return;
     }
     if mode.is_empty() {

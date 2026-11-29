@@ -5,7 +5,7 @@
 mod tests;
 
 use super::{
-    plan::{Plan, MAX_ENVIRONMENT_NAMES},
+    plan::{is_docker_package, Plan, MAX_ENVIRONMENT_NAMES},
     selected_plan,
 };
 use crate::machine::{mcp_discovery, native::*, project_config_save::user_mcp};
@@ -40,7 +40,17 @@ struct Draft {
 }
 
 impl Draft {
+    fn reject_docker(&self) -> Result<()> {
+        if is_docker_package(&self.package) {
+            // Cached client selections and probe proofs cannot authorize an
+            // installation that the current catalog policy no longer permits.
+            return Err(plan_changed());
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<()> {
+        self.reject_docker()?;
         if !crate::config_read_model::matches(
             r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
             &self.server_name,
@@ -204,6 +214,10 @@ fn resolve(
                 "This package cannot use the selected isolation mode.",
             ),
             "invalid_cache_path" => unavailable(),
+            "directory_overlaps_cache" => refuse(
+                "mcp_marketplace_invalid_draft",
+                "The read-only directory must not overlap the writable package cache.",
+            ),
             _ => refuse("mcp_marketplace_invalid_draft", "Supply the required plan inputs without changing the launcher or its reserved settings."),
         })?;
     // The input boxes for args are not a way to accidentally copy an env
@@ -218,11 +232,28 @@ fn resolve(
             "Do not copy environment values into the server name or arguments.",
         ));
     }
+    // A repeated directory argument becomes a read grant (never a write grant): it
+    // must already be a canonical directory (no symbolic link, no trailing slash)
+    // outside private and Cortex state. Checked again at install; the attachment
+    // loader withholds the server if it later disappears or turns into a link.
+    let home = std::env::var_os("HOME").unwrap_or_default();
+    for root in plan.roots(&draft.arguments) {
+        let path = Path::new(root);
+        // Compared as text: `Path` equality would accept a trailing slash or `.` part.
+        if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+            || path.canonicalize().ok().as_deref().and_then(Path::to_str) != Some(root)
+            || crate::native_mcp::guard_grant(path, Path::new(&home)).is_err()
+        {
+            return Err(refuse(
+                "mcp_marketplace_invalid_draft",
+                "Name one existing directory by its absolute path, without symbolic links, outside private and Cortex folders.",
+            ));
+        }
+    }
 
     let mut required = match entry["command"].as_str() {
         Some("npx") => ["npx", "node"].as_slice().iter(),
         Some("uvx") => ["uvx", "python3"].as_slice().iter(),
-        Some("docker") => ["docker"].as_slice().iter(),
         _ => return Err(invalid()),
     };
     let launcher = required.next().expect("launcher");
@@ -235,9 +266,7 @@ fn resolve(
 }
 
 fn prepare_cache(plan: &Plan, cache: &Path, create: bool) -> Result<()> {
-    let Some(path) = plan.cache_path(cache).map_err(|_| unavailable())? else {
-        return Ok(());
-    };
+    let path = plan.cache_path(cache).map_err(|_| unavailable())?;
     let home = std::env::var_os("HOME").unwrap_or_default();
     for folder in [cache, path.parent().expect("cache parent"), &path] {
         crate::native_mcp::guard_grant(folder, Path::new(&home)).map_err(|_| unavailable())?;
@@ -306,8 +335,7 @@ impl Probes {
             return Err(expired());
         }
         prepare_cache(&plan, cache, true)?;
-        let docker = draft.package["registryType"] == "oci";
-        let listed = mcp_discovery::marketplace(&entry, docker, deadline).await?;
+        let listed = mcp_discovery::marketplace(&entry, deadline).await?;
         if Instant::now() >= deadline {
             return Err(expired());
         }
@@ -352,7 +380,9 @@ impl Probes {
         if scoped {
             return Err(invalid());
         }
-        let request = serde_json::from_value(params.clone()).map_err(|_| invalid())?;
+        let request: InstallRequest =
+            serde_json::from_value(params.clone()).map_err(|_| invalid())?;
+        request.draft.reject_docker()?;
         self.commit(config, request, &cache_root(config)?, &locate, deadline)
     }
 

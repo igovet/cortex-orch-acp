@@ -82,6 +82,13 @@ pub enum Reservation {
     Replay(Value),
     Unknown,
 }
+/// Separate wire integrity from the exact tool argument object. A missing or
+/// non-object `arguments` field has no argument digest.
+pub struct CallDigests {
+    pub params: String,
+    pub arguments: Option<String>,
+}
+
 /// Implementations MUST persist authorization+reservation before Dispatch, bind
 /// request identity to channel/server/id/digest, and persist a complete response
 /// before returning it. No DB transaction may span the external process call.
@@ -105,11 +112,11 @@ pub trait ExternalCore: Send + Sync + 'static {
         channel: &'a Channel,
         server: &'a str,
         id: Value,
-        digest: String,
+        digests: CallDigests,
         _tool: &'a str,
         _read_only: bool,
     ) -> FutureResult<'a, Reservation> {
-        self.reserve(credentials, channel, server, id, digest)
+        self.reserve(credentials, channel, server, id, digests.params)
     }
     fn complete<'a>(
         &'a self,
@@ -538,10 +545,25 @@ impl ExternalProxy {
             if !self.grants.allowed_tools.contains(tool) {
                 return Err(Error::Forbidden);
             }
-            let digest = format!(
-                "{:x}",
-                Sha256::digest(serde_json::to_vec(&request["params"]).map_err(|_| Error::Invalid)?)
-            );
+            let params = &request["params"];
+            let digests = CallDigests {
+                params: format!(
+                    "{:x}",
+                    Sha256::digest(serde_json::to_vec(params).map_err(|_| Error::Invalid)?)
+                ),
+                arguments: params
+                    .get("arguments")
+                    .filter(|args| args.is_object())
+                    .map(|args| {
+                        let mut canonical = args.clone();
+                        canonical.sort_all_objects();
+                        let mut hash = Sha256::new();
+                        hash.update(b"cortex:mcp-arguments:v1\0");
+                        hash.update(serde_json::to_vec(&canonical).map_err(|_| Error::Invalid)?);
+                        Ok::<_, Error>(format!("{:x}", hash.finalize()))
+                    })
+                    .transpose()?,
+            };
             match self
                 .core
                 .reserve_tool(
@@ -549,7 +571,7 @@ impl ExternalProxy {
                     &channel,
                     &self.grants.name,
                     id.clone().unwrap(),
-                    digest,
+                    digests,
                     tool,
                     self.grants.read_only_tools.contains(tool),
                 )

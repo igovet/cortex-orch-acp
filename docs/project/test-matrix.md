@@ -31,6 +31,17 @@ Debug and test builds keep only line tables (`[profile.dev] debug = "line-tables
 
 Run Rust tests under `umask 022` with `~/.cargo/bin/cargo`, `--locked --offline`, GNU `timeout` and sequentially.
 
+The default `native_desktop` target runs the external MCP terminal-answer journey
+with scripted Codex and Claude adapter peers. It checks one authorized call, one
+recorded result and one completed direct answer per route, with the argument and
+full parameter digests verified separately. This is not real-model or rendered
+UI evidence. To run only this journey:
+
+```bash
+umask 022
+timeout --kill-after=5 900 ~/.cargo/bin/cargo test --locked --offline -p workspace-service --test native_desktop -- terminal-mcp-probe
+```
+
 The broker suite forces a random token whose first byte is `-`, then checks that the stdio relay still connects and advertises tools. It also checks an MCP child that exits before `tools/list` and prompt-level error classification.
 
 Focused no-paid checks for routing and delegation are the `cortex-core` routing/scheduler tests, the `workspace-service` `routing_management`, `native_routes`, `settings_view`, `defaults_profiles` and `mcp_management` tests, and the `cortex-engine` `instruction_catalogue` and `gateway` tests. They cover configured grants versus session attachments, role/engine filtering, bounded sanitized summaries, composed prompts, source-bound exact model and effort, owner pins, policy/support conflicts before worker prompts, and plan/retry/fix propagation, using fake engines. Scripted reasoning does not establish real-model delegation choices, and none of these establishes rendered settings UI behavior, production migration or a paid engine result. Positive fixtures must write the minimum exact owner policy into disposable project or HOME/XDG roots; no global production template or unknown-model enablement is permitted.

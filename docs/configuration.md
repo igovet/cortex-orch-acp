@@ -491,14 +491,20 @@ each listed tool, and writes nothing to the registry. Install, after separate ow
 the `readOnlyTools` subset, appends one entry with the revision-checked writer. The
 saved entry is an ordinary registry entry (`command`, `args`, `env`, `containment`,
 `read_paths`, `write_paths`) read by the same loader as hand-written ones; for
-`npx` and `uvx` the only grant is a private package cache directory. Docker entries
-use `docker run -i --rm` with env passed by name and need `containment: none`
-consent. A Docker probe can succeed after auto-removal if the same Docker
-endpoint confirms the exact probe container is absent within the deadline; a
-container Docker is still removing is re-checked briefly (up to 5 seconds).
-Only complete output from a successful query counts: empty for absence, or one
-exact name line to retry. Unexpected output, failure or timeout ends the check
-without proof, even if the query printed the name before failing or stalling.
+`npx` and `uvx` the only write grant is a private package cache directory. A
+repeatable positional directory argument (such as the Filesystem server's) must
+be required and is limited to one existing directory that does not overlap the
+writable package cache. The plan runs only contained and adds the directory to
+`read_paths` only. An installed entry is used by the next session without a
+restart. Catalog npm launches use a fixed Linux procfs prefix, inert user and
+global config paths, and a separate writable `npm_config_cache`. This keeps
+configuration out of the cache and allows the first install from an empty cache.
+Remove and reinstall an older eligible catalog entry to update its saved launcher.
+Only pinned npm and PyPI stdio packages can be installed from the Marketplace.
+Docker (OCI) packages cannot be probed or installed here. A Docker-only card
+remains visible without an install action; mixed cards keep their eligible
+npm and PyPI choices. Manual MCP configuration, including existing server
+entries, and host Docker and package building are unchanged.
 Probe has its own 120-second service budget; other operations keep 30 seconds.
 See the [wire contract](features/mcp-marketplace/index.md).
 
@@ -509,14 +515,14 @@ at least three Unicode code points, or leave the field empty to list the latest
 servers. Cards show why an unavailable server or package cannot be installed.
 On the local desktop the wizard asks for the server name, declared environment
 values and arguments, the isolation choice, and a separate agreement to run
-without the sandbox (always needed for Docker). Paste a multiline environment
+without the sandbox if that isolation choice is offered and selected. Paste a multiline environment
 value in full to preserve its line breaks. The field shows that a multiline
 value is set, not its contents; select **Clear** to replace it. Secret values
 stay hidden and in memory during the wizard; they are not logged or saved in
 browser storage. After installation, they are stored in the machine's private
 MCP registry. Probe
 runs publisher code as you, so only probe packages you trust; it calls no tool.
-Probe errors (missing `npx`, `uvx` or `docker`, timeout, empty tool list,
+Probe errors (missing `npx` or `uvx`, timeout, empty tool list,
 unconfirmed cleanup) save nothing. Hints from the server are shown as text and
 never tick anything: you choose the allowed tools, then the read-only subset, and
 confirm each. A conflict, expired proof or unknown write outcome is never retried
@@ -535,9 +541,7 @@ registry file cannot be parsed), the wizard keeps further installs blocked and
 offers "Check the list again". A valid hashed MCP list can still be used if
 another settings section fails to load. An empty list with a missing-file token
 and a settings error does not establish that the registry is absent. Only a
-confirmed install is reported as installed, even if its list refresh fails. A Docker image pinned by tag or
-digest has no separate version: the card shows the image reference and the wizard
-probes and installs it with the version left empty. A paired device can search and read
+confirmed install is reported as installed, even if its list refresh fails. A paired device can search and read
 cards but cannot probe or install; a project scope shows the Catalog tab disabled, with the reason. The manual Add flow and
 its Tool access step are unchanged. See [Settings screens](cortex-workspace/SCREENS.md).
 

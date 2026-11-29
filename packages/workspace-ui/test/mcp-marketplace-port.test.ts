@@ -22,9 +22,9 @@ const installed = (patch: Partial<McpServer> = {}): McpServer => ({ ...newMcpSer
   env: [row("EXAMPLE_TOKEN"), row("UV_CACHE_DIR"), row("UV_LINK_MODE")], containment: "contained", allowedTools: ["convert_time"], readOnlyTools: ["convert_time"], ...patch });
 const npmPkg = { registryType: "npm", identifier: "@example/time-mcp", version: "1.0.0" };
 const npmRequest: InstallRequest = { ...request, draft: { ...draft, package: npmPkg, environment: {}, arguments: {} } };
-/** The entry the service stores for the npm draft: its npx argv with the cache prefix and only the launcher's cache variable. */
+/** The entry the service stores for the npm draft: its fixed launch prefix and separate cache variable. */
 const npmInstalled = (patch: Partial<McpServer> = {}): McpServer => installed({ command: "/usr/bin/npx",
-  args: ["--yes", "--userconfig=/dev/null", "--globalconfig=/dev/null", "--registry=https://registry.npmjs.org", "--prefix=/home/owner/.cache/cortex/mcp-marketplace/0f", "--", "@example/time-mcp@1.0.0"],
+  args: ["--yes", "--prefix=/proc/self", "--userconfig=/dev/null", "--globalconfig=/proc/self/root/dev/null", "--registry=https://registry.npmjs.org", "--", "@example/time-mcp@1.0.0"],
   env: [row("npm_config_cache")], ...patch });
 
 function deps(answer: (op: MarketplaceOp, params: unknown) => unknown, patch: Partial<MarketplaceDeps> = {}) {
@@ -73,9 +73,20 @@ describe("MCP marketplace port", () => {
     expect(r.ok && r.value.packages[0].plan?.isolationChoices).toEqual(["contained", "none"]);
   });
 
-  it("decodes mixed registry previews without dropping an unavailable row", async () => {
+  it("keeps the repeated mark of a directory argument and a sandbox-only choice", async () => {
+    const directory = { ...preview, environment: {}, missingInputs: { environment: [], arguments: [0] }, isolationChoices: ["contained"],
+      arguments: [{ index: 0, name: null, required: true, format: "filepath", value: null, repeated: true }, { index: 1, name: "--flag", required: false, format: "string", value: null, repeated: "yes" }] };
+    const r = await deps(() => ({ ok: true, result: { id, title: "Filesystem", description: "", unavailableReason: null, packages: [{ index: 0, plan: directory }] } })).port.card(id);
+    const args = r.ok ? r.value.packages[0].plan?.arguments : undefined;
+    expect(args?.[0]).toEqual({ index: 0, name: null, required: true, format: "filepath", value: null, repeated: true });
+    // Only the literal `true` marks an argument repeated; any other value is not a mark.
+    expect(args?.[1]).toEqual({ index: 1, name: "--flag", required: false, format: "string", value: null });
+    expect(r.ok && r.value.packages[0].plan?.isolationChoices).toEqual(["contained"]);
+  });
+
+  it("keeps npm and PyPI previews and marks stale OCI variants unavailable", async () => {
     // Plan::argv/preview: preview args have no local cache path; OCI carries its pin in the identifier.
-    const npm = { ...preview, package: npmPkg, entry: { command: "npx", env: {}, args: npmInstalled().args.filter(a => !a.startsWith("--prefix=")) },
+    const npm = { ...preview, package: npmPkg, entry: { command: "npx", env: {}, args: npmInstalled().args },
       requiredExecutables: ["npx", "node"], cacheEnv: "npm_config_cache" };
     const plans = [preview, npm, ...["docker.io/example/time:1.0.0", "docker.io/example/time@sha256:" + "e".repeat(64)].map(identifier => ({
       planRevision: REV, package: { registryType: "oci", identifier, version: null },
@@ -85,7 +96,10 @@ describe("MCP marketplace port", () => {
     }))];
     const result = { id, title: "Time", description: "", unavailableReason: null,
       packages: [...plans.map((plan, index) => ({ index, plan })), { index: 4, unavailableReason: "invalid_package_pin" }] };
-    expect(await deps(() => ({ ok: true, result })).port.card(id)).toEqual({ ok: true, value: result });
+    expect(await deps(() => ({ ok: true, result })).port.card(id)).toEqual({ ok: true, value: { ...result,
+      packages: [{ index: 0, plan: preview }, { index: 1, plan: npm }, { index: 2, unavailableReason: "unsupported_registry" },
+        { index: 3, unavailableReason: "unsupported_registry" }, { index: 4, unavailableReason: "invalid_package_pin" }],
+    } });
     for (const plan of [preview, npm]) {
       const malformed = { ...result, packages: [{ index: 0, plan: { ...plan, package: { ...plan.package, version: null } } }] };
       expect(await deps(() => ({ ok: true, result: malformed })).port.card(id)).toMatchObject({ ok: false, code: "invalid_response" });
@@ -99,6 +113,15 @@ describe("MCP marketplace port", () => {
   ])("does not trust %s", async (_, result) => {
     const t = deps(() => ({ ok: true, result }));
     expect(await t.port.card(id)).toMatchObject({ ok: false, code: "invalid_response" });
+  });
+
+  it.each(["oci", "docker"])("refuses a stale %s draft without sending or rereading", async registryType => {
+    const t = deps(() => { throw Error("Unexpected send"); });
+    const stale = { ...draft, package: { registryType, identifier: "example/time:1.0.0", version: null } };
+    expect(await t.port.probe(stale)).toMatchObject({ ok: false, code: "mcp_marketplace_plan_changed" });
+    expect(await t.port.install({ ...request, draft: stale })).toMatchObject({ ok: false, code: "mcp_marketplace_plan_changed" });
+    expect(t.sent).toEqual([]);
+    expect(t.rereads()).toBe(0);
   });
 
   it("passes a service refusal through with its code and sanitized words", async () => {

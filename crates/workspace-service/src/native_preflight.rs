@@ -22,7 +22,7 @@ use serde_json::{json, Map, Value};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -122,6 +122,19 @@ struct Cached {
     facts: Map<String, Value>,
 }
 static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
+
+/// Set at trusted service startup, never from a task or socket request.
+#[derive(Clone, Copy, Default)]
+pub enum DockerProbe {
+    #[default]
+    Enabled,
+    MarketplaceQualification,
+}
+static DOCKER_PROBE: OnceLock<DockerProbe> = OnceLock::new();
+
+fn docker_probe() -> DockerProbe {
+    DOCKER_PROBE.get().copied().unwrap_or_default()
+}
 
 fn environment() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     let mut env: Vec<_> = crate::tool_path::environment().into_iter().collect();
@@ -327,22 +340,43 @@ fn gate(probe: &Probe, home: Option<&Path>) -> Option<Value> {
     without_native_login(marker)
 }
 
+async fn observe_probe(
+    probe: &Probe,
+    docker: DockerProbe,
+    locate: impl FnOnce(&str) -> Option<PathBuf>,
+    home: Option<&Path>,
+    deadline: tokio::time::Instant,
+) -> Result<Outcome, Value> {
+    if probe.kind == Kind::Docker && matches!(docker, DockerProbe::MarketplaceQualification) {
+        return Err(json!({"status":"not_applicable","source":"mcp_marketplace_qualification"}));
+    }
+    if let Some(value) = gate(probe, home) {
+        return Err(value);
+    }
+    Ok(
+        run(locate(probe.program), probe.args, None, deadline, false)
+            .await
+            .0,
+    )
+}
+
 /// Host facts (logins, sudo, Docker), refreshed now within `deadline`. A probe that
 /// timed out reuses its cached value, marked with its age.
-async fn host(deadline: tokio::time::Instant) -> Map<String, Value> {
+async fn host(
+    deadline: tokio::time::Instant,
+    docker: DockerProbe,
+    locate: impl Fn(&str) -> Option<PathBuf> + Copy,
+) -> Map<String, Value> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute());
-    let runs = PROBES.iter().map(|p| {
-        let gated = gate(p, home.as_deref());
+    let runs = PROBES.iter().map(|probe| {
+        let home = home.as_deref();
         async move {
-            let result = match gated {
-                Some(value) => Err(value),
-                None => Ok(run(locate(p.program), p.args, None, deadline, false)
-                    .await
-                    .0),
-            };
-            (p, result)
+            (
+                probe,
+                observe_probe(probe, docker, locate, home, deadline).await,
+            )
         }
     });
     let results = futures::future::join_all(runs).await;
@@ -392,29 +426,33 @@ async fn host(deadline: tokio::time::Instant) -> Map<String, Value> {
 /// background recheck. Exit code only, like the whole preflight; the cache keeps the
 /// fresh value. `None` names no probe.
 pub(crate) async fn recheck(name: &str) -> Option<Value> {
-    let probe = PROBES.iter().find(|p| p.name == name)?;
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute());
-    recheck_at(name, locate(probe.program), home.as_deref()).await
+    recheck_with(name, docker_probe(), locate, home.as_deref()).await
 }
 
 /// [`recheck`] with an explicit program and native home (tests pass fakes).
+#[cfg(test)]
 pub(crate) async fn recheck_at(
     name: &str,
     program: Option<PathBuf>,
     home: Option<&Path>,
 ) -> Option<Value> {
+    recheck_with(name, DockerProbe::Enabled, |_| program, home).await
+}
+
+async fn recheck_with(
+    name: &str,
+    docker: DockerProbe,
+    locate: impl FnOnce(&str) -> Option<PathBuf>,
+    home: Option<&Path>,
+) -> Option<Value> {
     let probe = PROBES.iter().find(|p| p.name == name)?;
-    let value = match gate(probe, home) {
-        Some(value) => value,
-        None => {
-            let deadline = tokio::time::Instant::now() + BUDGET;
-            fact(
-                probe.kind,
-                &run(program, probe.args, None, deadline, false).await.0,
-            )
-        }
+    let deadline = tokio::time::Instant::now() + BUDGET;
+    let value = match observe_probe(probe, docker, locate, home, deadline).await {
+        Err(value) => value,
+        Ok(outcome) => fact(probe.kind, &outcome),
     };
     if value["status"] != "unknown_timeout" {
         let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -444,22 +482,37 @@ pub(crate) fn has_access(fact: &Value) -> bool {
     )
 }
 
-/// Fill the host-fact cache once per service start, in the background. Never fails.
-pub fn warm() {
+/// Set the process-wide preflight policy before binding the service, and fill the
+/// host-fact cache in the background.
+pub fn warm(docker: DockerProbe) -> std::io::Result<()> {
+    DOCKER_PROBE
+        .set(docker)
+        .map_err(|_| std::io::Error::other("preflight_already_started"))?;
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(async {
-            // Let the owner's tool search path resolve first.
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            host(tokio::time::Instant::now() + BUDGET).await;
-        });
+        handle.spawn(warm_host(docker_probe(), locate));
     }
+    Ok(())
+}
+
+async fn warm_host(docker: DockerProbe, locate: impl Fn(&str) -> Option<PathBuf> + Copy) {
+    // Let the owner's tool search path resolve first.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    host(tokio::time::Instant::now() + BUDGET, docker, locate).await;
 }
 
 /// All facts for a task in `root`, within [`BUDGET`].
 pub async fn facts(root: &Path) -> Value {
+    facts_with(root, docker_probe(), locate).await
+}
+
+async fn facts_with(
+    root: &Path,
+    docker: DockerProbe,
+    locate: impl Fn(&str) -> Option<PathBuf> + Copy,
+) -> Value {
     let started = tokio::time::Instant::now();
     let deadline = started + BUDGET;
-    let (host, git) = tokio::join!(host(deadline), git(root, deadline));
+    let (host, git) = tokio::join!(host(deadline, docker, locate), git(root, deadline));
     let mut facts = host;
     facts.insert("git".into(), git);
     facts.insert(
@@ -672,14 +725,68 @@ u UU N... 1 2 3 4 a b c conflict\n? new.txt\n? other\n";
         assert_eq!((outcome, out), (Outcome::Exit(3), b"hi\n".to_vec()));
     }
 
-    /// The whole preflight of a Git fixture finishes within the budget and records
-    /// every fact, whatever this host has installed.
+    #[tokio::test(start_paused = true)]
+    async fn marketplace_warmup_refresh_and_recheck_never_resolve_docker() {
+        use std::cell::Cell;
+
+        let looked_up_sudo = Cell::new(0);
+        let locate = |program: &str| {
+            assert_ne!(
+                program, "docker",
+                "Marketplace preflight must skip Docker lookup"
+            );
+            if program == "sudo" {
+                looked_up_sudo.set(looked_up_sudo.get() + 1);
+            }
+            None
+        };
+        let mode = DockerProbe::MarketplaceQualification;
+        warm_host(mode, locate).await;
+        assert_eq!(looked_up_sudo.get(), 1);
+        let facts = facts_with(Path::new("/nonexistent"), mode, locate).await;
+        assert_eq!(looked_up_sudo.get(), 2);
+        let expected = json!({"status":"not_applicable","source":"mcp_marketplace_qualification"});
+        assert_eq!(facts["docker"], expected);
+        assert!(!has_access(&facts["docker"]));
+        assert_eq!(facts["sudo"]["status"], "not_installed");
+        assert_eq!(
+            recheck_with("docker", mode, locate, None).await,
+            Some(expected)
+        );
+    }
+
+    #[tokio::test]
+    async fn ordinary_docker_probe_still_resolves_and_executes_the_program() {
+        let probe = PROBES
+            .iter()
+            .find(|probe| probe.kind == Kind::Docker)
+            .unwrap();
+        let outcome = observe_probe(
+            probe,
+            DockerProbe::default(),
+            |program| {
+                assert_eq!(program, "docker");
+                Some(PathBuf::from("/bin/true"))
+            },
+            None,
+            tokio::time::Instant::now() + BUDGET,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fact(Kind::Docker, &outcome),
+            json!({"status":"available","exit":0})
+        );
+    }
+
+    /// The full preflight remains bounded and preserves all fact keys with an
+    /// offline resolver, regardless of host tools installed.
     #[tokio::test]
     async fn the_whole_preflight_is_bounded_and_complete() {
         let root = std::env::temp_dir().join(format!("cortex-preflight-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let start = Instant::now();
-        let v = facts(&root).await;
+        let v = facts_with(&root, DockerProbe::Enabled, |_| None).await;
         assert!(
             start.elapsed() < BUDGET + Duration::from_millis(500),
             "{:?}",

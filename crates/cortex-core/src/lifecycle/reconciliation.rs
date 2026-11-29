@@ -1455,7 +1455,7 @@ pub fn submit_answer_tx(
             db,
             task,
             "ANSWER_SUBMITTED",
-            json!({"text":text,"not_verified":args["not_verified"],
+            json!({"text":text,"not_verified":args["not_verified"],"actor":actor,
                 "outcomes":if outcomes.is_empty() { Value::Null } else { json!(outcomes) },
                 "strategy":(revision == 0).then(|| json!({"mode":crate::strategy::Mode::Direct.name(),"ground":grounds})),
                 "owner_closed_as_is":owner_closed && !unmet.is_empty()}),

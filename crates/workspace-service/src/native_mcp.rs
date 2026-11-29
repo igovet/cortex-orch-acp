@@ -383,6 +383,9 @@ impl Registry {
     /// session and reported in `withheld`; it never runs with less containment
     /// than its registry entry names (an explicit `"containment": "none"`).
     /// Only an unconfirmed cleanup of an already launched server is an error.
+    /// `core` builds the proxies' authority from the exact registry snapshot this
+    /// attachment reads, so a server the owner added after the host opened is both
+    /// launched and authorized from the same entry (never a stale start-up copy).
     pub(crate) async fn attach(
         &self,
         channel: &Channel,
@@ -392,7 +395,7 @@ impl Registry {
         parent: &Path,
         relay: &Path,
         credentials: impl Fn() -> Result<Credentials, Error>,
-        core: Arc<dyn ExternalCore>,
+        core: impl FnOnce(&Registry) -> Arc<dyn ExternalCore>,
         result: &mut Vec<Attachment>,
         withheld: &mut Vec<Withheld>,
     ) -> Result<(), Error> {
@@ -421,6 +424,7 @@ impl Registry {
                     return Ok(());
                 }
         };
+        let core = core(this);
         for server in &this.servers {
             if server
                 .roles
@@ -755,7 +759,7 @@ impl ExternalCore for CorePort {
         expected: &'a Channel,
         server: &'a str,
         id: Value,
-        digest: String,
+        digests: cortex_engine::external::CallDigests,
         tool: &'a str,
         read_only: bool,
     ) -> cortex_engine::FutureResult<'a, cortex_engine::external::Reservation> {
@@ -795,7 +799,7 @@ impl ExternalCore for CorePort {
                         &credential,
                         &server,
                         &id,
-                        &digest,
+                        (&digests.params, digests.arguments.as_deref()),
                         &tool,
                         read_only,
                     )

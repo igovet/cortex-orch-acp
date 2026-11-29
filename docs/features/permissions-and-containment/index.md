@@ -830,14 +830,17 @@ ended (`before_observation`: `none`, `before_release`, `overlapped` or
 
 ## External MCP
 
-Servers added through the [MCP Marketplace](../mcp-marketplace/index.md) are ordinary registry entries: grants come only from the owner's confirmation at install, never from catalog metadata or annotation hints.
+Servers added through the [MCP Marketplace](../mcp-marketplace/index.md) are ordinary registry entries: grants come only from the owner's confirmation at install, never from catalog metadata or annotation hints. Probe and install reject a repeatable directory that overlaps the package's writable cache; the directory is saved as a read grant only. Catalog npm uses a fixed procfs prefix and inert user/global config paths, not the writable cache or the launch directory, for configuration lookup. This does not add any path grant.
 
 Only the owner-global registry may grant external servers. Project files cannot
 install a server. Each enabled entry must list exact `allowed_tools`; optional
 `read_paths`, `env` and `network` are explicit administrator grants. Read-only roles
 can invoke only the subset named in `read_only_tools`. MCP annotations never grant
-rights. Coordinators receive no external execution servers. Their own tool
-grants remain narrowed to `coordinator_tools` (or `read_only_tools` when unset).
+rights. Coordinators receive no write-capable external tools: their grants are
+narrowed to `coordinator_tools` (or `read_only_tools` when unset), and a server
+with none of those is not attached to a coordinator. Each session start reads the
+owner registry once and both launches and authorizes its servers from that read,
+so an entry added after the project was opened applies without a restart.
 The separate configured-worker inventory is a bounded discovery hint, not a
 grant or proof of successful access. Delegation is appropriate for a capability
 outside the coordinator role, never as a fallback around a denied action.

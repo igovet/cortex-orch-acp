@@ -291,6 +291,11 @@ uses real discovery, registration, install resolution, EngineProcess and ACP
 initialize, checks native binaries' versions, and verifies the root-owned bundle
 remains unchanged. No login, session/new, model prompt or paid call is made.
 This does not qualify sandbox policy, systemd startup or rendered desktop behavior.
+For [Marketplace desktop qualification](verification.md#mcp-marketplace-qualification-matrix),
+run this Docker-backed gate separately with
+`bash scripts/qualify-dev-deb.sh package-engines --archive /absolute/path/to/cortex-workspace-dev_...deb`.
+Pass its evidence directory to Marketplace smoke and drive with `--bundled-evidence`;
+they verify the receipt for the exact Dev archive instead of running the gate again.
 
 ## Bundled Code language servers
 

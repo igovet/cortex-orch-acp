@@ -4,7 +4,7 @@ import { useWs } from "./ctx";
 import { I, Keyed } from "./kit";
 import { ActionBar } from "./layout";
 import { orchTo, useReadOnly } from "./orch-shared";
-import { registryToken, queryProblem, REMOTE_REFUSED, type Answer, type CatalogArgument, type CatalogCard, type CatalogId, type CatalogPlan, type CatalogSummary, type InstallRequest, type InstallResult, type Isolation, type MarketplacePort, type ProbeDraft, type ProbeResult, type Refused, type ToolHint } from "./port/marketplace";
+import { availableCatalogCard, registryToken, queryProblem, REMOTE_REFUSED, type Answer, type CatalogArgument, type CatalogCard, type CatalogId, type CatalogPlan, type CatalogSummary, type InstallRequest, type InstallResult, type Isolation, type MarketplacePort, type ProbeDraft, type ProbeResult, type Refused, type ToolHint } from "./port/marketplace";
 import { Chk, Seg, SetH, Srow } from "./settings-kit";
 
 /** Why a whole catalog card cannot be installed. */
@@ -18,7 +18,7 @@ export const ROW_REASONS: Record<string, string> = {
   invalid_package: "The package record is malformed.",
   stdio_required: "It is not a local process (stdio) server.",
   invalid_package_pin: "Its version is not pinned to one exact release.",
-  unsupported_registry: "It comes from a registry other than npm, PyPI or Docker (OCI).",
+  unsupported_registry: "Only npm and PyPI packages can be installed from the Marketplace. Docker (OCI) is not supported here.",
   unsupported_registry_base: "It uses a registry address other than the default one.",
   unsupported_package_metadata: "It uses runtime hints, or more arguments or variables than supported.",
   unsupported_environment: "Its environment variables are unsupported, repeated or too many.",
@@ -51,7 +51,7 @@ const WORDS: Record<string, string> = {
   mcp_marketplace_probe_empty: "The server started but listed no tools, so there is nothing to grant. It was not installed.",
   mcp_marketplace_probe_failed: "The server did not start, or its tool list was malformed. Nothing was installed. Check the values you entered.",
   mcp_marketplace_probe_timeout: "The server did not list its tools within the time limit. Nothing was installed. A first start can download a lot: try again, or check the network.",
-  mcp_marketplace_probe_cleanup_unconfirmed: "The probe could not confirm that the server stopped, so nothing can be installed from it. Check for a leftover process or container before you try again.",
+  mcp_marketplace_probe_cleanup_unconfirmed: "The probe could not confirm that the server stopped, so nothing can be installed from it. Check for a leftover process before you try again.",
   mcp_marketplace_probe_required: "The probe expired or no longer matches these inputs. Probe again.",
   mcp_marketplace_grants_unconfirmed: "Confirm the allowed tools and the read-only tools first.",
   mcp_marketplace_grants_invalid: "The chosen tools do not match what the probe listed. Probe again.",
@@ -79,22 +79,18 @@ const bytes = (text: string) => new TextEncoder().encode(text).length;
 const key = (id: CatalogId) => `${id.name}@${id.version}`;
 /** A name for the list from the record's: its last part, in the characters a server name may use. */
 export const suggestName = (record: string) => (record.split("/").at(-1) ?? record).replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[^A-Za-z0-9]+/, "").slice(0, 64) || "server";
-const DOCKER_CHOICES: Record<string, readonly string[]> = { "--log-level": ["debug", "info", "warn", "error"], "--log-format": ["text", "json"] };
 const NUMBER = /^\+?(\d+\.?\d*|\.\d+)([eE]\+?-?\d+)?$/;
-const choicesFor = (arg: CatalogArgument, docker: boolean) => docker && arg.name != null && Object.hasOwn(DOCKER_CHOICES, arg.name) ? DOCKER_CHOICES[arg.name] : null;
-export function argumentProblem(arg: CatalogArgument, value: string, docker = false): string | null {
+export function argumentProblem(arg: CatalogArgument, value: string): string | null {
   if (!value) return arg.required ? "Required." : null;
   if (bytes(value) > 1024) return "At most 1,024 bytes.";
   if (value.startsWith("-")) return "Cannot start with a dash.";
   if (!ARG.test(value)) return "Use only letters, digits and . _ - / : +";
   if (arg.format === "filepath" && !value.startsWith("/")) return "Enter an absolute path, starting with /.";
   if (arg.format === "number" && (!NUMBER.test(value) || !Number.isFinite(Number(value)))) return "Enter a decimal number such as 12 or 1.5.";
-  const choices = choicesFor(arg, docker);
-  if (choices && !choices.includes(value)) return `Use one of: ${choices.join(", ")}.`;
   if (arg.format === "boolean" && value !== "true" && value !== "false") return "Enter true or false.";
   return null;
 }
-const REGISTRY: Record<string, string> = { npm: "npm", pypi: "PyPI", oci: "Docker" };
+const REGISTRY: Record<string, string> = { npm: "npm", pypi: "PyPI" };
 const HINTS: Record<string, string> = { read: "Server says: read-only", destructive: "Server says: destructive" };
 const argLabel = (a: CatalogArgument) => a.name ?? `Argument ${a.index + 1}`;
 
@@ -165,7 +161,7 @@ export function Catalog(props: { taken: () => string[]; dirty: () => boolean }) 
     setOpened(id); setCard({}); setInstalling(null);
     const r = await port.card(id);
     if (n !== cardSeq) return;
-    setCard(r.ok ? { card: r.value } : { error: words(r) });
+    setCard(r.ok ? { card: availableCatalogCard(r.value) } : { error: words(r) });
   };
   const close = () => { ++cardSeq; setOpened(null); setCard({}); setInstalling(null); };
   const installOff = () => !mp()?.local || m().kind === "remote" ? REMOTE_REFUSED : readOnly();
@@ -242,14 +238,13 @@ type Proof = { draft: ProbeDraft; result: ProbeResult; expiresAt: number };
 function Wizard(props: { card: CatalogCard; index: number; plan: CatalogPlan; port: MarketplacePort; taken: () => string[]; dirty: () => boolean; off: () => string | undefined; onCancel: () => void; onReload: () => void; onInstalled: (name: string) => void }) {
   const ws = useWs();
   const plan = props.plan;
-  const docker = plan.package.registryType === "oci" || plan.requiresNone;
   const envNames = Object.keys(plan.environment).sort();
   const open = plan.arguments.filter(a => a.value === null);
   const literal = plan.arguments.filter(a => a.value !== null);
   const [name, setName] = createSignal(suggestName(props.card.id.name));
   const [env, setEnv] = createSignal<Record<string, string>>({});
   const [args, setArgs] = createSignal<Record<string, string>>({});
-  const [isolation, setIsolation] = createSignal<Isolation>(plan.requiresNone || !plan.isolationChoices.includes("contained") ? "none" : "contained");
+  const [isolation, setIsolation] = createSignal<Isolation>(!plan.isolationChoices.includes("contained") ? "none" : "contained");
   const [consent, setConsent] = createSignal(false);
   const [phase, setPhase] = createSignal<"inputs" | "probing" | "tools" | "installing">("inputs");
   const [proof, setProof] = createSignal<Proof | null>(null);
@@ -311,7 +306,7 @@ function Wizard(props: { card: CatalogCard; index: number; plan: CatalogPlan; po
       else if (bytes(v) > 16384) out.push({ path: `env.${e}`, message: "At most 16,384 bytes." });
       else if (n.includes(v) || Object.values(given).some(a => a.includes(v))) out.push({ path: `env.${e}`, message: "Do not reuse this value in the server name or an argument." });
     }
-    for (const a of open) { const p = argumentProblem(a, own(given, String(a.index)) ?? "", docker); if (p) out.push(p === "Required." ? { path: `arg.${a.index}`, message: `Enter ${argLabel(a)}.`, missing: true } : { path: `arg.${a.index}`, message: p }); }
+    for (const a of open) { const p = argumentProblem(a, own(given, String(a.index)) ?? ""); if (p) out.push(p === "Required." ? { path: `arg.${a.index}`, message: `Enter ${argLabel(a)}.`, missing: true } : { path: `arg.${a.index}`, message: p }); }
     return out;
   });
   const shown = (path: string) => problems().find(p => p.path === path && !p.missing)?.message;
@@ -420,7 +415,7 @@ function Wizard(props: { card: CatalogCard; index: number; plan: CatalogPlan; po
       <div class="surface">
         <For each={literal}>{a => <Srow t={argLabel(a)} d="Set by the catalog."><span class="mono">{a.value}</span></Srow>}</For>
         <For each={open}>{a => <div class="ws-pad ws-fld">
-          <span class="lab"><span class="mono">{argLabel(a)}</span> <span class="cap muted">{a.required ? "Required" : "Optional"}, {choicesFor(a, docker) ? `one of ${choicesFor(a, docker)!.join(", ")}` : a.format === "filepath" ? "absolute path" : a.format === "boolean" ? "true or false" : a.format}. Not hidden: never put a secret here.</span></span>
+          <span class="lab"><span class="mono">{argLabel(a)}</span> <span class="cap muted">{a.required ? "Required" : "Optional"}, {a.repeated ? "one existing directory by absolute path, readable but not writable by the server (the catalog allows several; one is supported here)" : a.format === "filepath" ? "absolute path" : a.format === "boolean" ? "true or false" : a.format}. Not hidden: never put a secret here.</span></span>
           <input class="inp mono" autocomplete="off" spellcheck={false} aria-label={`Argument ${argLabel(a)}`} value={own(args(), String(a.index)) ?? ""} disabled={busy()} onInput={e => setArgValue(a.index, e.currentTarget.value)} />
           <Show when={shown(`arg.${a.index}`)}>{p => <span class="ws-err" data-problem="">{p()}</span>}</Show>
         </div>}</For>
@@ -428,14 +423,14 @@ function Wizard(props: { card: CatalogCard; index: number; plan: CatalogPlan; po
     </Show>
     <SetH title="Isolation" />
     <div class="surface">
-      <Srow t="Where it runs" d={isolation() === "contained" ? "In the sandbox: files are limited to the package's private cache. The network is not limited." : docker ? "Docker servers run only without the sandbox: Docker and the container act with your rights." : "Without the sandbox, the server runs as you, with your full user rights."}>
+      <Srow t="Where it runs" d={isolation() === "contained" ? "In the sandbox: files are limited to the package's private cache. The network is not limited." : "Without the sandbox, the server runs as you, with your full user rights."}>
         <Seg label="Where it runs" value={isolation()} disabled={busy() ? "Wait for the current step to finish" : undefined} options={[
-          { id: "contained", label: "In the sandbox", off: plan.isolationChoices.includes("contained") ? undefined : "Docker servers run only without the sandbox" },
+          { id: "contained", label: "In the sandbox", off: plan.isolationChoices.includes("contained") ? undefined : "This package does not support the sandbox" },
           { id: "none", label: "Without the sandbox", off: plan.isolationChoices.includes("none") ? undefined : "This package runs only in the sandbox" },
         ] as const} onChange={x => { setIsolation(x); setConsent(false); invalidate(); }} />
       </Srow>
       <Show when={needsConsent()}>
-        <Srow t="Run without the sandbox" d={docker ? "I understand that this server runs through Docker without the sandbox, with my rights and outside any containment." : "I understand that this server runs without the sandbox, as me, and can read and change my files."}>
+        <Srow t="Run without the sandbox" d="I understand that this server runs without the sandbox, as me, and can read and change my files.">
           <label class="ws-check"><Chk label="Run without the sandbox" checked={consent()} disabled={busy() ? "Wait for the current step to finish" : undefined} onChange={on => { setConsent(on); invalidate(); }} /><span>I agree</span></label>
         </Srow>
       </Show>
