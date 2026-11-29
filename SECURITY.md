@@ -1369,6 +1369,8 @@ the original identities. Earlier stray tasks and conflicting identities are neve
 
 Cross-task inspection is a coordinator-only read boundary. `sprint_graph` and `sprint_task_result` are bound to the authenticated task's materialized sprint. They expose bounded relationships, durable outcomes and immutable published reports, without private prompts, attachments, drafts or raw runtime logs. For report bindings, the runtime compares the exact ID and digest with completed assignments and treats a reopened revision as historical. Each report page validates the retained digest. Code availability uses matching write receipts and exact bytes for `confirmed`; absent or ambiguous evidence stays `unknown`. These reads grant no mutation, acceptance, merge or scheduler authority.
 
+A worker can read a predecessor report by ID only through a verified input bound to the current consumer revision. The service checks producer eligibility and the immutable content digest for each page.
+
 For typed sprint handoff, an administrative close preserves a producer’s qualification only with an explicit certified closure after verified completion of the same generation and confirmed process settlement. Forced finishes and uncertified closures block handoff. The runtime still checks the exact immutable bytes, independent reviewer coverage and retained verification. Rework creates a new evidence boundary.
 
 Required report reads are scoped to one task, assignment, engine attempt and

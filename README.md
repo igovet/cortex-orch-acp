@@ -1488,6 +1488,8 @@ card](docs/cortex-workspace/SCREENS.md#owner-action-card).
 
 [MIT](LICENSE)
 
+Workers can open a verified sprint input by the report ID in their assignment, including when a predecessor task published it.
+
 Codex and Claude discover Cortex tools through `tools_discover`. Engines can issue separate independent read calls in the same turn or group eligible Cortex reads in `read_batch`. Workers can hand a long foreground command back to the runtime and resume with its terminal receipt. Its reference also supports a status read while other work continues. With project read access, workers can also wait for an existing external job's status file in their checkout. Cortex observes the producer's status and resumes the worker when the wait ends. See [tool discovery and waits](docs/features/tool-discovery-and-read-batch/index.md).
 
 Workspace restores unsent conversation text on the same device when the same

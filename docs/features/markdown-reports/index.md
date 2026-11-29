@@ -109,5 +109,7 @@ private store paths. The runtime records source revisions, candidate digests,
 requirement revisions and attempt identity so stale evidence can be invalidated
 without rewriting the original report.
 
+A worker can also use `read_report` with the exact ID of a published report bound as an input to its current sprint task revision. Each page uses the verified producer report and its bound digest. Reopening the producer or changing the binding invalidates that access.
+
 The public operation contracts are the advertised tool schemas in `crates/cortex-engine/src/schema.rs`.
 The focused lifecycle tests are in `crates/cortex-core/tests` (`publication.rs`, `publication_parity.rs`).
