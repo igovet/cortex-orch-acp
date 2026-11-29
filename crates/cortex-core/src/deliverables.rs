@@ -495,7 +495,7 @@ pub fn ready(store: &Store, db: &Connection, project: &str, task: &str) -> Readi
     Ok(Ok(bindings))
 }
 
-fn last_binding(db: &Connection, runtime: &str) -> CoreResult<Value> {
+fn latest_binding(db: &Connection, runtime: &str) -> CoreResult<Option<Value>> {
     let raw: Option<String> = db
         .query_row(
             "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='SPRINT_INPUTS_BOUND'
@@ -504,8 +504,71 @@ fn last_binding(db: &Connection, runtime: &str) -> CoreResult<Value> {
             |r| r.get(0),
         )
         .optional()?;
-    serde_json::from_str(&raw.ok_or(CoreError::Refused("deliverable_binding_missing"))?)
-        .map_err(Into::into)
+    raw.map(|raw| serde_json::from_str(&raw).map_err(Into::into))
+        .transpose()
+}
+
+fn last_binding(db: &Connection, runtime: &str) -> CoreResult<Value> {
+    latest_binding(db, runtime)?.ok_or(CoreError::Refused("deliverable_binding_missing"))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct BoundReport {
+    pub task_id: String,
+    pub report_id: String,
+    pub sha256: String,
+}
+
+/// Resolve a report through the consumer's retained binding for its current revision.
+pub fn bound_report_for_consumer(
+    store: &Store,
+    db: &Connection,
+    runtime: &str,
+    report_id: &str,
+) -> CoreResult<Option<BoundReport>> {
+    let Some(binding) = latest_binding(db, runtime)? else {
+        return Ok(None);
+    };
+    let (_, revision) = crate::lifecycle::domain::task_tx(db, runtime)?;
+    if binding["revision"].as_i64() != Some(revision) {
+        return Ok(None);
+    }
+    let invalid = || CoreError::Refused("invalid_deliverable_binding");
+    let mut matching = binding["inputs"]
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .filter(|input| input["report_id"].as_str() == Some(report_id))
+        .peekable();
+    if matching.peek().is_none() {
+        return Ok(None);
+    }
+    let (project, task) = runtime_binding(db, runtime)?.ok_or_else(invalid)?;
+    let contract = contract(db, &project, &task)?.ok_or_else(invalid)?;
+    let sprint = contract["sprintId"].as_str().ok_or_else(invalid)?;
+    let declared = inputs(&contract).ok_or_else(invalid)?;
+    let mut selected = None;
+    for retained in matching {
+        let requirement: Input = serde_json::from_value(retained["requirement"].clone())?;
+        if !declared.contains(&requirement) {
+            return Err(CoreError::Refused("deliverable_not_required"));
+        }
+        let (current, _) = resolve(store, db, &project, sprint, &requirement, false)?
+            .map_err(|issue| CoreError::Refused(issue.code))?;
+        if current != *retained {
+            return Err(CoreError::Refused("deliverable_binding_changed"));
+        }
+        let report = BoundReport {
+            task_id: current["runtime_id"].as_str().ok_or_else(invalid)?.into(),
+            report_id: report_id.into(),
+            sha256: current["sha256"].as_str().ok_or_else(invalid)?.into(),
+        };
+        if selected.as_ref().is_some_and(|previous| previous != &report) {
+            return Err(invalid());
+        }
+        selected = Some(report);
+    }
+    Ok(selected)
 }
 
 fn token(input: &Value) -> String {
