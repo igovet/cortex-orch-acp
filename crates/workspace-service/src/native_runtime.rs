@@ -964,13 +964,19 @@ impl Runtime {
                         // A lost worker's wait that can never continue is closed
                         // here, or the driver would wait on it forever.
                         cortex_core::lifecycle::waits::cancel_lost_tx(db, &t)?;
-                        Ok(cortex_core::lifecycle::domain::task_tx(db, &t)?.0
-                            == cortex_core::TaskState::WaitingUser
-                            || cortex_core::lifecycle::waits::projection_tx(db, &t)?
-                                .iter()
-                                .any(|w| {
-                                    w["status"] == "open" && w["continuation_required"] == true
-                                }))
+                        let mut waiting = cortex_core::lifecycle::domain::task_tx(db, &t)?.0
+                            == cortex_core::TaskState::WaitingUser;
+                        let now = cortex_core::now();
+                        for mut wait in cortex_core::lifecycle::waits::projection_tx(db, &t)? {
+                            if wait["status"] != "open" || wait["continuation_required"] != true {
+                                continue;
+                            }
+                            // Pause revoked the old session, so its own loop
+                            // cannot recheck a preserved access reservation.
+                            cortex_core::scheduler::policy::poll_access_tx(db, &mut wait, &now)?;
+                            waiting |= wait["status"] == "open";
+                        }
+                        Ok(waiting)
                     })?
                     .await
                     .map_err(|_| CoreError::Refused("native_host_closed"))??;
