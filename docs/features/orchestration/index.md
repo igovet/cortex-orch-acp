@@ -1441,15 +1441,13 @@ request automatically only when all paths pass safety and role checks, queued
 and applied owner deny-write restrictions, and current writer-reservation
 checks. Existing grants and plan scope remain unchanged; no partial grant occurs.
 A refusal parks only that assignment for a runtime decision continuation, never
-a user access question. Active-writer conflicts get three runtime rechecks after
-persisted delays of 1, 2 and 4 seconds (module-level, test-injectable
-`RETRY_DELAYS_SECONDS`); deadlines and attempt indices persist in wait events.
+a user access question. Ordinary writer conflicts retry with delays capped at four seconds. Wait events retain the deadline and attempt number.
 The live worker session wakes at each persisted deadline and reconciles the wait
 without sleeping under a database lock. A due wait is therefore processed even
 when the task has no other runnable node.
 Scheduling can deliver a check later than its deadline; there is no catch-up
 busy loop. A successful check grants transactionally and continues the same
-healthy session. A queued request can yield priority to a worker whose existing reservations must be released for it to proceed. Every live file reservation still applies.
+healthy session. A queued request can yield priority to a worker whose existing reservations must be released for it to proceed. Every live file reservation still applies. If workers hold files that each other needs, the runtime returns an `access_deadlock` decision to a worker so it can change course.
 Private/non-canonical/unsafe paths, owner deny-write policy and read-only roles
 return runtime denials immediately, without retries. Authority loss cancels or
 orphans the continuation.
