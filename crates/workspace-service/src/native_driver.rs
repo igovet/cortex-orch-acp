@@ -102,6 +102,44 @@ pub(crate) fn review_reading(
     packet["predecessor_reading"] = json!(cortex_core::assignment_brief::REVIEW_READING_RULE);
     Ok(())
 }
+fn retry_stopped_workers(db: &rusqlite::Transaction<'_>, task: &str) -> CoreResult<bool> {
+    lifecycle::waits::cancel_lost_tx(db, task)?;
+    let now = cortex_core::now();
+    let mut preserved_wait = false;
+    for mut wait in lifecycle::waits::projection_tx(db, task)? {
+        if wait["status"] == "open" && wait["continuation_required"] == true {
+            // The prior worker session is gone. Reuse the normal access policy
+            // and backoff so a saved reservation can reach ready.
+            scheduler::policy::poll_access_tx(db, &mut wait, &now)?;
+            preserved_wait |= wait["status"] == "open";
+        }
+    }
+    let stopped = db.prepare(
+        "SELECT n.assignment_ref,p.attempt_id FROM runtime_nodes n
+        JOIN runtime_tasks t USING(task_id)
+        JOIN delegation_provisioning p ON p.task_id=n.task_id AND p.idempotency_key=n.assignment_ref
+        WHERE n.task_id=? AND n.revision=t.revision AND n.status='running' AND n.result_json IS NULL
+        AND p.status='terminated'",
+    )?
+        .query_map([task], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (assignment, attempt) in stopped {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| CoreError::Refused("clock_unavailable"))?.as_secs_f64();
+        match scheduler::retry::retry_lost_tx(db, task, &scheduler::retry::RetryObservation {
+            assignment: &assignment, attempt: Some(&attempt), process: ProcessObservation::ConfirmedExited,
+            now, window: crate::native_runtime::retry_window(),
+        }) {
+            // This refusal precedes any retry mutation; other stopped siblings
+            // can still continue in the same transaction.
+            Err(error) if error.code() == "worker_wait_not_ready" => preserved_wait = true,
+            Err(error) => return Err(error),
+            Ok(_) => {}
+        }
+    }
+    Ok(preserved_wait)
+}
+
 impl NativeHost {
     /// Claim only newly-ready execution nodes after one worker releases a slot.
     /// This deliberately avoids the full `advance_step` path, which observes the
@@ -121,6 +159,7 @@ impl NativeHost {
                 return Ok(Vec::new());
             }
             cortex_core::deliverables::continue_tx(store, db, &t)?;
+            retry_stopped_workers(db, &t)?;
             // Publish localized obstacle state even when owner steering prevents a
             // refill; only the next claim must wait for that steering boundary.
             lifecycle::obstacles::classify_failed_tx(db, &t)?;
@@ -233,21 +272,7 @@ impl NativeHost {
                         ownership::check_tx(db,&t,&o)?;
                         if domain::task_tx(db,&t)?.0!=state{return Err(CoreError::Refused("native_state_changed"));}
                         cortex_core::deliverables::continue_tx(store, db, &t)?;
-                        // A retained owned wait permits a fresh retry; missing or
-                        // ambiguous process evidence never does. This also works
-                        // after reopening midway through an unfinished review.
-                        let stopped=db.prepare("SELECT n.assignment_ref,p.attempt_id FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
-                            JOIN delegation_provisioning p ON p.task_id=n.task_id AND p.idempotency_key=n.assignment_ref
-                            WHERE n.task_id=? AND n.revision=t.revision AND n.status='running' AND n.result_json IS NULL
-                            AND p.status='terminated'")?
-                            .query_map([&t],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<Result<Vec<_>,_>>()?;
-                        for (assignment,attempt) in stopped{
-                            scheduler::retry::retry_lost_tx(db,&t,&scheduler::retry::RetryObservation{
-                                assignment:&assignment,attempt:Some(&attempt),process:ProcessObservation::ConfirmedExited,
-                                now:std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_|CoreError::Refused("clock_unavailable"))?.as_secs_f64(),
-                                window:crate::native_runtime::retry_window()
-                            })?;
-                        }
+                        let preserved_wait = retry_stopped_workers(db, &t)?;
                         let active:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM capacity_reservations WHERE task_id=? AND kind=\'worker\' AND state!=\'released\')",[&t],|r|r.get(0))?;
                         match state{
                             TaskState::PlanReady=>{
@@ -380,6 +405,9 @@ impl NativeHost {
                         // Keep the stage and graph intact while the driver waits.
                         if assignments.is_empty() && !active && !lifecycle::obstacles::parked(db,&t)?.is_empty() {
                             return Ok(json!({"state":current,"assignments":[],"obstacleWait":true}));
+                        }
+                        if assignments.is_empty() && preserved_wait {
+                            return Ok(json!({"state":current,"assignments":[],"preservedWait":true}));
                         }
                         let conflict = assignments.is_empty() && scheduler::policy::write_conflict_tx(db,&t)?.is_some();
                         Ok(json!({"state":current,"revision":domain::task_tx(db,&t)?.1,"assignments":assignments,"writeConflict":conflict}))

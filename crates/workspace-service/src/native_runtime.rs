@@ -961,22 +961,8 @@ impl Runtime {
                     .host
                     .executor
                     .write(move |db| {
-                        // A lost worker's wait that can never continue is closed
-                        // here, or the driver would wait on it forever.
-                        cortex_core::lifecycle::waits::cancel_lost_tx(db, &t)?;
-                        let mut waiting = cortex_core::lifecycle::domain::task_tx(db, &t)?.0
-                            == cortex_core::TaskState::WaitingUser;
-                        let now = cortex_core::now();
-                        for mut wait in cortex_core::lifecycle::waits::projection_tx(db, &t)? {
-                            if wait["status"] != "open" || wait["continuation_required"] != true {
-                                continue;
-                            }
-                            // Pause revoked the old session, so its own loop
-                            // cannot recheck a preserved access reservation.
-                            cortex_core::scheduler::policy::poll_access_tx(db, &mut wait, &now)?;
-                            waiting |= wait["status"] == "open";
-                        }
-                        Ok(waiting)
+                        Ok(cortex_core::lifecycle::domain::task_tx(db, &t)?.0
+                            == cortex_core::TaskState::WaitingUser)
                     })?
                     .await
                     .map_err(|_| CoreError::Refused("native_host_closed"))??;
@@ -1012,6 +998,15 @@ impl Runtime {
                         _ = self.wake.notified() => {},
                         _ = cancelled.changed() => {},
                         _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {},
+                    }
+                    continue;
+                }
+                if step["preservedWait"] == true {
+                    let mut cancelled = cancelled.clone();
+                    tokio::select! {
+                        _ = self.wake.notified() => {},
+                        _ = cancelled.changed() => {},
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
                     }
                     continue;
                 }
