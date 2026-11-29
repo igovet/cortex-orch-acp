@@ -395,7 +395,14 @@ impl ExternalProxy {
     /// The newest non-empty stderr line of the server, made safe to show: control
     /// characters dropped, long or credential-like words replaced, 160 characters at most.
     pub fn stderr_line(&self) -> Option<String> {
+        self.stderr_line_redacting(&[])
+    }
+    /// Do not expose a configured value just because it lacks a credential label.
+    pub fn stderr_line_redacting(&self, values: &[String]) -> Option<String> {
         let text = self.stderr_tail.lock().ok()?;
+        if values.iter().any(|v| !v.is_empty() && text.contains(v)) {
+            return Some("<redacted>".into());
+        }
         let line = text.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
         // A credential-looking word hides itself and the word after it.
         let mut hide_next = false;

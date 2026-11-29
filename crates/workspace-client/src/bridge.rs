@@ -346,6 +346,8 @@ impl Bridge {
         }
         let deadline = if method == "projects.activate" {
             ACTIVATION_DEADLINE
+        } else if workspace_protocol::mcp_marketplace::is_probe(method, &params) {
+            workspace_protocol::mcp_marketplace::CLIENT_BUDGET
         } else if method.starts_with("projectRelease.") {
             Duration::from_secs(110)
         } else {
@@ -997,6 +999,26 @@ mod tests {
             .rpc("machine.call", json!({"op":"product.task","projectId":"p","params":{"action":"accept"}}))
             .await;
         assert_eq!(accept.unwrap_err(), "service_disconnected");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn marketplace_probe_has_a_longer_but_bounded_transport_deadline() {
+        use serde_json::json;
+        use std::{sync::Arc, time::Duration};
+        let slow = Bridge::new(Arc::new(Slow(Some(Duration::from_secs(90)))));
+        let probe = || json!({"op":workspace_protocol::mcp_marketplace::PROBE,"params":{}});
+        assert_eq!(slow.rpc("machine.call", probe()).await.unwrap()["ok"], true);
+        assert_eq!(
+            slow.rpc("machine.call", json!({"op":"config.mcp.discover","params":{}}))
+                .await
+                .unwrap_err(),
+            "service_timeout"
+        );
+        let too_slow = Bridge::new(Arc::new(Slow(Some(Duration::from_secs(130)))));
+        assert_eq!(
+            too_slow.rpc("machine.call", probe()).await.unwrap_err(),
+            "service_timeout"
+        );
     }
 
     #[test]

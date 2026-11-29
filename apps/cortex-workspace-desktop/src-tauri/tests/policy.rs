@@ -829,6 +829,9 @@ fn every_request_the_real_port_sends_is_allowed() {
             "askpass.answer" => json!({"promptId":"ab12","cancel":true}),
             "owner_actions.list" => json!({}),
             "owner_actions.act" => json!({"projectId":"wp_1","actionId":"oa_1","action":"recheck"}),
+            "releaseQualification.log" => {
+                json!({"projectId":"wp_1","taskId":"wt_1","logId":"a".repeat(64)})
+            }
             "capabilities.get" => json!({"protocol":protocol,"requestId":"read-capabilities"}),
             "reports.read" => {
                 let mut q = query("reports.read");
@@ -885,13 +888,13 @@ fn every_request_the_real_port_sends_is_allowed() {
         "{ops:?}"
     );
     for op in &ops {
-        problems.extend(
-            allowed(
-                "machine.call",
-                json!({"op":op,"projectId":"wp_1","params":{"action":"read"}}),
-            )
-            .err(),
-        );
+        let message = if op.starts_with("config.mcp.marketplace.") {
+            // Marketplace requests do not target a project.
+            json!({"op":op,"params":{}})
+        } else {
+            json!({"op":op,"projectId":"wp_1","params":{"action":"read"}})
+        };
+        problems.extend(allowed("machine.call", message).err());
     }
     // Literal operations the port and the window pass to the transport, the wire reads and native reads it names,
     // the voice and terminal clients, remote access and the window's notifications.

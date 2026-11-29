@@ -1040,6 +1040,27 @@ closed. Descriptions and configured environment values are scrubbed; stderr and 
 never returned or logged. Success, timeout and cancelled futures kill the whole process group; a missing
 containment capability refuses launch. This reuses the cooperative native external-MCP boundary. Unsupported configuration and setup operations receive native refusals.
 
+MCP Marketplace (`config.mcp.marketplace.search`, `.card`, `.probe`, `.install`; see
+[the wire contract](docs/features/mcp-marketplace/index.md)) takes server definitions only from the Official MCP
+Registry. Catalog text is data: it never grants tools, paths, network or consent. Search and card use only
+`/usr/bin/curl` (no shell, cleared environment, HTTPS to a fixed origin, no redirects, 2 MiB limit) and are the only
+operations a paired device may call; probe and install are refused remotely (`remote_operation_refused`) and are
+machine-wide. Only pinned npx, uvx and Docker stdio packages translate; remote (HTTP) records, unpinned or ambiguous
+packages, secret or unsupported arguments and Docker flags other than `-e NAME` are refused. Probe is a bounded
+initialize and tools/list under the chosen isolation (own 120-second budget, no tool call, no registry write);
+every listed tool must have an object `inputSchema` before a proof is issued. Docker cleanup must also be
+confirmed: if forced removal fails after a completed listing, only a successful exact-name absence check on the same
+Docker endpoint can confirm auto-removal. Pending creation or ambiguous cleanup cannot produce a proof.
+Probe still executes publisher code
+as the owner. Contained npx/uvx entries get one private package cache directory as the only read/write grant and
+share the host network (Landlock is not egress control); Docker and `none` run uncontained
+and need explicit owner consent before probe and install. Env values are never placed in argv (Docker uses `-e NAME`),
+responses or evidence, and exact configured values are suppressed in attachment diagnostics. A pin is not package
+authentication. Install requires a matching in-memory probe proof (ten-minute life), two separate owner confirmations
+(`allowedTools`, and a `readOnlyTools` subset), the registry revision, and appends exactly one entry through the
+existing atomic writer; annotation hints never confer read-only authority. Live catalog and real package or container
+launches are not qualified by the offline tests.
+
 Owner `product.task` deletion actions `purge` and `clear_old` now use the native machine action lane and
 shared Rust Core retention boundary. Explicit confirmation, finite numeric cutoff and finished/unarchived
 preview checks precede deletion. Archive and unmerged-work checks retain their refusal order; discard

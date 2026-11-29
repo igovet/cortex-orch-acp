@@ -24,6 +24,7 @@ mod legacy_source;
 mod legacy_source_git;
 pub(crate) mod maintenance;
 mod mcp_discovery;
+mod mcp_marketplace;
 mod mcp_redact;
 pub(crate) mod usage_refresh;
 // Display activity redacts selected tool inputs with the same credential rules.
@@ -301,6 +302,8 @@ pub struct Helper {
     settings: std::sync::Arc<Semaphore>,
     pub(super) actions: std::sync::Arc<Semaphore>,
     owner_accepts: std::sync::Arc<Semaphore>,
+    marketplace_probes: std::sync::Arc<mcp_marketplace::local::Probes>,
+    marketplace_slots: std::sync::Arc<Semaphore>,
     pub(super) sprint_links: std::sync::Arc<Semaphore>,
 }
 impl Default for Helper {
@@ -311,6 +314,8 @@ impl Default for Helper {
             settings: std::sync::Arc::new(Semaphore::new(2)),
             actions: std::sync::Arc::new(Semaphore::new(4)),
             owner_accepts: std::sync::Arc::new(Semaphore::new(1)),
+            marketplace_probes: Default::default(),
+            marketplace_slots: std::sync::Arc::new(Semaphore::new(2)),
             sprint_links: std::sync::Arc::new(Semaphore::new(4)),
         }
     }
@@ -667,6 +672,7 @@ impl crate::Service {
     }
 
     async fn machine_helper(&self, call: MachineCall, scheduler: bool) -> io::Result<Value> {
+        let accepted = tokio::time::Instant::now();
         self.accepting()?;
         // A coordinator page is the session's own retained, cursor-paged history (see
         // `coordinator::read`); it is not one of the native owner's worker rows.
@@ -854,10 +860,16 @@ impl crate::Service {
         let owner_read = owner_read(&call.op, &call.params);
         let owner_accept = workspace_protocol::read::owner_accept_op(&call.op, &call.params);
         let wait_for_reply = owner_read || owner_accept;
-        let deadline = tokio::time::Instant::now() + HELPER_DEADLINE;
+        let probe = call.op == workspace_protocol::mcp_marketplace::PROBE;
+        let deadline = if probe {
+            accepted + workspace_protocol::mcp_marketplace::WORK_BUDGET
+        } else {
+            tokio::time::Instant::now() + HELPER_DEADLINE
+        };
         // Every read has a lane of its own, so a slow read never holds an action's slot.
         let slots = match call.op.as_str() {
             _ if owner_accept => self.helper.owner_accepts.clone(),
+            _ if probe => self.helper.marketplace_slots.clone(),
             "overview" | "project.config.read" | "config.read" => self.helper.settings.clone(),
             "repo.snapshot" => self.helper.inspections.clone(),
             "product.sprint" if call.params["action"] == "live_graph" => self.helper.reads.clone(),
@@ -886,6 +898,7 @@ impl crate::Service {
         let config = self.config.clone();
         let state = config.state_dir.clone();
         let editor = self.editor.clone();
+        let probes = self.helper.marketplace_probes.clone();
         let observe_relocation = (call.op == "repo.file.lease.acquire")
             .then(|| self.relocation_observer(call.project_id.clone().unwrap_or_default()));
         // A sprint deletion pass can outlive the caller that asked for it (its bounded owner
@@ -901,7 +914,7 @@ impl crate::Service {
             let _disk = owner_read.then(cortex_core::io_priority::raised);
             let _waits = owner_read.then(context::owner_read);
             let result = (|| {
-                if owner_accept && send.is_closed() {
+                if (owner_accept || probe) && send.is_closed() {
                     return Err(failure("machine_tool_cancelled"));
                 }
                 let intent = if matches!(call.op.as_str(), "git" | "git_init") {
@@ -930,13 +943,17 @@ impl crate::Service {
                             } else if call.op == "product.task" && call.params["action"] == "archive" {
                                 let root = root.as_deref().ok_or_else(|| native::refuse("project_required", "Unknown project."))?;
                                 task_actions::run_archive(root, project, &state, &call.params, archive_runtime.as_ref()).await
+                            } else if probe {
+                                probes.probe(&config, call.project_id.is_some(), &call.params, deadline.into_std()).await
+                            } else if call.op == "config.mcp.marketplace.install" {
+                                probes.install(&config, call.project_id.is_some(), &call.params, deadline.into_std())
                             } else {
                                 native::run(&call.op, root.as_deref(), project, &state, &call.params, &projects, &config, None, deadline.into_std()).await
                             }
                         } => reply,
                         _ = until => Err(native::refuse("machine_tool_timeout",
                             "The operation deadline expired. A write may have completed; inspect before retrying.")),
-                        _ = send.closed() => Err(native::refuse("machine_tool_cancelled",
+                        _ = send.closed(), if !probe => Err(native::refuse("machine_tool_cancelled",
                             "The caller disconnected. Read the current state before retrying a write.")),
                     }
                 });

@@ -475,8 +475,32 @@ keyring, credential read or project-store change occurs in these native producer
 
 There are no separate MCP add/remove/validate/enable verbs in config.action.
 Those Settings edits already run through native config.save/mcp_servers (whole
-registry edits with validation); explicit config.mcp.discover is also native.
+registry edits with validation); explicit config.mcp.discover is also native. Catalog-driven additions use the
+[MCP Marketplace](#mcp-marketplace) operations instead.
 Neither a new MCP action spelling nor a profile validate verb is invented here.
+
+### MCP Marketplace
+
+The Marketplace adds a stdio server from the Official MCP Registry to the
+machine MCP registry through four `machine.call` operations:
+`config.mcp.marketplace.search`, `.card`, `.probe` and `.install`. Search and card
+read the catalog with the installed `curl` (fixed HTTPS origin, no redirects, 2 MiB
+limit) and are the only operations a paired device may call. Probe starts the
+pinned package under the chosen isolation, requires an object `inputSchema` for
+each listed tool, and writes nothing to the registry. Install, after separate owner confirmation of `allowedTools` and of
+the `readOnlyTools` subset, appends one entry with the revision-checked writer. The
+saved entry is an ordinary registry entry (`command`, `args`, `env`, `containment`,
+`read_paths`, `write_paths`) read by the same loader as hand-written ones; for
+`npx` and `uvx` the only grant is a private package cache directory. Docker entries
+use `docker run -i --rm` with env passed by name and need `containment: none`
+consent. A Docker probe can succeed after auto-removal if the same Docker
+endpoint confirms the exact probe container is absent within the deadline; a
+container Docker is still removing is re-checked briefly (up to 5 seconds).
+Only complete output from a successful query counts: empty for absence, or one
+exact name line to retry. Unexpected output, failure or timeout ends the check
+without proof, even if the query printed the name before failing or stalling.
+Probe has its own 120-second service budget; other operations keep 30 seconds.
+See the [wire contract](features/mcp-marketplace/index.md).
 
 ### Native machine saves
 
@@ -1223,7 +1247,7 @@ Claude and Codex are the configured providers. Claude enables `opus`,
 production. `opencode/*` is the only deny entry and OpenCode has no enabled
 models. `claude-sonnet-5` appears in the automatic candidate list and has
 standard and light policies. It becomes eligible only if the owner enables
-that exact ID. The `seven_day_sonnet` window maps to `claude-sonnet-5`.
+that exact ID. The `seven_day_sonnet` window maps to both `sonnet` and `claude-sonnet-5`. Shared account windows apply automatically. Routing shows reported windows and their model scope. Expand **Advanced quota mappings** to edit exceptions.
 Haiku and Luna retain their high/xhigh/max ladders, with automatic light effort
 bounded to high–xhigh and no stretch into standard testing. Sol and Terra no
 longer list investigation as a preference; that does not prohibit their use

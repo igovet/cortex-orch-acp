@@ -63,6 +63,9 @@ const MACHINE_OPERATIONS: &[&str] = &[
     "config.save",
     "config.action",
     "config.mcp.discover",
+    // Marketplace metadata only. Probing packages and installing a probed draft stay local.
+    "config.mcp.marketplace.search",
+    "config.mcp.marketplace.card",
     "project.config.read",
     "project.config.save",
     // Code and Git reads.
@@ -255,6 +258,26 @@ mod tests {
         assert!(!allowed("machine.call", &json!({"op":7})));
         assert!(!allowed("machine.call", &json!(["op", "overview"])));
         assert!(!machine("brand.new.op", json!({})));
+    }
+
+    #[test]
+    fn marketplace_exposes_only_metadata_to_paired_devices() {
+        for (op, remote) in [
+            ("config.mcp.marketplace.search", true),
+            ("config.mcp.marketplace.card", true),
+            ("config.mcp.marketplace.probe", false),
+            ("config.mcp.marketplace.install", false),
+        ] {
+            assert!(crate::machine::native::supported(op), "{op}");
+            assert_eq!(machine(op, json!({})), remote, "{op}");
+            assert!(!allowed(op, &json!({})), "{op} is not a top-level method");
+        }
+        let unclassified = "config.mcp.marketplace.refresh";
+        assert!(!crate::machine::native::supported(unclassified));
+        assert!(!machine(unclassified, json!({})));
+        for op in ["config.mcp.discover", "config.save", "project.config.save"] {
+            assert!(machine(op, json!({})), "{op}");
+        }
     }
 
     #[test]

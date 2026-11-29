@@ -1262,6 +1262,8 @@ impl Service {
             let stopping = request.method == "service.stop" && request.params == json!({});
             let workspace_start =
                 request.method == "workspace" && request.params["operation"] == "tasks.start";
+            let probe = workspace_protocol::mcp_marketplace::is_probe(&request.method, &request.params);
+            let probe_deadline = probe.then(|| tokio::time::Instant::now() + workspace_protocol::mcp_marketplace::SERVICE_BUDGET);
             let result = match request.method.as_str() {
                 // The remote tunnel allowlists ordinary service.subscribe only.
                 "service.subscribe.code" if request.params == json!({}) => {
@@ -1275,7 +1277,7 @@ impl Service {
                     subscription = Some(self.subscribe());
                     Ok(json!({"subscribed":true}))
                 }
-                _ if workspace_protocol::read::owner_accept_request(&request.method, &request.params) => {
+                _ if probe || workspace_protocol::read::owner_accept_request(&request.method, &request.params) => {
                     tokio::select! {
                         biased;
                         closed = wait_for_accept_disconnect(&reader) => {
@@ -1324,10 +1326,9 @@ impl Service {
                     json!({"jsonrpc":"2.0","id":request.id,"error":error})
                 }
             };
-            timeout(
-                self.config.request_timeout,
-                write_frame(&mut writer, &response),
-            )
+            let reply_deadline = probe_deadline
+                .unwrap_or_else(|| tokio::time::Instant::now() + self.config.request_timeout);
+            tokio::time::timeout_at(reply_deadline, write_frame(&mut writer, &response))
             .await
             .map_err(|_| failure("client_write_timeout"))??;
             if stopping {

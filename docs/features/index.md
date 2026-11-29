@@ -47,6 +47,7 @@ Workspaces, recovery and context:
 Access, commands and observability:
 
 - [Permissions and execution containment](permissions-and-containment/index.md)
+- [MCP Marketplace](mcp-marketplace/index.md) — Official Registry search, card, probe and install operations
 - [Commands and project skill management](skill-management/index.md)
 - [Observability and resource attribution](observability/index.md)
 - [Token and provider plan usage](token-and-plan-usage/index.md)

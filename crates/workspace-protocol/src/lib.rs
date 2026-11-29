@@ -9,6 +9,7 @@ pub mod core;
 pub mod directories;
 pub mod events;
 mod generated;
+pub mod mcp_marketplace;
 pub mod read;
 pub mod sidebar;
 pub mod terminal;

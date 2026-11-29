@@ -74,6 +74,8 @@ export function unavailableTransport(): RealTransport {
  */
 export const CONTROL_ACTIONS = ["pause", "resume", "retry", "worker_message", "worker_stop", "allow_write", "command_stop", "rerun_check", "task_settings", "close_task", "handoff_merge", "inspect_merge", "request_merge_checks"] as const;
 export const MACHINE_OPS = ["overview", "logs.folder", "maintenance", "workflow.describe", "engine.connection", "machine.update", "diagnostics.run", "cleanup.run", "config.read", "config.save", "config.action", "config.mcp.discover",
+  "config.mcp.marketplace.search", "config.mcp.marketplace.card",
+  "config.mcp.marketplace.probe", "config.mcp.marketplace.install",
   "project.config.read", "project.config.save", "repo.snapshot", "repo.file", "repo.file.save", "repo.list", "repo.skills", "git", "workers", "command.output",
   "repo.file.lease.acquire", "repo.file.lease.renew", "repo.file.lease.release",
   "repo.lsp.open", "repo.lsp.change", "repo.lsp.close", "repo.lsp.status", "repo.lsp.definition",

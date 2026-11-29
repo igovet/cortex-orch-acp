@@ -255,6 +255,53 @@ async fn scenario() {
         status["result"]["protocol"]["minor"],
         workspace_protocol::WIRE_MINOR
     );
+    // Use requests that fail validation before catalog I/O or package execution so
+    // this tests the real dispatch and tunnel gate without reaching either.
+    for (op, params, remote) in [
+        ("config.mcp.marketplace.search", json!({"limit":0}), true),
+        (
+            "config.mcp.marketplace.card",
+            json!({"id":{"name":"invalid","version":"1.0.0"}}),
+            true,
+        ),
+        ("config.mcp.marketplace.probe", json!({}), false),
+        (
+            "config.mcp.marketplace.install",
+            json!({"allowedToolsConfirmed":true,"readOnlyToolsConfirmed":true}),
+            false,
+        ),
+    ] {
+        let request = json!({"op":op,"params":params});
+        let local = owner(&service, "machine.call", request.clone()).await;
+        assert_eq!(local["ok"], false, "{op}: {local}");
+        assert_eq!(
+            local["code"], "mcp_marketplace_invalid_request",
+            "{op}: {local}"
+        );
+        let reply = call(&mut stream, "machine.call", request).await;
+        if remote {
+            assert_eq!(reply["result"], local, "{op}: {reply}");
+        } else {
+            assert_eq!(
+                reply["error"]["message"], "remote_operation_refused",
+                "{op}: {reply}"
+            );
+        }
+    }
+    // The old settings operations are not alternate Marketplace dispatchers.
+    for (op, params) in [
+        (
+            "config.action",
+            json!({"action":"config.mcp.marketplace.probe","draft":{}}),
+        ),
+        (
+            "config.save",
+            json!({"surface":"config.mcp.marketplace.install","draft":{}}),
+        ),
+    ] {
+        let reply = call(&mut stream, "machine.call", json!({"op":op,"params":params})).await;
+        assert_eq!(reply["result"]["code"], "unsupported_action", "{op}: {reply}");
+    }
     // Owner-only and machine-bound methods are answered by the tunnel, not forwarded.
     for (method, params) in [
         ("remote.status", json!({})),

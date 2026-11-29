@@ -5,7 +5,7 @@ import { emptyWorkspace } from "@cortex/workspace-domain";
 import type { CommandEnvelope, MachineFacts, PortUpdate, ProjectionUpdate, WorkspaceCommand } from "@cortex/workspace-domain";
 import { createRealPort, MACHINE_POLL_MS, machineReadDelay, planFrom, unavailableTransport, usageObserved, USAGE_GRACE_MS, USAGE_LATE_MS, USAGE_REFRESH_MS, USAGE_RETRY_MS, type ProjectLocator } from "../src/port/real";
 import { capabilitiesWire, flush, scriptedTransport, snapshot, wireDecision, wireTask } from "./support";
-import { REPO_RETRY_MS } from "../src/port/real";
+import { MACHINE_OPS, REPO_RETRY_MS } from "../src/port/real";
 
 const projects: ProjectLocator[] = [{ projectId: "p", name: "Project", repository: "/p", openBranch: "main", defaultBranch: "main" }];
 const ALL = ["capabilities.get", "project.snapshot", "tasks.create", "tasks.start", "decisions.list", "decisions.answer", "results.get"];
@@ -23,6 +23,16 @@ const port = (s: ReturnType<typeof service>) => createRealPort({ transport: s.tr
 const loaded = async (s: ReturnType<typeof service>) => { const p = port(s); await p.query("capabilities.get", {}); await p.query("project.snapshot", {}); return p; };
 
 describe("real port", () => {
+  it("registers the four Marketplace operations alongside manual MCP settings", () => {
+    expect(MACHINE_OPS.filter(op => op.startsWith("config.mcp.marketplace.")).sort()).toEqual([
+      "config.mcp.marketplace.card",
+      "config.mcp.marketplace.install",
+      "config.mcp.marketplace.probe",
+      "config.mcp.marketplace.search",
+    ]);
+    expect(MACHINE_OPS).toEqual(expect.arrayContaining(["config.mcp.discover", "config.save", "project.config.save"]));
+  });
+
   it("shows an observed relocation from the registry and clears it from the runtime event", async () => {
     const s = scriptedTransport({
       "service.capabilities": () => ({ methods: ["projects.list", "projects.status"] }),

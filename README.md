@@ -130,6 +130,7 @@ cancellation, rather than expiring after 30 seconds; disconnect clears pending w
 Sessions accept client MCP entries no engine is handed, such as the HTTP
 server Paseo injects into every session; an unconfigured stdio server still refuses.
 External MCP servers can be machine-wide or per project: Settings > MCP servers with a project chosen switches machine servers on or off for it and adds servers only it has, kept in an owner-private file outside the project ([configuration](docs/configuration.md#mcp-servers-for-cortex-and-workers)).
+The MCP Marketplace machine API can also add a server from the Official MCP Registry: search, card, a bounded probe that validates the tool list, then an install that records the grants the owner confirmed ([MCP Marketplace](docs/features/mcp-marketplace/index.md)). Search and card are available to paired devices; probe and install are local only. A Docker probe must confirm cleanup before it can return a proof for installation.
 Cortex tool discovery lists only Cortex tools. For external MCP, use the exact
 tool name and description advertised by the engine for the current session;
 if a code index is not offered, use the available project reads instead.

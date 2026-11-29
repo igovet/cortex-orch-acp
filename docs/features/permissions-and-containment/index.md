@@ -830,6 +830,8 @@ ended (`before_observation`: `none`, `before_release`, `overlapped` or
 
 ## External MCP
 
+Servers added through the [MCP Marketplace](../mcp-marketplace/index.md) are ordinary registry entries: grants come only from the owner's confirmation at install, never from catalog metadata or annotation hints.
+
 Only the owner-global registry may grant external servers. Project files cannot
 install a server. Each enabled entry must list exact `allowed_tools`; optional
 `read_paths`, `env` and `network` are explicit administrator grants. Read-only roles

@@ -346,6 +346,12 @@ impl Registry {
             source: None,
         })
     }
+    /// Validate the prospective Marketplace entry with the real attachment loader.
+    pub(crate) fn validate_marketplace(name: &str, entry: &Value) -> CoreResult<()> {
+        Self::parse(Some(&serde_json::json!({"servers": { (name): entry }})), PathBuf::new())?;
+        Ok(())
+    }
+
     /// Client duplicates cannot replace the owner's executable, secrets or grants.
     /// Like Python `load_mcp_servers`/`host_mcp_servers`, entries no engine is ever
     /// handed are accepted and ignored: a later duplicate name, `cortex` or a role
@@ -507,6 +513,7 @@ impl Registry {
             runtime,
             entry: None,
             tools: grants.allowed_tools.len(),
+            stderr_secrets: server.env.values().filter(|v| !v.is_empty()).cloned().collect(),
         });
         let attachment = result.last_mut().unwrap();
         let (launch, sandbox) = self.prepare(
@@ -880,7 +887,7 @@ fn grant(p: &Path, root: &Path) -> Result<PathBuf, Error> {
     Ok(p.to_path_buf())
 }
 /// Bounded protected-path decision for one contained-server grant.
-fn guard_grant(p: &Path, home: &Path) -> Result<(), Error> {
+pub(crate) fn guard_grant(p: &Path, home: &Path) -> Result<(), Error> {
     safe(p)?;
     let stores = crate::native_store_policy::roots(&std::env::vars_os().collect())
         .map_err(|_| Error::Forbidden)?;
@@ -962,6 +969,7 @@ pub(crate) struct Attachment {
     entry: Option<RelayEntry>,
     /// How many tools the owner's grants allow this session on the server.
     tools: usize,
+    stderr_secrets: Vec<String>,
 }
 impl Attachment {
     /// Secret-free record of what this session is offered: the name and allowed-tool count.
@@ -1009,7 +1017,9 @@ impl Attachment {
         self.proxy.as_ref().is_some_and(|p| p.exited())
     }
     pub fn stderr_line(&self) -> Option<String> {
-        self.proxy.as_ref().and_then(|p| p.stderr_line())
+        self.proxy
+            .as_ref()
+            .and_then(|p| p.stderr_line_redacting(&self.stderr_secrets))
     }
     pub fn name(&self) -> Option<String> {
         serde_json::to_value(self.entry.as_ref()?).ok()?["name"]

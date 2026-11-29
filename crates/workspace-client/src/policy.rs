@@ -42,6 +42,10 @@ const MACHINE_OPERATIONS: &[&str] = &[
     "config.save",
     "config.action",
     "config.mcp.discover",
+    "config.mcp.marketplace.search",
+    "config.mcp.marketplace.card",
+    workspace_protocol::mcp_marketplace::PROBE,
+    "config.mcp.marketplace.install",
     "project.config.read",
     "project.config.save",
     "repo.snapshot",
@@ -316,6 +320,9 @@ fn phone_machine_operation(op: &str, params: &Value) -> bool {
         "machine.update" => !params["patch"].as_object().is_some_and(|patch|
             ["rustAnalyzerPath", "typescriptLanguageServerPath"].iter().any(|key| patch.contains_key(*key))),
         "repo.file.save" | "git" | "logs.folder" => false,
+        // A Marketplace operation is local unless explicitly classified as a catalog read.
+        "config.mcp.marketplace.search" | "config.mcp.marketplace.card" => true,
+        op if op.starts_with("config.mcp.marketplace.") => false,
         // A native login opens a terminal on the machine.
         "engine.connection" => matches!(action, Some("recheck" | "add_key")),
         // Installing or rolling back a package raises a privilege prompt on the machine,
@@ -940,6 +947,44 @@ mod tests {
                 "native.query",
                 read(json!({"target":"t","cursor":null,"limit":100,"before":"x"}))
             ));
+        }
+    }
+
+    #[test]
+    fn marketplace_operations_keep_local_execution_off_the_phone() {
+        for (op, params, remote) in [
+            (
+                "config.mcp.marketplace.search",
+                json!({"query":"time","limit":2}),
+                true,
+            ),
+            (
+                "config.mcp.marketplace.card",
+                json!({"id":{"name":"example.test/time","version":"1.0.0"}}),
+                true,
+            ),
+            ("config.mcp.marketplace.probe", json!({"draft":{}}), false),
+            (
+                "config.mcp.marketplace.install",
+                json!({"draft":{},"probeId":"fixture","allowedToolsConfirmed":true,"readOnlyToolsConfirmed":true}),
+                false,
+            ),
+        ] {
+            let message = json!({"op":op,"params":params});
+            assert!(desktop("machine.call", message.clone()), "{op}");
+            assert_eq!(phone("machine.call", message), remote, "{op}");
+            for route in [desktop, phone] {
+                assert!(!route(op, json!({})), "{op} is not a top-level method");
+                assert!(!route("machine.call", json!({"op":op,"owner":true})));
+            }
+        }
+        let unclassified = "config.mcp.marketplace.refresh";
+        assert!(!phone_machine_operation(unclassified, &Value::Null));
+        for route in [desktop, phone] {
+            assert!(!route("machine.call", json!({"op":unclassified})));
+            for op in ["config.mcp.discover", "config.save", "project.config.save"] {
+                assert!(route("machine.call", json!({"op":op,"params":{}})), "{op}");
+            }
         }
     }
 

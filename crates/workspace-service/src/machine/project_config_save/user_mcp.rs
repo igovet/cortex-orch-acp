@@ -185,14 +185,30 @@ pub(super) fn save_with(
     params: &Value,
     persist: impl FnOnce(&Path, &[u8]) -> Result<()>,
 ) -> Result<Value> {
-    save_target(config, params, None, persist)
+    save_target(config, params, None, false, persist)
 }
 /// Project-scoped registry: the same entries, validation and secret handling as
 /// the machine registry, in the owner's private per-project file. `value` is
 /// `{servers: [...], overrides: {machine server name: on or off for this project}}`.
 pub(crate) fn save_project(root: &Path, config: &crate::Config, params: &Value) -> Result<Value> {
-    save_target(config, params, Some(root), replace)
+    save_target(config, params, Some(root), false, replace)
 }
+/// Append exactly one new entry with the common revision check, lock and writer.
+pub(in crate::machine) fn append_marketplace(
+    config: &crate::Config,
+    server: &Value,
+    expected_revision: &str,
+    deadline: std::time::Instant,
+) -> Result<Value> {
+    let request = json!({"value":[server],"tokens":{"mcp_servers":expected_revision}});
+    save_target(config, &request, None, true, |path, bytes| {
+        if std::time::Instant::now() >= deadline {
+            return Err(refuse("machine_tool_timeout", "The install deadline expired before saving."));
+        }
+        replace(path, bytes)
+    })
+}
+
 /// The private file holding one project's registry.
 pub(in crate::machine) fn project_path(
     root: &Path,
@@ -234,6 +250,7 @@ fn save_target(
     config: &crate::Config,
     params: &Value,
     project: Option<&Path>,
+    append_marketplace: bool,
     persist: impl FnOnce(&Path, &[u8]) -> Result<()>,
 ) -> Result<Value> {
     if !params.is_object() {
@@ -276,7 +293,7 @@ fn save_target(
         .as_array()
         .unwrap()
         .iter()
-        .filter(|v| !names.contains(&v["name"].to_string()))
+        .filter(|v| !append_marketplace && !names.contains(&v["name"].to_string()))
         .map(|v| v["name"].as_str().unwrap().to_owned())
         .collect();
     if removed.is_empty()
@@ -365,13 +382,20 @@ fn save_target(
             continue;
         };
         let old = value(&servers.1);
-        let new = entry(
+        if append_marketplace && old.get(name).is_some() {
+            return Err(refuse("mcp_marketplace_name_taken", "That server name is already configured."));
+        }
+        let mut new = entry(
             server,
             &old[name],
             &default,
             &format!("{field}.server"),
             &mut errors,
         )?;
+        if append_marketplace {
+            // Never let a later edit of the registry default silently opt out.
+            set(&mut new, mcp::CONTAINMENT, Ordered::from_value(&server["containment"]));
+        }
         if let Some(p) = mcp::problem(name, &value(&new), &path) {
             errors.add(format!("{field}.server"), p["message"].as_str().unwrap());
             continue;

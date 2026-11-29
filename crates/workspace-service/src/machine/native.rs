@@ -202,6 +202,10 @@ pub fn supported(op: &str) -> bool {
             | "config.read"
             | "config.save"
             | "config.mcp.discover"
+            | "config.mcp.marketplace.search"
+            | "config.mcp.marketplace.card"
+            | workspace_protocol::mcp_marketplace::PROBE
+            | "config.mcp.marketplace.install"
             | "project.config.read"
             | "project.config.save"
             | "cleanup.run"
@@ -246,6 +250,8 @@ pub async fn run(
         "engine.connection" => super::engine_connection::action(config, params),
         "config.read" => super::config_read::read(config),
         "config.save" => super::config_save::save(config, params),
+        "config.mcp.marketplace.search" => super::mcp_marketplace::search(params, deadline).await,
+        "config.mcp.marketplace.card" => super::mcp_marketplace::card(params, deadline).await,
         "config.mcp.discover" => Ok(match root {
             Some(root) => super::mcp_discovery::discover_in_project(&params["server"], config, root).await,
             None => super::mcp_discovery::discover(&params["server"], config).await,
