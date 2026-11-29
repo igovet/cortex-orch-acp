@@ -3276,7 +3276,7 @@ are durable, and a live waiting worker rechecks them in its own session even whe
 no other node is runnable. Live-store, unsafe, deny-write and
 read-only refusals are immediate runtime decisions. Retained old access cards are
 cancelled; late user answers cannot grant access. Retry scheduling is retained
-runtime state, not a synthesized user answer; authority loss fences the wait. The
+runtime state, not a synthesized user answer; authority loss fences the wait. Breaking a queue dependency still requires every requested path to pass the live writer and access checks. The
 advertised worker question tool is reserved for genuine user decisions, not
 missing project access. Workers submit the question and options in English;
 the owner-facing rendering follows the selected chat language. Language checks

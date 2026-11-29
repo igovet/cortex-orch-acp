@@ -532,7 +532,7 @@ An access request waiting on another worker's declared files keeps its `retry_at
 in the runtime store. The live worker session rechecks the conflict at the
 persisted 1-, 2- and 4-second deadlines and receives an automatic grant or denial
 in that same session. These retries never create an owner question or expand
-authority, and a non-conflict denial remains immediate.
+authority, and a non-conflict denial remains immediate. A worker holding files needed by an earlier queued request can finish its work when all the files it now requests are available.
 
 Cortex is an incoming [ACP](https://agentclientprotocol.com) agent: a client
 such as Paseo talks to it over stdio, and Cortex acts as a coordinator. It

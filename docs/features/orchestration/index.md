@@ -1449,7 +1449,7 @@ without sleeping under a database lock. A due wait is therefore processed even
 when the task has no other runnable node.
 Scheduling can deliver a check later than its deadline; there is no catch-up
 busy loop. A successful check grants transactionally and continues the same
-healthy session. An exhausted conflict cycle returns a runtime denial.
+healthy session. A queued request can yield priority to a worker whose existing reservations must be released for it to proceed. Every live file reservation still applies.
 Private/non-canonical/unsafe paths, owner deny-write policy and read-only roles
 return runtime denials immediately, without retries. Authority loss cancels or
 orphans the continuation.
