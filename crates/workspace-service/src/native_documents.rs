@@ -2,6 +2,7 @@
 //! Executed on the serial publication lane; never exposes private store paths as authority.
 use cortex_core::{
     channels::{self, Credential, Identity},
+    deliverables::{bound_report_for_consumer, BoundReport},
     lifecycle::{self, waits},
     store::documents::{ContentPage, Publication, Publisher},
     CoreError, CoreResult, Store,
@@ -179,6 +180,95 @@ fn discover(i: &Identity, args: &Value) -> CoreResult<Value> {
     }
     Ok(json!({"catalog_revision":revision,"tools":entries,"next_cursor":next}))
 }
+fn read_report(
+    store: &Store,
+    i: &Identity,
+    args: &Value,
+) -> CoreResult<(Value, Option<BoundReport>)> {
+    let publisher = Publisher::new(store);
+    let count = args["limit"].as_u64().unwrap_or(4000) as usize;
+    let cursor = args["cursor"].as_str();
+    let start = args["start"].as_u64();
+    if start.is_some() && (cursor.is_some() || args["report_id"].as_str().is_none()) {
+        return Err(CoreError::Refused("invalid_arguments"));
+    }
+    // Without report_id and cursor the read starts at the newest beginning
+    // of this task's current pipeline.
+    let id = if args.get("report_id").is_none() && args.get("cursor").is_none() {
+        store
+            .read(|db| {
+                Ok(db
+                    .query_row(
+                        "SELECT id FROM reports WHERE task_id=? AND kind='pipeline' ORDER BY rowid DESC LIMIT 1",
+                        [&i.task],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?)
+            })?
+            .ok_or(CoreError::Refused("pipeline_missing"))?
+    } else {
+        report_id(args)?
+    };
+    let bound = store.read(|db| {
+        let local: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM reports WHERE task_id=? AND id=?)",
+            (&i.task, &id),
+            |r| r.get(0),
+        )?;
+        if local {
+            return Ok(None);
+        }
+        bound_report_for_consumer(store, db, &i.task, &id)
+    })?;
+    let report_task = bound
+        .as_ref()
+        .map_or(i.task.as_str(), |report| report.task_id.as_str());
+    let p = match start {
+        Some(start) => publisher.immutable_report_from(report_task, &id, start, count)?,
+        None if bound.is_some() => {
+            publisher.immutable_report_page(report_task, &id, cursor, count)?
+        }
+        None => publisher.read_report(report_task, &id, cursor, count)?,
+    };
+    if bound.as_ref().is_some_and(|b| p.sha256 != b.sha256) {
+        return Err(CoreError::Refused("deliverable_binding_changed"));
+    }
+    let mut value = page("report_id", &id, p);
+    let metadata = store.read(|db| {
+        Ok(db.query_row(
+            "SELECT e.title,e.summary,e.author,r.kind,e.size_bytes,
+            coalesce(p.source_revision,0),coalesce(p.artifacts,'[]')
+            FROM reports r JOIN editions e ON e.report_id=r.id
+            LEFT JOIN report_provenance p ON p.edition_sequence=e.sequence
+            WHERE r.id=? AND r.task_id=? ORDER BY e.sequence DESC LIMIT 1",
+            (&id, report_task),
+            |r| {
+                Ok(json!({"title":r.get::<_,String>(0)?,
+                "summary":r.get::<_,String>(1)?,"author":r.get::<_,String>(2)?,
+                "kind":r.get::<_,String>(3)?,"size_bytes":r.get::<_,i64>(4)?,
+                "source_revision":r.get::<_,i64>(5)?,
+                "artifacts":r.get::<_,String>(6)?}))
+            },
+        )?)
+    })?;
+    if !matches!(metadata["kind"].as_str(), Some("report" | "pipeline")) {
+        return Err(CoreError::Refused("use_read_source"));
+    }
+    let (created, updated) = store.read(|db| {
+        Ok(db.query_row(
+        "SELECT r.created_at,e.updated_at FROM reports r JOIN editions e ON e.report_id=r.id
+         WHERE r.id=? AND r.task_id=? ORDER BY e.sequence DESC LIMIT 1",
+        (&id, report_task),|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?)
+    })?;
+    value["created_at"] = json!(created);
+    value["updated_at"] = json!(updated);
+    value["source_attachments"] = source_attachments(store, report_task, &id)?;
+    for (k, v) in metadata.as_object().unwrap() {
+        value[k] = v.clone();
+    }
+    value["artifacts"] = serde_json::from_str(text(&metadata, "artifacts")?)?;
+    Ok((value, bound))
+}
 fn read(store: &Store, i: &Identity, name: &str, args: &Value) -> CoreResult<Value> {
     let publisher = Publisher::new(store);
     let count = args["limit"]
@@ -186,68 +276,6 @@ fn read(store: &Store, i: &Identity, name: &str, args: &Value) -> CoreResult<Val
         .unwrap_or(if name == "list_reports" { 25 } else { 4000 }) as usize;
     let cursor = args["cursor"].as_str();
     match name {
-        "read_report" => {
-            let start = args["start"].as_u64();
-            if start.is_some() && (cursor.is_some() || args["report_id"].as_str().is_none()) {
-                return Err(CoreError::Refused("invalid_arguments"));
-            }
-            // Without report_id and cursor the read starts at the newest beginning
-            // of this task's current pipeline.
-            let id = if args.get("report_id").is_none() && args.get("cursor").is_none() {
-                store
-                    .read(|db| {
-                        Ok(db
-                            .query_row(
-                                "SELECT id FROM reports WHERE task_id=? AND kind='pipeline' ORDER BY rowid DESC LIMIT 1",
-                                [&i.task],
-                                |r| r.get::<_, String>(0),
-                            )
-                            .optional()?)
-                    })?
-                    .ok_or(CoreError::Refused("pipeline_missing"))?
-            } else {
-                report_id(args)?
-            };
-            let p = match start {
-                Some(start) => publisher.immutable_report_from(&i.task, &id, start, count)?,
-                None => publisher.read_report(&i.task, &id, cursor, count)?,
-            };
-            let mut value = page("report_id", &id, p);
-            let metadata = store.read(|db| {
-                Ok(db.query_row(
-                    "SELECT e.title,e.summary,e.author,r.kind,e.size_bytes,
-                    coalesce(p.source_revision,0),coalesce(p.artifacts,'[]')
-                    FROM reports r JOIN editions e ON e.report_id=r.id
-                    LEFT JOIN report_provenance p ON p.edition_sequence=e.sequence
-                    WHERE r.id=? AND r.task_id=? ORDER BY e.sequence DESC LIMIT 1",
-                    (&id, &i.task),
-                    |r| {
-                        Ok(json!({"title":r.get::<_,String>(0)?,
-                        "summary":r.get::<_,String>(1)?,"author":r.get::<_,String>(2)?,
-                        "kind":r.get::<_,String>(3)?,"size_bytes":r.get::<_,i64>(4)?,
-                        "source_revision":r.get::<_,i64>(5)?,
-                        "artifacts":r.get::<_,String>(6)?}))
-                    },
-                )?)
-            })?;
-            if !matches!(metadata["kind"].as_str(), Some("report" | "pipeline")) {
-                return Err(CoreError::Refused("use_read_source"));
-            }
-            let (created, updated) = store.read(|db| {
-                Ok(db.query_row(
-                "SELECT r.created_at,e.updated_at FROM reports r JOIN editions e ON e.report_id=r.id
-                 WHERE r.id=? AND r.task_id=? ORDER BY e.sequence DESC LIMIT 1",
-                (&id,&i.task),|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?)
-            })?;
-            value["created_at"] = json!(created);
-            value["updated_at"] = json!(updated);
-            value["source_attachments"] = source_attachments(store, &i.task, &id)?;
-            for (k, v) in metadata.as_object().unwrap() {
-                value[k] = v.clone();
-            }
-            value["artifacts"] = serde_json::from_str(text(&metadata, "artifacts")?)?;
-            Ok(value)
-        }
         "read_draft" => {
             let id = text(args, "draft_id")?;
             let mut value = page(
@@ -399,11 +427,27 @@ pub(super) fn read_tool(
 ) -> CoreResult<(Value, Option<PageReceipt>)> {
     authenticate(store, c, i)?;
     validate(i, name, args)?;
-    let value = read(store, i, name, args)?;
-    authenticate(store, c, i)?;
+    let (value, bound) = if name == "read_report" {
+        read_report(store, i, args)?
+    } else {
+        (read(store, i, name, args)?, None)
+    };
     let value = finish(store, i, name, value)?;
+    store.read(|db| {
+        let current = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
+        if &current != i {
+            return Err(CoreError::Refused("channel_identity_changed"));
+        }
+        if let Some(bound) = &bound {
+            let current = bound_report_for_consumer(store, db, &i.task, &bound.report_id)?;
+            if current.as_ref() != Some(bound) {
+                return Err(CoreError::Refused("deliverable_binding_changed"));
+            }
+        }
+        Ok(())
+    })?;
     let report_id = value["report_id"].as_str().unwrap_or_default();
-    let required = name == "read_report" && i.assignment.as_deref()
+    let required = name == "read_report" && bound.is_none() && i.assignment.as_deref()
         .map(|assignment| store.read(|db| cortex_core::required_reports::for_assignment(db, &i.task, assignment))
             .map(|reports| reports.iter().any(|r| r["report_id"] == report_id)))
         .transpose()?.unwrap_or(false);
@@ -414,10 +458,8 @@ pub(super) fn read_tool(
         args["cursor"].as_str().map(cortex_core::store::documents::report_cursor_offset)
             .transpose()?.or(args["start"].as_u64()).unwrap_or(0)
     } else { 0 };
-    let receipt = (name == "read_report" && !report_id.is_empty()).then(|| PageReceipt {
-        task: i.task.clone(),
-        required: required.then(|| (c.clone(), i.clone())),
-        payload: json!({
+    let receipt = (name == "read_report" && !report_id.is_empty()).then(|| {
+        let mut payload = json!({
             "channel_id": c.channel_id,
             "assignment_ref": i.assignment,
             "attempt": i.attempt,
@@ -429,7 +471,15 @@ pub(super) fn read_tool(
             "end_character": start + value["markdown"].as_str().unwrap_or_default().chars().count() as u64,
             "required_inline": required,
             "total_characters": value["total_characters"]
-        }),
+        });
+        if let Some(bound) = bound {
+            payload["report_task_id"] = json!(bound.task_id);
+        }
+        PageReceipt {
+            task: i.task.clone(),
+            required: required.then(|| (c.clone(), i.clone())),
+            payload,
+        }
     });
     Ok((value, receipt))
 }
