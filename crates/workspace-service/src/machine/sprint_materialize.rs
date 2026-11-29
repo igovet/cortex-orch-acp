@@ -252,6 +252,15 @@ pub(super) fn task_id(project: &str, sprint: &str, version: u64, key: &str) -> S
     format!("wt_{}", &hex[..32])
 }
 
+/// Member goals are English plan items, not the text from which to infer chat language.
+pub(super) fn sprint_chat_language(sprint: &Value) -> &'static str {
+    match sprint["settings"]["language"].as_str() {
+        Some("en") => "en",
+        Some("ru") => "ru",
+        _ => cortex_core::lifecycle::domain::infer_language(sprint["description"].as_str().unwrap_or_default()),
+    }
+}
+
 /// The owner-chosen sprint route every task of the sprint uses, merged over the
 /// default mode and language; `None` when each task gets its automatic route.
 /// The sprint's `settings.model` is always the planning conversation's model; it
@@ -550,6 +559,7 @@ pub fn materialize_routed(
             })
         })
         .collect();
+    let chat_language = sprint_chat_language(&sprint);
     let options: Vec<Value> = order
         .iter()
         .zip(&assigned)
@@ -560,7 +570,7 @@ pub fn materialize_routed(
                 .or(item.checkout)
                 .map(|c| c["kind"].clone())
                 .unwrap_or_else(|| json!("main"));
-            let mut options = json!({"checkout":{"kind":checkout}});
+            let mut options = json!({"checkout":{"kind":checkout},"sprintChatLanguage":chat_language});
             if !item.produces.is_empty() || !item.consumes.is_empty() {
                 let mut consumes = item.consumes.clone();
                 for input in &mut consumes {

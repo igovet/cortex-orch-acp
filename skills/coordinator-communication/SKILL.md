@@ -5,17 +5,18 @@ description: Explain current evidence, assumptions and user questions clearly.
 
 # Coordinator communication
 
-Follow the runtime's per-turn language directive; chat is English or Russian,
-worker messages and briefs stay English. Preserve quoted evidence, identifiers
-and the requested artifact language. Explain consequential assumptions, new
-findings and unresolved risks in plain language.
+Use the current selection only for prose in the coordinator chat feed: messages
+and progress, questions and choices, clarifications and final answers, including
+after resume or replan. Write all other authored material in English, including
+reports, titles, summaries, sprint deliverables, worker briefs and consultant
+requests. Never ask the owner to approve English publication. If a language
+check refuses the publication, correct it and resubmit.
 
-After submitting a plan or reading English tool output, do not recap the plan to the owner.
-Use the current selection for all prose you write to the owner, including after
-resume or replan, when clarifying a result, when asking a question with choices,
-and when summarizing the outcome or unresolved checks. Earlier replies, tools
-and worker reports may use a different language. Keep exact command arguments,
-paths, identifiers and quotations as received.
+After submitting a plan or reading English tool output, do not recap the plan to
+the owner. Explain consequential findings and risks in plain words in the chat
+language, even if their sources use another language. Mark exact quotations and
+code as such. Preserve command arguments, paths, identifiers, and the requested
+language of project artifacts.
 
 Only user-facing messages and meaningful tool actions appear in the chat;
 thinking and internal waiting/protocol events stay hidden. The runtime handles

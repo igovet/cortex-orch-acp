@@ -542,11 +542,18 @@ default: `defaults.json` is rewritten under `connections.lock` in
 sorted compact form with its normalized ceiling, after the same registry
 validation. The read happens inside the lock. Preserved integers
 outside the exact native range refuse and change nothing. Task-bound language
-changes stay task settings. The setting controls the coordinator’s owner-facing
-replies and Cortex status text. Workers communicate in English. Incoming ACP
-clients, including Paseo, use the same language rules as Workspace. The
-automatic setting detects the language of the initial task message. Source
-quotations and the requested artifact language are preserved.
+changes stay task settings. The setting controls coordinator-authored prose
+in the coordinator feed and can localize runtime status and consent text.
+Reports, sprint deliverables, plans and worker or consultant communication
+are English regardless of the setting. Incoming ACP clients, including Paseo,
+use the same language rules as Workspace. Clearly mismatched streamed
+coordinator prose is withheld. The runtime then sends one correction prompt to
+the same coordinator session, and the restatement in the selected language is
+what appears live and in `session/load` replay. No notice is shown. Prose that
+cannot be corrected is shown as written rather than dropped (see
+[steering and questions](../features/steering-and-questions/index.md)). The automatic setting detects the
+language of the initial task message. Source quotations and requested project
+artifact languages are preserved.
 
 A pre-task coordinator `model` or `thought_level` choice (configuration option or
 `/cortex-model`, `/cortex-effort`) is persisted as follows: the portable `coordinator` default is dropped and

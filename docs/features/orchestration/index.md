@@ -416,12 +416,10 @@ state; it does not rebuild the full context for each delta. A full
 `TaskMachine.context()` read uses one SQLite read transaction, and assignment
 attempt lookups for result checks are batched.
 
-Coordinator text around the coordinator's own question is never withheld. Every
-display session, the Cortex Workspace session and the incoming ACP host session
-(`cortex-acp` used from another client), records every message chunk the engine
-emits, in order, including chunks the service processes after
-`user_question_request` committed `WAITING_USER`: a message is never cut short at
-the question. Avoiding a restatement after the question is left entirely to the
+Submitting the coordinator's own question does not cut off its message. Both
+Cortex Workspace and incoming ACP record the displayable message chunks in order,
+including those the service processes after `user_question_request` committed
+`WAITING_USER`. The usual coordinator-chat language check still applies. Avoiding a restatement after the question is left entirely to the
 coordinator's instructions; the coordinator's question receipt carries a `next`
 hint telling the model to end the turn without further text, and like the plan
 and context hints that hint is advisory.

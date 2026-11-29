@@ -1018,9 +1018,13 @@ async fn incoming_orchestration_language() {
 }
 
 async fn journey() {
+    language_journey("").await;
+}
+
+async fn language_journey(correction: &str) {
     let f = Fixture::new("complete");
     std::fs::write(f.0.join("scenario.txt"), "routing-menu").unwrap();
-    std::fs::write(f.0.join(".git/language-stream"), []).unwrap();
+    std::fs::write(f.0.join(".git/language-stream"), correction).unwrap();
     let mut c = Client::new();
     let sid = c.open(&f.0).await;
     c.send(3, "authenticate", json!({"methodId":"unused"}))
@@ -1066,17 +1070,46 @@ async fn journey() {
     };
     let live_prose = prose(&c.updates);
     let match_visible_language = |text: &str| {
-        assert!(text.contains("Часть сообщения скрыта"), "{text}");
+        assert!(!text.contains("Часть сообщения скрыта"), "{text}");
         assert!(text.contains("Проверка завершена, и отчёт готов. `report.json`"), "{text}");
-        assert!(!text.contains("The import was"), "{text}");
-        assert!(!text.contains("checks finished"), "{text}");
-        assert!(!text.contains("dashboard is ready"), "{text}");
+        if correction.is_empty() {
+            assert!(!text.contains("The import was"), "{text}");
+            assert!(!text.contains("checks finished"), "{text}");
+            assert!(!text.contains("dashboard is ready"), "{text}");
+        } else {
+            assert!(text.contains("The import was scheduled after the checks finished and the dashboard is ready."), "{text}");
+            assert!(!text.contains("Незаконченный перевод"), "{text}");
+        }
         assert!(!text.contains("The fixture passed its check"), "{text}");
         assert!(!text.contains("Part of the message was withheld"), "{text}");
+        // The withheld English prose reaches the feed as the coordinator's Russian
+        // restatement; the runtime's correction prompt itself is never shown.
+        assert_eq!(text.contains("Импорт запланирован после завершения проверок, и панель готова."), correction.is_empty(), "{text}");
+        assert!(!text.contains("chat-language correction"), "{text}");
+        assert!(!text.contains("Withheld text"), "{text}");
     };
     match_visible_language(&live_prose);
-    assert!(f.query("SELECT count(*) FROM host_transcript WHERE kind='agent_message'
-        AND text LIKE '%Part of the message was withheld%'") > 0);
+    // One correction prompt per affected coordinator turn, in the same engine session,
+    // carrying the exact withheld prose.
+    let corrections = std::fs::read_to_string(f.0.join(".git/language-correction")).unwrap();
+    assert!(corrections.contains("Owner-selected response language: ru."), "{corrections}");
+    assert!(corrections.contains("\n\nWithheld text:\nThe import was scheduled after the checks finished and the dashboard is ready.\n"),
+        "{corrections}");
+    assert!(!corrections.contains("Проверка завершена, и отчёт готов"), "{corrections}");
+    let requested = f.query("SELECT count(*) FROM runtime_events WHERE type='NATIVE_CHAT_LANGUAGE_CORRECTION'");
+    assert!(requested >= 1);
+    assert_eq!(corrections.matches("\n---\n").count() as i64, requested);
+    assert_eq!(f.query("SELECT count(*) FROM host_transcript WHERE kind='agent_message'
+        AND text LIKE '%Импорт запланирован после завершения проверок%'") > 0, correction.is_empty());
+    if !correction.is_empty() {
+        let reason = if correction == "echo" { "end_turn" } else { correction };
+        assert_eq!(f.query(&format!("SELECT count(*) FROM usage_records WHERE failed=1 AND stop_reason='{reason}'")), requested);
+        assert_eq!(f.query("SELECT count(*) FROM runtime_events e JOIN usage_records u
+            ON u.id=json_extract(e.payload_json,'$.usage_id') WHERE e.type='NATIVE_TURN_SETTLED' AND u.failed=1"), 0);
+    }
+    assert_eq!(f.query("SELECT count(*) FROM host_transcript WHERE text LIKE '%chat-language correction%'"), 0);
+    assert_eq!(f.query("SELECT count(*) FROM host_transcript WHERE kind='agent_message'
+        AND (text LIKE '%Part of the message was withheld%' OR text LIKE '%Часть сообщения скрыта%')"), 0);
     assert!(f.query("SELECT count(*) FROM host_transcript WHERE kind='agent_message'
         AND text LIKE '%The fixture passed its check and recorded the result%'") > 0);
     assert_eq!(f.query("SELECT count(*) FROM host_transcript WHERE kind='agent_message'
@@ -3038,7 +3071,11 @@ fn main() {
         return;
     }
     if arg == "stream-language" {
-        rt.block_on(journey());
+        rt.block_on(async {
+            for correction in ["", "refusal", "max_tokens", "echo"] {
+                language_journey(correction).await;
+            }
+        });
         return;
     }
     if arg == "steering" {

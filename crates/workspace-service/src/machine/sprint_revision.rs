@@ -772,11 +772,12 @@ fn apply(
     let route = super::sprint_materialize::owner_sprint_route(&sprint);
     // Each added task gets the owner's sprint route, or else the route of its own
     // complexity inside the sprint's mode and language (as at sprint creation).
+    let chat_language = super::sprint_materialize::sprint_chat_language(&sprint);
     let mut options: HashMap<String, Value> = HashMap::new();
     let mut assigned: HashMap<String, (Value, &str)> = HashMap::new();
     for c in &candidate.changes {
         let Change::Add { id, complexity, corrects, .. } = c else { continue };
-        let mut o = json!({"checkout":{"kind":sprint.get("checkout").filter(|c| !c.is_null()).map(|c| c["kind"].clone()).unwrap_or_else(|| json!("main"))}});
+        let mut o = json!({"sprintChatLanguage":chat_language,"checkout":{"kind":sprint.get("checkout").filter(|c| !c.is_null()).map(|c| c["kind"].clone()).unwrap_or_else(|| json!("main"))}});
         if sprint["checkout"]["kind"] == "worktree" && sprint["checkout"]["shared"] == true {
             o["sprintWorktree"] = json!({"sprintId":sprint["id"],
                 "title":sprint["title"].as_str().filter(|t| !t.trim().is_empty()).unwrap_or("sprint")});

@@ -501,7 +501,7 @@ medium effort and explicitly denies `opencode/*`. Sonnet (`sonnet`) and Sol
 are standard and deep candidates; Terra is light only; Opus and Astra are deep
 and flagship. Haiku and Luna are light-only and preferred for investigation,
 with no standard-testing stretch. The `seven_day_sonnet` window maps to
-`claude-sonnet-5`, a separate standard/light candidate the owner can enable.
+both Sonnet IDs, including the optional standard/light candidate `claude-sonnet-5`. Codex selection and Settings compare the account read with native and private rollouts and use the newest observation per window.
 Opus and Astra list frontend design implementation and review, without a
 written condition. Frontend-design routing uses the structured preference on
 the affinity engine. Standard-tier plain design or

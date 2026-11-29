@@ -93,12 +93,18 @@ export function previewContext(machine: Machine, projectId?: string | null, rule
     invalid: machine.config.files.invalidRouting, migration: machine.config.files.migration,
   };
 }
-/** A window listing this model, else one shared by the engine, else an unmapped report that counts for every model. Unknown stays null. */
+/** Use the highest observed percentage among windows applicable to this model. */
 export function usageFor(machine: Machine, engine: EngineKey, model: string, rules = machine.config.surfaces.routing): number | null {
-  const seen = machine.config.quotaObserved[engine], windows = rules.engines[engine].quota, percent = (w: string) => seen.find(s => s.window === w)?.percent ?? null;
-  const exact = windows.find(w => w.models?.includes(model)) ?? windows.find(w => w.models === null);
-  if (exact) return percent(exact.window);
-  return seen.find(s => !windows.some(w => w.window === s.window))?.percent ?? null;
+  const mappings = rules.engines[engine].quota;
+  let usage: number | null = null;
+  for (const reading of machine.config.quotaObserved[engine]) {
+    // The preview has no connection binding when several accounts offer this engine.
+    if (reading.connectionId) return null;
+    const models = mappings.find(rule => rule.window === reading.window)?.models;
+    if (models && !models.includes(model)) continue;
+    usage = Math.max(usage ?? 0, reading.percent);
+  }
+  return usage;
 }
 export const unmappedWindows = (machine: Machine, engine: EngineKey, rules: RoutingRules) => machine.config.quotaObserved[engine].filter(s => !rules.engines[engine].quota.some(w => w.window === s.window));
 

@@ -1202,7 +1202,7 @@ pub(super) fn parse_cursor(cursor: Option<&str>, prefix: &str, binding: &str) ->
     Ok(value)
 }
 mod history;
-pub use history::{retained_command_text, tool_step, tool_step_from};
+pub use history::{is_legacy_language_notice, retained_command_text, tool_step, tool_step_from};
 
 #[cfg(test)]
 mod latency_diagnostic {

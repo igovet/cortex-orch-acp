@@ -276,6 +276,7 @@
         },
         {
           "models": [
+            "sonnet",
             "claude-sonnet-5"
           ],
           "window": "seven_day_sonnet"

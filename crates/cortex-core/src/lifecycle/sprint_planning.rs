@@ -23,13 +23,28 @@ pub(super) fn prompt_language(goal: &str) -> Option<&'static str> {
     let (instructions, body) = goal.strip_prefix(PROMPT_PREFIX)?.split_once(DESCRIPTION_HEADER)?;
     for line in instructions.lines() {
         match line.trim() {
-            "- Write in Russian." => return Some("ru"),
-            "- Write in English." => return Some("en"),
+            "- Write in Russian." | "- Use Russian only for coordinator chat." => return Some("ru"),
+            "- Write in English." | "- Use English only for coordinator chat." => return Some("en"),
             _ => {}
         }
     }
     let description = body.split_once(HISTORY_HEADER).map_or(body, |(text, _)| text);
     Some(domain::infer_language(description))
+}
+
+#[cfg(test)]
+#[test]
+fn sprint_prompt_language_preserves_explicit_and_automatic_selections() {
+    for (instruction, description, expected) in [
+        ("- Use Russian only for coordinator chat.", "Plan the migration.", "ru"),
+        ("- Use English only for coordinator chat.", "План проверки.", "en"),
+        ("- Write in Russian.", "Plan the migration.", "ru"),
+        ("- Write in English.", "План проверки.", "en"),
+        ("- Use the language of the description only for coordinator chat.", "План проверки.", "ru"),
+    ] {
+        let goal = format!("{PROMPT_PREFIX}\n{instruction}{DESCRIPTION_HEADER}{description}");
+        assert_eq!(prompt_language(&goal), Some(expected));
+    }
 }
 
 pub const SUBMITTED: &str = "SPRINT_PLAN_SUBMITTED";

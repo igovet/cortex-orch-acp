@@ -24359,7 +24359,13 @@
           "projects": {},
           "quotaObserved": {
             "claude-agent-acp": [],
-            "codex-acp": [],
+            "codex-acp": [
+              {
+                "percent": 100,
+                "window": "weekly-not-duration",
+                "connectionId": "cn_d"
+              }
+            ],
             "opencode": []
           },
           "revisions": {
@@ -24908,8 +24914,35 @@
           "profiles": [],
           "projects": {},
           "quotaObserved": {
-            "claude-agent-acp": [],
-            "codex-acp": [],
+            "claude-agent-acp": [
+              {
+                "percent": 12,
+                "window": "primary",
+                "windowMinutes": 300
+              },
+              {
+                "percent": 30,
+                "window": "secondary"
+              }
+            ],
+            "codex-acp": [
+              {
+                "percent": 12,
+                "window": "primary",
+                "connectionId": "cn_b",
+                "windowMinutes": 300
+              },
+              {
+                "percent": 30,
+                "window": "secondary",
+                "connectionId": "cn_b"
+              },
+              {
+                "percent": 100,
+                "window": "weekly-not-duration",
+                "connectionId": "cn_d"
+              }
+            ],
             "opencode": []
           },
           "revisions": {
@@ -25497,15 +25530,35 @@
           "profiles": [],
           "projects": {},
           "quotaObserved": {
-            "claude-agent-acp": [],
-            "codex-acp": [
+            "claude-agent-acp": [
               {
                 "percent": 10,
-                "window": "primary"
+                "window": "primary",
+                "windowMinutes": 10080
               },
               {
                 "percent": 50,
-                "window": "secondary"
+                "window": "secondary",
+                "windowMinutes": 10080
+              }
+            ],
+            "codex-acp": [
+              {
+                "percent": 10,
+                "window": "primary",
+                "connectionId": "cn_b",
+                "windowMinutes": 10080
+              },
+              {
+                "percent": 50,
+                "window": "secondary",
+                "connectionId": "cn_b",
+                "windowMinutes": 10080
+              },
+              {
+                "percent": 100,
+                "window": "weekly-not-duration",
+                "connectionId": "cn_d"
               }
             ],
             "opencode": []
@@ -26109,7 +26162,28 @@
                 "window": "weekly"
               }
             ],
-            "codex-acp": [],
+            "codex-acp": [
+              {
+                "percent": 0,
+                "window": "seven_day",
+                "connectionId": "cn_b"
+              },
+              {
+                "percent": 15,
+                "window": "ſeven_day",
+                "connectionId": "cn_b"
+              },
+              {
+                "percent": 99,
+                "window": "weekly",
+                "connectionId": "cn_b"
+              },
+              {
+                "percent": 100,
+                "window": "weekly-not-duration",
+                "connectionId": "cn_d"
+              }
+            ],
             "opencode": []
           },
           "revisions": {
@@ -26227,7 +26301,14 @@
             "resetAt": "1969-12-31T23:59:59Z",
             "usedPercent": 99,
             "window": "weekly",
-            "windows": [{"name": "seven_day", "observedAt": null, "resetAt": null, "usedPercent": 0}]
+            "windows": [
+              {
+                "name": "seven_day",
+                "observedAt": null,
+                "resetAt": null,
+                "usedPercent": 0
+              }
+            ]
           },
           {
             "connected": true,
@@ -26719,11 +26800,15 @@
             "codex-acp": [
               {
                 "percent": 50,
-                "window": "primary"
+                "window": "primary",
+                "connectionId": "cn_a",
+                "windowMinutes": 10080
               },
               {
                 "percent": 50,
-                "window": "secondary"
+                "window": "secondary",
+                "connectionId": "cn_b",
+                "windowMinutes": 10080
               }
             ],
             "opencode": []
@@ -31017,11 +31102,13 @@
             "claude-agent-acp": [
               {
                 "percent": 10,
-                "window": "seven_day"
+                "window": "seven_day",
+                "connectionId": "cn_a"
               },
               {
                 "percent": 90,
-                "window": "weekly"
+                "window": "weekly",
+                "connectionId": "cn_b"
               }
             ],
             "codex-acp": [],
@@ -31142,7 +31229,14 @@
             "resetAt": "2027-01-15T08:10:00Z",
             "usedPercent": 90,
             "window": "weekly",
-            "windows": [{"name": "seven_day", "observedAt": null, "resetAt": "2027-01-15T08:00:00Z", "usedPercent": 10}]
+            "windows": [
+              {
+                "name": "seven_day",
+                "observedAt": null,
+                "resetAt": "2027-01-15T08:00:00Z",
+                "usedPercent": 10
+              }
+            ]
           }
         ]
       },

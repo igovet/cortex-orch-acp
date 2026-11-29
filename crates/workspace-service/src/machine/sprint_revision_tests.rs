@@ -269,6 +269,9 @@ fn the_start_fence_holds_only_the_affected_draft() {
 #[test]
 fn added_tasks_get_the_route_of_their_own_complexity() {
     let env = env("routes", "automatic");
+    let mut product = env.saved();
+    product["sprints"][0]["description"] = json!("Проверить настройки проекта");
+    settings::write_json(&product_path(&env.state, "p").unwrap(), &product).unwrap();
     let t = env.trigger();
     let two = env.ids[1].clone();
     let reply = env.submit("r", t, json!([
@@ -293,6 +296,12 @@ fn added_tasks_get_the_route_of_their_own_complexity() {
         (Some("flagship-route"), Some("high")));
     // No route for a complexity: the owner's default coordinator, as before.
     assert!(by_title("Plain")["sprintRoute"].is_null());
+    for id in roster.iter().filter_map(Value::as_str).filter(|id| !env.ids.iter().any(|old| old == id)) {
+        let language: String = env.store.read(|db| Ok(db.query_row(
+            "SELECT json_extract(options_json,'$.sprintChatLanguage') FROM workspace_task_options WHERE task_id=?",
+            [id], |row| row.get(0))?)).unwrap();
+        assert_eq!(language, "ru");
+    }
 }
 
 #[test]

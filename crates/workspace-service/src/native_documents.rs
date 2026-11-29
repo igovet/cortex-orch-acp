@@ -496,6 +496,11 @@ pub(super) fn execute(
     }
     authenticate(store, c, i)?;
     validate(i, name, args)?;
+    if let Some((language, field)) = store.read(|db| {
+        crate::native_publication_language::live_mismatch(db, i, &c.channel_id, name, args)
+    })? {
+        return Ok(crate::native_publication_language::reply(language, &field));
+    }
     let generated = crate::identity()?;
     let key = args["request_key"].as_str().unwrap_or(&generated);
     let mut fresh = false;
@@ -587,7 +592,6 @@ pub(super) fn execute(
                     |r| r.get(0),
                 )?)
             })?);
-            let language = store.read(|db| crate::native_publication_language::authored_language(db, i))?;
             serde_json::to_value(publisher.publish_checked(
                 &i.task,
                 &i.principal,
@@ -601,7 +605,8 @@ pub(super) fn execute(
                     artifacts: args.get("artifacts").cloned().unwrap_or(json!([])),
                 },
                 |markdown| {
-                    if crate::native_publication_language::obvious_mismatch(language, markdown) {
+                    use crate::native_publication_language::{REPORT_LANGUAGE, obvious_mismatch};
+                    if obvious_mismatch(REPORT_LANGUAGE, markdown) {
                         return Err(CoreError::Refused("publication_language_mismatch"));
                     }
                     Ok(())

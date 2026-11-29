@@ -473,7 +473,7 @@ fn plan_usage(records: &Value) -> (Value, Value) {
     let mut result: Vec<Value> = Vec::new();
     let mut records: Vec<_> = rows(records).collect();
     records.sort_by_key(|r| r["id"].as_str().unwrap_or(""));
-    for r in records {
+    for r in &records {
         let e = r["engine"].as_str().unwrap_or("");
         let name = match e {
             "codex-acp" => "codex",
@@ -490,7 +490,19 @@ fn plan_usage(records: &Value) -> (Value, Value) {
         if name == "claude" {
             claude_windows(&mut result[i], &r["windows"]);
         }
+        let multiple = records.iter().filter(|other| other["engine"] == e).take(2).count() > 1;
         for window in rows(&r["windows"]) {
+            let mut reading = json!({"window":window["name"],"percent":window["usedPercent"]});
+            if multiple {
+                reading["connectionId"] = r["id"].clone();
+            }
+            if let Some(minutes) = window["windowMinutes"].as_u64().filter(|n| *n > 0) {
+                reading["windowMinutes"] = json!(minutes);
+            }
+            seen[e]
+                .as_array_mut()
+                .unwrap()
+                .push(reading);
             let label = window["name"]
                 .as_str()
                 .unwrap_or("")
@@ -503,10 +515,6 @@ fn plan_usage(records: &Value) -> (Value, Value) {
             } {
                 continue;
             }
-            seen[e]
-                .as_array_mut()
-                .unwrap()
-                .push(json!({"window":window["name"],"percent":window["usedPercent"]}));
             let Some(used) = window["usedPercent"].as_f64() else {
                 continue;
             };

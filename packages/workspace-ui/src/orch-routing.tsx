@@ -114,7 +114,7 @@ function Quota(props: { c: Ctx }) {
   const ws = useWs();
   const r = () => props.c.rules(), m = () => ws.machine();
   const edit = (e: EngineKey, fn: (q: QuotaWindow[]) => QuotaWindow[]) => { const next = structuredClone(r()); next.engines[e].quota = fn(next.engines[e].quota); props.c.set(next); };
-  const percent = (e: EngineKey, w: string) => m().config.quotaObserved[e].find(x => x.window === w)?.percent;
+  const percent = (e: EngineKey, w: string) => m().config.quotaObserved[e].find(x => x.window === w && !x.connectionId)?.percent;
   return <>
     <div class="note-box plain"><I n="lock" s={14} /><span>Hot at {HOT_PERCENT}%: ranked behind cooler routes. 100%: excluded. There is no setting for this.</span></div>
     <For each={ENGINES.filter(e => e.usage)}>{e => {
@@ -220,7 +220,6 @@ export function Routing(props: { tab?: string }) {
   const c: Ctx = { rules: () => d.value(), set: r => d.set(r), off, problems: () => d.problems() };
   const m = () => ws.machine(), r = () => d.value();
   const focus = () => props.tab?.startsWith("policy:") ? props.tab.slice(7) : null;
-  const windows = () => ENGINES.some(e => e.usage && (r().engines[e.id].quota.length > 0 || unmappedWindows(m(), e.id, r()).length > 0));
   onMount(() => {
     const key = focus(), id = key ? `set-policy-${slug(key)}` : props.tab ? GROUP_OF[props.tab] : undefined;
     if (key) ws.panels.setAdvanced(`policy-${key}`, true);
@@ -246,7 +245,29 @@ export function Routing(props: { tab?: string }) {
       <Rec>Leave every lean on Built in.</Rec>
       <WorkKinds c={c} />
     </Group>
-    <section class="set-grp" id="set-quota" aria-label="Quota windows"><Adv id="routing-quota" label="Quota windows" force={windows() || props.tab === "quota"}><Quota c={c} /></Adv></section>
+    <Group id="set-quota" title="Quota windows">
+      <For each={ENGINES.filter(e => e.usage)}>{e => <div class="surface">
+        <SetH title={e.label} />
+        <For each={m().config.quotaObserved[e.id]} fallback={<div class="ws-empty">No current usage reported.</div>}>{w => {
+          const scope = () => {
+            const models = r().engines[e.id].quota.find(q => q.window === w.window)?.models;
+            if (!models) return `All ${e.label} models`;
+            return models.map(id => modelLabel(m().config.catalogue, e.id, id)).join(", ") || "No models";
+          };
+          const period = () => {
+            if (w.windowMinutes === 10080 || w.window === "seven_day" || w.window.startsWith("seven_day_")) return "Weekly usage";
+            if (w.windowMinutes && w.windowMinutes % 60 === 0) return `${w.windowMinutes / 60}-hour usage`;
+            if (w.windowMinutes) return `${w.windowMinutes}-minute usage`;
+            return w.window;
+          };
+          const account = () => m().connections.find(c => c.detail.connectionId === w.connectionId)?.label ?? w.connectionId;
+          return <Srow t={period()} d={w.connectionId ? `${account()} · ${scope()}` : scope()}>
+            <span class="tnum">{w.percent}%</span>
+          </Srow>;
+        }}</For>
+      </div>}</For>
+      <Adv id="routing-quota" label="Advanced quota mappings" force={d.problems().some(p => p.path.startsWith("quota_windows"))}><Quota c={c} /></Adv>
+    </Group>
     <section class="set-grp" id="set-deny" aria-label="Deny list"><Adv id="routing-deny" label="Deny list" force={r().deny.length > 0 || r().autoAllow.length > 0 || r().legacyTiers.length > 0 || props.tab === "rules"}><p class="set-grp-lead">Models or engines never to use: hidden from the model selector, refused when chosen or pinned, never routed.<Hint text={HELP.deny} label="deny rules" /></p><Rules c={c} /></Adv></section>
     <Group id="set-router" title="How the router decides"><RouterRules /></Group>
   </Shell>;

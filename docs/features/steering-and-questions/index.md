@@ -190,7 +190,7 @@ A worker that stops with an `owner_decision` blocker does not put a question to 
 
 The coordinator has two ways to settle it (`OWNER_DECISION_COORDINATOR_STARTED` marks the issued turn):
 
-- **Retry with `owner_decision_retry`.** Offered only on this dedicated coordinator channel. When an earlier owner answer directly settles the question, the coordinator retries exactly that node with a refined brief. The tool checks that the obstacle is current and cites a real earlier answer. `ASSIGNMENT_RETRIED` records `decided_by: coordinator`; no `obstacle:<id>` question row is created or marked answered, write denials, scope and mode are unchanged, and no owner consent is recorded. The worker's added clarification is explicitly non-authorizing: earlier advice never grants an action that needs explicit consent, such as a production release.
+- **Retry with `owner_decision_retry`.** Offered only on this dedicated coordinator channel. When an earlier owner answer directly settles the question, the coordinator retries exactly that node with an English clarification for the worker. The tool checks that the obstacle is current and cites a real earlier answer. `ASSIGNMENT_RETRIED` records `decided_by: coordinator`; no `obstacle:<id>` question row is created or marked answered, write denials, scope and mode are unchanged, and no owner consent is recorded. The worker's added clarification is explicitly non-authorizing: earlier advice never grants an action that needs explicit consent, such as a production release.
 
   *Evidence rule.* The cited answer may be any real answered non-permission owner question of the task, of any age or length, but only if the coordinator received its complete question and answer on this decision turn. Two routes count. (1) The decision prompt carried both texts inline and whole (each at most 4,000 characters) and the runtime recorded that prompt as transmitted for the current context generation. (2) On the same decision channel and context generation, the coordinator listed the answer with `list_sources` (`answered_after`, starting at 0 and following `next_answered_after` until it is null; at most eight answered questions per page, each with its `<question_id>:question` and `<question_id>:answer` refs) and then read both refs to the last byte with direct `read_source` calls (pages of at most 2,048 bytes, contiguous from offset 0, with an unchanged content digest). A `read_source` inside `read_batch` does not count. Otherwise `owner_decision_prior_answer_incomplete` is returned with a hint to page both refs in full, and a missing or non-qualifying answer is refused as `owner_decision_prior_answer_required`. The capsule's list of earlier answers is a bounded preview (the eight newest, question clipped at 300 and answer at 400 characters): a clipped entry ends with an ellipsis, is marked `complete: false` and carries `question_chars` and `answer_chars`; it is never enough to cite. The check proves that the cited answer was delivered completely, not that the coordinator interpreted it correctly.
 - **Ask with `user_question_request`.** On this channel the tool requires one non-empty question with 2-8 non-empty option labels and a recommendation, and refuses a `questions` batch or a `skill_proposal`. The coordinator uses plain words in the current chat language. A clearly mismatched publication is refused before the question is shown. It is stored as the same `pending_questions` row (`dedup_key` `obstacle:<id>`, the failed assignment's reference), so the answer follows the ordinary node-question path: the answer must be to the current question, the answer source and any explicit `allow-write` are applied, `OWNER_DECISION_ANSWERED` is recorded, and only that node is retried. A stale or repeated answer is refused.
@@ -494,18 +494,33 @@ current English or Russian selection for owner-facing progress, messages,
 questions, clarifications and final results, including unresolved verification
 descriptions. Each coordinator prompt reads the current task setting, including
 continuation in the same process after an answer. Automatic uses the language
-of the original request.
+of the original request. For newly created sprint members, including tasks added by a revision,
+that request is the owner's sprint description, not the English task description in the plan.
 
-For coordinator chat, Cortex checks complete prose segments before displaying
-them. Clearly mismatched prose is withheld and the conversation receives a
-notice in the selected language. Project evidence and quoted code retain their
-language. Worker narration stays in Work details; the owner conversation shows
-coordinator messages and the runtime's notices.
+Cortex checks streamed coordinator prose before displaying it. A clearly
+mismatched segment is withheld rather than shown, and when the coordinator turn
+ends normally the runtime sends one correction prompt to the same coordinator
+session. That prompt carries the withheld text and asks the coordinator to
+restate it in the selected language. Its reply then appears in the feed
+after the turn's other messages. The prompt itself is never shown, and no
+notice or placeholder appears. The correction is bounded: one prompt per turn
+and at most 8 KiB of withheld text. Text is never lost. Prose that still
+mismatches in the restatement, prose beyond the bound, and prose from a turn
+that cannot be corrected are shown as written. A turn cannot be corrected when
+it was cancelled, did not end normally or its channel is no longer live. If
+the correction is interrupted, refused, empty, larger than 8 KiB, or echoes the correction prompt, the original prose is shown instead. Partial correction text is not displayed, and the original task turn is not retried.
+The runtime records each request as `NATIVE_CHAT_LANGUAGE_CORRECTION`, with
+sizes only. An inline quotation (`«…»`, `“…”`, `"…"` or backticks) stays
+quoted evidence across line breaks and streamed segments until it closes or a
+blank line ends the paragraph. Structured coordinator questions and answers with clear mismatches are refused
+for correction before they are shown. Project evidence and quoted code retain
+their language. Worker narration stays in Work details.
 
-The service uses the same selection for authored notices and consent prompts.
-Workspace's interface labels follow its interface language. Exact commands,
-arguments, paths, identifiers and source quotations are preserved. The
-coordinator keeps worker instructions and internal plans in English.
+Only coordinator-authored prose in the feed follows the selected language.
+Reports, sprint deliverables, consultant requests, worker instructions and
+internal plans stay English. The service can localize its own notices and
+consent prompts; Workspace's interface labels follow its interface language.
+Exact commands, arguments, paths, identifiers and source quotations are preserved.
 
 ## Stopping from a question and acknowledging steering
 

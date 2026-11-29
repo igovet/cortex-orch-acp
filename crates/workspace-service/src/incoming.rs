@@ -294,7 +294,7 @@ impl IncomingHost {
             let rows = q.query_map((&sid,after,&task), |r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,bool>(5)?)))?
                 .collect::<Result<Vec<_>,_>>()?;
             rows.into_iter().map(|(seq,kind,mut text,attachments,message_id,worker_narration)| {
-                if worker_narration {
+                if worker_narration || cortex_core::projections::is_legacy_language_notice(&kind, Some(&text)) {
                     return Ok(json!({"seq":seq,"update":null}));
                 }
                 let update = if kind=="update" { serde_json::from_str(&text)? } else {

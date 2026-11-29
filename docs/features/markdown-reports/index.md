@@ -5,7 +5,11 @@ the runtime publishes it through the same owned-draft immutable-report path.
 Reviewers default to this inline route, retaining the shared decision brief and
 explicit verdict. Alternatively, a caller creates a server-owned draft, edits
 only the returned path and publishes it through the current attempt. Publication is idempotent and
-retains the draft on failure for recovery.
+retains the draft on failure for recovery. Every role writes report titles,
+summaries, bodies and authored sprint deliverable prose in English, even when
+the coordinator chat uses another language. This is not an owner decision.
+A clear mismatch in report prose is refused so the author can correct it and
+resubmit. Exact quotations and artifact data are preserved.
 
 The runtime owns each task's one `pipeline.md`, which keeps the newest edition
 first with older editions below. No model creates or edits it: `create_draft`

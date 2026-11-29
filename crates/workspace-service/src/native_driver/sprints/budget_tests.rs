@@ -1332,6 +1332,7 @@ async fn submit(runtime: &Runtime, task: &str, args: Value) -> Value {
 fn sprint_plan_large_request_prompt_directs_ordered_parts_without_prose() {
     let request = planning_request(
         &json!({"description":"Plan at least fifty-five items",
+            "settings":{"language":"ru"},
             "conversation":[{"kind":"answer","text":"Keep the shared dependency"}]}),
         None,
     )
@@ -1343,11 +1344,23 @@ fn sprint_plan_large_request_prompt_directs_ordered_parts_without_prose() {
         "advertised limits",
         "scope, dependencies, owner decisions and acceptance criteria",
         "Do not echo the full plan in prose.",
+        "Use Russian only for coordinator chat.",
+        "Write the sprint plan, reports and other publications in English.",
         "Owner answer: Keep the shared dependency",
     ] {
         assert!(request.contains(fragment), "missing {fragment}");
     }
     assert!(!request.contains("Retry strategy:"));
+    let tools = cortex_engine::schema::catalogue("coordinator", None, None).unwrap();
+    for (name, field) in [
+        ("sprint_plan_submit", "/tasks/items/properties/description/description"),
+        ("sprint_revision_submit", "/changes/items/properties/description/description"),
+        ("sprint_revision_submit", "/reason/description"),
+    ] {
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        let guidance = tool["inputSchema"]["properties"].pointer(field).unwrap().as_str().unwrap();
+        assert!(guidance.contains("in English"), "{name}{field}: {guidance}");
+    }
 }
 
 async fn sprint_plan_set_state(

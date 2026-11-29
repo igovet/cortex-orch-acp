@@ -125,7 +125,7 @@ fn field(code: &str) -> Option<&'static str> {
 /// A short correction for the codes a model can act on.
 fn hint(code: &str) -> &'static str {
     match code {
-        "publication_language_mismatch" => "Rewrite the indicated prose in your role's required language and resubmit. Preserve quotations, code, identifiers and commands.",
+        "publication_language_mismatch" => "Rewrite the indicated prose in the language required for that operation and resubmit. Preserve quotations, code, identifiers and commands.",
         "required_report_direct_read" => "Read required material through a direct read_report call so this attempt receives the whole page.",
         "required_report_page_too_large" => "Retry read_report with a smaller limit to receive the required page inline.",
         "owner_file_lease_held" => "The owner is editing this file in Code. Leave it unchanged and report the conflict. Read it again after the lease is released before making a new request.",

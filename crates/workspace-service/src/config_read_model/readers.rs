@@ -156,11 +156,7 @@ impl ConfigurationReader {
                             diagnostics.push(diagnostic(id, "quota_cache", "cache_unavailable"));
                             json!({})
                         });
-                        let windows =
-                            super::usage_refresh::newest_codex(
-                                &codex_quota(&self.environment, id, &home),
-                                &cache,
-                            );
+                        let windows = codex_quota(&self.environment, id, &home, &cache);
                         usage_windows(engine, &windows, now)
                     }
                     None => {

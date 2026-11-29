@@ -131,7 +131,7 @@ fn a_120_task_plan_becomes_its_tasks_and_the_sprint_created_in_one_transition() 
     for (task, _, options) in &drafts {
         assert_eq!(
             options,
-            &json!({"checkout":{"kind":"worktree"},"settings":route}),
+            &json!({"checkout":{"kind":"worktree"},"settings":route,"sprintChatLanguage":"en"}),
             "{task}"
         );
         assert!(ids.contains(task));
@@ -158,6 +158,39 @@ fn a_120_task_plan_becomes_its_tasks_and_the_sprint_created_in_one_transition() 
         drafts.iter().find(|d| d.0 == id("t10")).unwrap().1,
         "Do item 10"
     );
+}
+
+#[test]
+fn automatic_member_chat_uses_the_owner_sprint_request_after_start() {
+    let env = env("language", 2);
+    let mut product = env.saved();
+    let sprint = &mut product["sprints"][0];
+    sprint["description"] = json!("Проверить настройки проекта");
+    sprint["settings"]["language"] = json!("auto");
+    sprint["checkout"]["kind"] = json!("main");
+    settings::write_json(&product_path(&env.state, "p").unwrap(), &product).unwrap();
+    env.run(1).unwrap();
+    let drafts = env.drafts();
+    assert_eq!(drafts.len(), 2);
+    let store = Store::open(context::key(&env.root).unwrap(), OpenMode::Initialize).unwrap();
+    for (draft, goal, options) in drafts {
+        assert!(goal.starts_with("Do item "));
+        assert_eq!(options["settings"]["language"], "auto");
+        let start = json!({"protocol":{"major":1,"minor":8},"requestId":format!("start-{draft}"),
+            "projectId":"p","actorId":crate::actor(),"operation":"tasks.start","target":draft,
+            "expectedVersion":"1","ownerEpoch":null,"payload":{}});
+        core_workspace::start_native(&store, "p", &crate::actor(), &start).unwrap();
+        store.write(|db| {
+            let task: String = db.query_row("SELECT runtime_task_id FROM workspace_executions WHERE task_id=?",
+                [&draft], |row| row.get(0))?;
+            let language = cortex_core::lifecycle::domain::task_language_tx;
+            assert_eq!(language(db, &task)?, "ru");
+            cortex_core::lifecycle::event_tx(db, &task, "NATIVE_TASK_SETTINGS",
+                json!({"settings":{"language":"en"}}))?;
+            assert_eq!(language(db, &task)?, "en");
+            Ok(())
+        }).unwrap();
+    }
 }
 
 /// Rewrite the saved sprint's settings and plan items in place.

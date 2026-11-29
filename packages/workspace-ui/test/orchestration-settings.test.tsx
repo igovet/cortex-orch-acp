@@ -265,6 +265,26 @@ describe("orchestration settings, organised as the Cortex settings panel", () =>
     expect(document.body.textContent).toContain("Project, then environment, then user. Files never merge.");
   });
 
+  it("shows reported account limits with their scope before opening manual mappings", async () => {
+    await open(`${M}/orchestration/routing?tab=quota`, world(c => {
+      c.quotaObserved["claude-agent-acp"] = [{ window: "seven_day", percent: 61 }, { window: "seven_day_fable", percent: 98 }];
+      c.quotaObserved["codex-acp"] = [{ window: "primary", percent: 18, windowMinutes: 300 }];
+      c.surfaces.routing.engines["claude-agent-acp"].quota = [
+        { window: "seven_day_fable", models: ["fable"] }, { window: "seven_day_sonnet", models: ["sonnet"] },
+      ];
+    }));
+    const panel = $("#set-quota")!;
+    expect(panel.textContent).toContain("61%");
+    expect(panel.textContent).toContain("98%");
+    expect(panel.textContent).toContain("5-hour usage");
+    expect(panel.textContent).toContain("All Claude models");
+    expect(panel.textContent?.toLowerCase()).toContain("fable");
+    expect(panel.querySelector("input")).toBeNull();
+    button("Advanced quota mappings")!.click();
+    await settled();
+    expect(panel.querySelector('input[aria-label="Claude window 2"]')).toBeTruthy();
+  });
+
   it("Connections: sits in the orchestration frame and points to Models", async () => {
     await open(`${M}/connections`);
     expect(title()).toBe("Connections");

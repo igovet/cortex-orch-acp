@@ -4,6 +4,9 @@ Entries record changes as they were made. Files, commands and tests they name th
 
 ## 1.0.6 (unreleased)
 
+- Fixed: Coordinator chat follows the selected language and no longer shows internal language warnings, including when reopening older conversations. Reports and sprint deliverables are published in English regardless of chat language, without asking for approval.
+- Fixed: Coordinator chat text written in the wrong language is no longer silently dropped. Cortex asks the coordinator once, in the same session, to restate it in the selected language, and shows the restatement. If no correction is possible, it shows the original text rather than losing it. Quotations that span lines stay quoted evidence.
+
 - Changed: The bundled `default` preset puts Sonnet in deep and standard, Terra in light, and updates worker effort ranges for Opus, Astra, Haiku, Luna and Terra. Sol and Terra no longer prefer investigation. Existing settings are not replaced by seeding.
 
 - Fixed: An independently registered linked Git worktree can create, start, review and accept work in its own checkout. Shared history storage does not grant a sibling checkout authority over that work or move existing work.

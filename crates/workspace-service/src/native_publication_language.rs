@@ -34,8 +34,19 @@ const RUSSIAN: &[&str] = &[
     "проверьте",
 ];
 
-fn unquoted(mut line: &str) -> String {
+/// The prose of one line outside inline quotations. `open` carries the closing
+/// delimiter of a quotation that is still open from an earlier line or streamed
+/// segment; an unclosed quotation keeps its remaining text as quoted evidence.
+fn unquoted(mut line: &str, open: &mut Option<String>) -> String {
     let mut prose = String::new();
+    if let Some(closing) = open.as_deref() {
+        let Some(end) = line.find(closing) else {
+            return prose;
+        };
+        line = &line[end + closing.len()..];
+        prose.push(' ');
+        *open = None;
+    }
     while let Some((index, marker)) = line
         .char_indices()
         .find(|(_, c)| matches!(c, '`' | '"' | '«' | '“'))
@@ -54,7 +65,7 @@ fn unquoted(mut line: &str) -> String {
         };
         let suffix = &opening[delimiter.len()..];
         let Some(end) = suffix.find(closing) else {
-            prose.push_str(opening);
+            *open = Some(closing.to_owned());
             return prose;
         };
         prose.push(' ');
@@ -62,6 +73,14 @@ fn unquoted(mut line: &str) -> String {
     }
     prose.push_str(line);
     prose
+}
+
+/// The inline quotation still open after `text`, starting from `open`. A streamed
+/// segment is not split while a quotation is open, and a later segment continues it.
+pub(crate) fn quotation_after(text: &str, open: Option<String>, line_has_text: bool) -> Option<String> {
+    let mut open = open;
+    scan("", text, &mut open, line_has_text);
+    open
 }
 
 fn stock_mismatch(language: &str, words: &[String]) -> bool {
@@ -91,9 +110,8 @@ fn stock_mismatch(language: &str, words: &[String]) -> bool {
     })
 }
 
-fn sentence_mismatch(language: &str, text: &str) -> bool {
+fn sentence_mismatch(language: &str, prose: &str) -> bool {
     let (mut en, mut ru, mut en_signals, mut ru_signals) = (0usize, 0usize, 0usize, 0usize);
-    let prose = unquoted(text);
     let mut words = Vec::new();
     for token in prose.split_whitespace() {
         // Punctuation may enclose a word. Embedded path, identifier or option
@@ -119,7 +137,9 @@ fn sentence_mismatch(language: &str, text: &str) -> bool {
             ru_signals += usize::from(RUSSIAN.contains(&word.to_lowercase().as_str()));
         }
     }
-    if stock_mismatch(language, &words) {
+    if (language == "ru" && ru == 0 || language == "en" && en_signals == 0)
+        && stock_mismatch(language, &words)
+    {
         return true;
     }
     match language {
@@ -134,9 +154,34 @@ fn sentence_mismatch(language: &str, text: &str) -> bool {
 /// Reject only clearly mismatched prose. Brands, short labels, quoted or fenced
 /// source material and commands are insufficient evidence for a refusal.
 pub(crate) fn obvious_mismatch(language: &str, text: &str) -> bool {
+    scan(language, text, &mut None, false)
+}
+
+/// [`obvious_mismatch`] for one streamed segment: `open` carries an inline quotation
+/// open across segment boundaries in and out, so quoted evidence that spans lines or
+/// segments is never read as prose. Every line is scanned to settle `open`.
+pub(crate) fn mismatch_from(language: &str, text: &str, open: &mut Option<String>, line_has_text: bool) -> bool {
+    scan(language, text, open, line_has_text)
+}
+
+fn scan(language: &str, text: &str, open: &mut Option<String>, line_has_text: bool) -> bool {
     let mut fence: Option<(u8, usize)> = None;
-    for raw in text.lines() {
+    let mut mismatch = false;
+    for (index, segment) in text.split_inclusive('\n').enumerate() {
+        let raw = segment.trim_end_matches(['\r', '\n']);
         let line = raw.trim_start();
+        if fence.is_none() && line.trim().is_empty() {
+            // A paragraph break ends an unclosed inline quotation.
+            if segment.ends_with('\n') && (index != 0 || !line_has_text) {
+                *open = None;
+            }
+            continue;
+        }
+        if fence.is_none() && open.is_some() {
+            let prose = unquoted(line, open);
+            mismatch |= sentence_mismatch(language, &prose);
+            continue;
+        }
         let marker = line.as_bytes().first().copied();
         let count = marker
             .filter(|c| matches!(c, b'`' | b'~'))
@@ -175,21 +220,26 @@ pub(crate) fn obvious_mismatch(language: &str, text: &str) -> bool {
         {
             continue;
         }
-        if sentence_mismatch(language, line) {
-            return true;
-        }
+        let prose = unquoted(line, open);
+        mismatch |= sentence_mismatch(language, &prose);
     }
-    false
+    mismatch
 }
 
-pub(super) fn authored_language(
+pub(super) const REPORT_LANGUAGE: &str = "en";
+
+fn publication_language(
     db: &rusqlite::Connection,
     identity: &cortex_core::channels::Identity,
+    name: &str,
 ) -> cortex_core::CoreResult<&'static str> {
-    if identity.role == "worker" {
-        return Ok("en");
+    // Only the coordinator's owner-facing chat follows the task selection.
+    if identity.role == "coordinator"
+        && matches!(name, "user_question_request" | "synthesis_submit" | "answer_submit")
+    {
+        return cortex_core::lifecycle::domain::task_language_tx(db, &identity.task);
     }
-    cortex_core::lifecycle::domain::task_language_tx(db, &identity.task)
+    Ok(REPORT_LANGUAGE)
 }
 
 pub(super) fn guarded(name: &str) -> bool {
@@ -263,7 +313,7 @@ pub(super) fn mismatch_field(language: &str, name: &str, args: &Value) -> Option
         "escalation_request" => &["question", "reason"],
         "synthesis_submit" | "answer_submit" => &["text"],
         "result_submit" => &["summary", "report_title", "report", "blocker"],
-        "write_report" => &["summary", "title"],
+        "write_report" => &["summary", "title", "author"],
         _ => &[],
     };
     fields
@@ -277,8 +327,11 @@ pub(super) fn mismatch_field(language: &str, name: &str, args: &Value) -> Option
                 "not_verified",
                 &["item", "description", "blocker"],
             ),
-            "result_submit" => item_field(language, args, "remaining", &[])
-                .or_else(|| item_field(language, args, "not_covered", &["item", "blocker"]))
+            "result_submit" => mismatches(language, &args["blocker"]["detail"])
+                .then(|| "blocker.detail".to_owned())
+                .or_else(|| item_field(language, args, "remaining", &[]))
+                .or_else(|| item_field(language, args, "checks", &["name", "blocker", "probe_withdrawn"]))
+                .or_else(|| item_field(language, args, "not_covered", &["item", "blocker", "reason"]))
                 .or_else(|| item_field(language, args, "findings", &["fix"]))
                 .or_else(|| item_field(language, args, "goal_coverage", &["note"])),
             _ => None,
@@ -305,7 +358,7 @@ pub(super) fn live_mismatch(
             return Ok(None);
         }
     }
-    let language = authored_language(db, identity)?;
+    let language = publication_language(db, identity, name)?;
     Ok(mismatch_field(language, name, args).map(|field| (language, field)))
 }
 
@@ -352,6 +405,15 @@ mod tests {
             ("ru", "## Done"),
             ("ru", "Tests passed."),
             ("ru", "Need help"),
+            // A paragraph break ends an unclosed quotation; the prose after it counts.
+            (
+                "ru",
+                "Цитата: «Не закрыта\n\nPlease review the report and choose the route.",
+            ),
+            (
+                "ru",
+                "Цитата: «The tests passed.»\nPlease review the report and choose the route.",
+            ),
         ] {
             assert!(obvious_mismatch(language, text), "{text}");
         }
@@ -383,9 +445,37 @@ mod tests {
                 "en",
                 "The `русский_вариант` key names the localized artifact.",
             ),
+            // An inline quotation that spans lines stays quoted evidence.
+            (
+                "ru",
+                "Цитата: «The tests passed and the report\nis ready for you to review.»",
+            ),
+            (
+                "ru",
+                "Цитата: “The tests passed and\nthe report is ready for you\nto review and download.” Это всё.",
+            ),
+            (
+                "en",
+                "Quote: «Проверка завершена, и отчёт\nготов для вашей проверки.»",
+            ),
         ] {
             assert!(!obvious_mismatch(language, text), "{text}");
         }
+    }
+
+    #[test]
+    fn quotation_state_carries_across_segments() {
+        let open = quotation_after("Цитата: «The tests passed and", None, false);
+        assert_eq!(open.as_deref(), Some("»"));
+        let mut carried = open.clone();
+        assert!(!mismatch_from("ru", "the report is ready for you to review.\n", &mut carried, false));
+        assert_eq!(carried, open);
+        assert!(!mismatch_from("ru", "Then the remaining part.» Готово.", &mut carried, false));
+        assert_eq!(carried, None);
+        assert!(mismatch_from("ru", "Please review the report and choose the route.", &mut carried, false));
+        let ticks = quotation_after("Команда: ``cargo test", None, false);
+        assert_eq!(ticks.as_deref(), Some("``"));
+        assert_eq!(quotation_after("\n\n", ticks, true), None);
     }
 
     #[test]
@@ -407,25 +497,35 @@ mod tests {
         assert!(!response.to_string().contains("then choose"));
     }
     #[test]
-    fn live_role_and_draft_guard_precede_publication_and_preserve_replay() {
+    fn coordinator_english_publication_and_russian_chat_use_different_guards() {
+        use std::os::unix::fs::DirBuilderExt;
+
         use cortex_core::{
-            CoreError, OpenMode, ProjectKey, Store, StoreChannel,
-            channels::Identity,
-            lifecycle::TaskMachine,
-            store::documents::{Publication, Publisher},
+            OpenMode, ProjectKey, Store, StoreChannel,
+            channels::{self, Principal},
+            lifecycle::{FoundationGuards, TaskMachine},
+            TaskState,
         };
+
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let root =
             std::env::temp_dir().join(format!("language-guard-{}", crate::identity().unwrap()));
-        std::fs::create_dir(&root).unwrap();
+        std::fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let scratch = Scratch(root);
         let store = Store::open(
-            ProjectKey::new(&root, StoreChannel::Dev).unwrap(),
+            ProjectKey::new(&scratch.0, StoreChannel::Dev).unwrap(),
             OpenMode::Initialize,
         )
         .unwrap();
-        TaskMachine::new(&store)
-            .create("t", "English fixture", "owner")
-            .unwrap();
-        store
+        let machine = TaskMachine::new(&store);
+        let owner = machine.create("t", "English fixture", "owner").unwrap();
+        machine.transition("t", &owner, "planning", TaskState::Planning, None, &FoundationGuards).unwrap();
+        let (credential, who) = store
             .write(|db| {
                 cortex_core::lifecycle::event_tx(
                     db,
@@ -433,82 +533,66 @@ mod tests {
                     "NATIVE_TASK_SETTINGS",
                     json!({"settings":{"language":"ru"}}),
                 )?;
-                Ok(())
+                let credential = channels::issue_tx(db, "t", &owner, Principal::Coordinator)?;
+                channels::bind_session_tx(db, &credential, "language-session")?;
+                let who = channels::authenticate(db, &credential.channel_id, credential.secret(), true)?;
+                Ok((credential, who))
             })
             .unwrap();
-        let mut who = Identity {
-            task: "t".into(),
-            attempt: "a".into(),
-            principal: "owner".into(),
-            epoch: 1,
-            role: "coordinator".into(),
-            profile: None,
-            stage: None,
-            read_only: false,
-            assignment: None,
-            session: None,
+        let mismatch = |name: &str, args: &Value| {
+            store.read(|db| live_mismatch(db, &who, &credential.channel_id, name, args)).unwrap()
+        };
+        let documents = |name: &str, args: &Value| {
+            crate::native_documents::execute(&store, &credential, &who, name, args)
         };
         let question = json!({"question":"Как действуем?", "options":["OpenAI Codex", "Please choose the other route."],"request_key":"q"});
-        let result = store
-            .read(|db| live_mismatch(db, &who, "channel", "user_question_request", &question))
-            .unwrap();
-        assert_eq!(result, Some(("ru", "options[1]".into())));
-        who.role = "worker".into();
-        let publisher = Publisher::new(&store);
-        let draft = publisher
-            .create_draft("t", "owner", "general", "draft")
-            .unwrap();
-        let first_line = draft.markdown.lines().next().unwrap();
-        let body = format!("{first_line}\n\n## Проверка завершена\n");
-        publisher
-            .write_draft("t", "owner", &draft.draft_id, &body)
-            .unwrap();
-        let meta = || Publication {
-            title: "Verification",
-            summary: "The test was run.",
-            author: "Worker",
-            source_revision: 0,
-            artifacts: json!([]),
+        assert_eq!(mismatch("user_question_request", &question), Some(("ru", "options[1]".into())));
+        assert_eq!(mismatch("user_question_request", &json!({"question":"Проверьте отчёт и выберите вариант."})), None);
+        for name in ["synthesis_submit", "answer_submit"] {
+            assert_eq!(mismatch(name, &json!({"text":"The result is ready."})), Some(("ru", "text".into())));
+            assert_eq!(mismatch(name, &json!({"text":"Проверка завершена."})), None);
+        }
+        for (tool, field) in [
+            ("escalation_request", "question"),
+            ("owner_decision_retry", "refined_brief"),
+            ("result_submit", "summary"),
+            ("result_submit", "report_title"),
+            ("result_submit", "report"),
+        ] {
+            assert_eq!(mismatch(tool, &json!({(field): "The test was run."})), None);
+            assert_eq!(mismatch(tool, &json!({(field): "Проверка завершена."})), Some(("en", field.into())));
+        }
+
+        let draft = documents("create_draft", &json!({"template":"general","request_key":"draft"})).unwrap();
+        let first_line = draft["required_first_line"].as_str().unwrap();
+        let write = |body: &str, key: &str| {
+            documents("draft_write", &json!({"draft_id":draft["draft_id"],"request_key":key,
+                "content":format!("{first_line}\n\n{body}\n")})).unwrap();
         };
-        let language = store.read(|db| authored_language(db, &who)).unwrap();
-        assert_eq!(language, "en");
-        let check = |markdown: &str| {
-            if obvious_mismatch(language, markdown) {
-                return Err(CoreError::Refused("publication_language_mismatch"));
-            }
-            Ok(())
-        };
+        let mut meta = json!({"title":"Verification","summary":"The test was run.","author":"Coordinator",
+            "draft_id":draft["draft_id"],"request_key":"publication"});
+        for field in ["title", "summary"] {
+            let mut mismatch = meta.clone();
+            mismatch[field] = json!("Проверка завершена.");
+            let refusal = documents("write_report", &mismatch).unwrap();
+            assert_eq!(refusal["structuredContent"]["field"], field);
+            assert_eq!(refusal["structuredContent"]["language"], "en");
+        }
+        write("## Проверка завершена", "write-ru");
         assert_eq!(
-            publisher
-                .publish_checked("t", "owner", &draft.draft_id, "result", meta(), check)
-                .unwrap_err()
-                .code(),
+            documents("write_report", &meta).unwrap_err().code(),
             "publication_language_mismatch"
         );
-        let count: i64 = store
-            .read(|db| {
-                Ok(
-                    db.query_row("SELECT count(*) FROM reports WHERE task_id='t'", [], |r| {
-                        r.get(0)
-                    })?,
-                )
-            })
-            .unwrap();
-        assert_eq!(count, 0);
-        let corrected = format!("{first_line}\n\nThe test was run.\n\n> Проверка завершена.\n");
-        publisher
-            .write_draft("t", "owner", &draft.draft_id, &corrected)
-            .unwrap();
-        let published = publisher
-            .publish_checked("t", "owner", &draft.draft_id, "result", meta(), check)
-            .unwrap();
-        let replay = publisher
-            .publish_checked("t", "owner", &draft.draft_id, "result", meta(), |_| {
-                panic!("settled replay reconsidered")
-            })
-            .unwrap();
-        assert_eq!(replay.report_id, published.report_id);
+        let report_count = || store.read(|db| {
+            Ok(db.query_row("SELECT count(*) FROM reports WHERE task_id='t'", [], |r| r.get::<_, i64>(0))?)
+        }).unwrap();
+        assert_eq!(report_count(), 0);
+        write("The test was run.\n\n> Проверка завершена.", "write-en");
+        meta["request_key"] = json!("corrected-publication");
+        let published = documents("write_report", &meta).unwrap();
+        assert!(published["report_id"].is_string(), "{published}");
+        assert_eq!(report_count(), 1);
+        assert_eq!(documents("write_report", &meta).unwrap()["report_id"], published["report_id"]);
         drop(store);
-        std::fs::remove_dir_all(&root).unwrap();
     }
 }

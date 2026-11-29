@@ -69,10 +69,11 @@ the refusal can always be cleared.
 Workers write their messages, analysis, questions, reports and summaries in
 English, including after recovery or an answer. Worker briefs carry
 `user_question_language: en`. The coordinator also writes plans, objectives and
-worker instructions in English. For text addressed to the owner, the
-coordinator follows the current English or Russian chat setting. Automatic
-uses the original request's language. This applies to questions, clarifications,
-results and explanations of verification limits. Commands, paths, identifiers,
+worker instructions in English, as well as reports, sprint deliverables and
+consultant requests. Only coordinator-authored prose in the coordinator feed
+follows the English or Russian chat setting: messages, questions, clarifications,
+final answers and explanations of verification limits. Automatic uses the
+original request's language. Commands, paths, identifiers,
 source quotations, and requested artifact languages are preserved. Runtime
 notices and the owner-facing rendering of a worker question follow the owner’s
 resolved chat language. When a localized question cannot be prepared, the

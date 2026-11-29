@@ -899,6 +899,7 @@ pub fn create_drafts_tx(
         if let Some(fields) = payload.as_object_mut() {
             fields.remove("sprintWorktree");
             fields.remove("sprintDeliverables");
+            fields.remove("sprintChatLanguage");
         }
         workspace_protocol::validate("CreatePayload", &payload)
             .map_err(|_| CoreError::Refused("invalid_workspace_request"))?;

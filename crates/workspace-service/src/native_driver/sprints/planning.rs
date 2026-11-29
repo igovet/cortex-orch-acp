@@ -282,7 +282,8 @@ pub(crate) fn planning_request(
          the full plan in prose.\n\
          - The runtime verifies and independently reviews the plan; after approval finish the \
          task. The owner then approves the plan and creates the tasks.\n\
-         - Write in {language}."
+         - Use {language} only for coordinator chat.\n\
+         - Write the sprint plan, reports and other publications in English."
     );
     if let Some(limit) = retry {
         text.push_str(&format!(

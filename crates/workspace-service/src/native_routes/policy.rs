@@ -673,22 +673,20 @@ impl RouteResolver {
         Ok(None)
     }
     pub(super) fn usage(&self, c: &Candidate) -> CoreResult<Option<f64>> {
+        let cache = read(
+            &self.environment.state.join("cortex/quota")
+                .join(format!("{}.json", c.connection_id())),
+            true,
+        )?
+        .unwrap_or(json!({}));
         let cached = if c.engine() == "codex-acp" {
             c.connection["credential_ref"]["path"]
                 .as_str()
                 .map(std::path::Path::new)
-                .map(super::quota::codex)
+                .map(|home| super::codex_quota(&self.environment, c.connection_id(), home, &cache))
                 .unwrap_or(json!({}))
         } else {
-            read(
-                &self
-                    .environment
-                    .state
-                    .join("cortex/quota")
-                    .join(format!("{}.json", c.connection_id())),
-                true,
-            )?
-            .unwrap_or(json!({}))
+            cache
         };
         let mut used: Option<f64> = None;
         if let Some(windows) = cached.as_object() {

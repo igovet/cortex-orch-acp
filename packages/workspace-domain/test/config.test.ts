@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { addCoordinatorModel, consultationListed, kindLabel, ROLE_CATALOG, WORK_KINDS, setPreferred, capture, configIssues, coordinatorAllowed, coordinatorChoices, coordinatorSeed, removeCoordinatorModel, setCoordinatorTier, startCoordinatorList, coordinatorEfforts, coordinatorResolution, emptyWorkspace, machineDefaults, NEUTRAL_POLICY, orderedEfforts, permitted, policyOf, previewRoute, profileChanges, resolveEffort, routingProblems, sessionsOf, setTier, setTierRange, tierEffort, tierFor, tierRange } from "../src";
+import { usageFor, addCoordinatorModel, consultationListed, kindLabel, ROLE_CATALOG, WORK_KINDS, setPreferred, capture, configIssues, coordinatorAllowed, coordinatorChoices, coordinatorSeed, removeCoordinatorModel, setCoordinatorTier, startCoordinatorList, coordinatorEfforts, coordinatorResolution, emptyWorkspace, machineDefaults, NEUTRAL_POLICY, orderedEfforts, permitted, policyOf, previewRoute, profileChanges, resolveEffort, routingProblems, sessionsOf, setTier, setTierRange, tierEffort, tierFor, tierRange } from "../src";
 
 describe("automatic role tiers", () => {
   it("scales planning, general work and exploration by complexity", () => {
@@ -249,4 +249,17 @@ describe("senior consultation work kind", () => {
     const next = setPreferred(rules, "claude-agent-acp", "opus", "consultation", true);
     expect(consultationListed(next)).toBe(true);
   });
+});
+
+it("applies shared quota even when a model-specific window is absent or lower", () => {
+  const machine = emptyWorkspace().machines[0];
+  const engine = "claude-agent-acp";
+  machine.config.surfaces.routing.engines[engine].quota = [{ window: "seven_day_sonnet", models: ["sonnet"] }];
+  machine.config.quotaObserved[engine] = [{ window: "seven_day", percent: 95 }];
+  expect(usageFor(machine, engine, "sonnet")).toBe(95);
+  machine.config.quotaObserved[engine].push({ window: "seven_day_sonnet", percent: 20 });
+  expect(usageFor(machine, engine, "sonnet")).toBe(95);
+  machine.config.quotaObserved[engine][1].percent = 100;
+  expect(usageFor(machine, engine, "sonnet")).toBe(100);
+  expect(usageFor(machine, engine, "opus")).toBe(95);
 });

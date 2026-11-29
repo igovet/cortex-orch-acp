@@ -41,7 +41,7 @@ export const presetRouting = (): RoutingRules => ({
         "opus": pol({ effortFloor: "medium", maxEffort: "xhigh", tierEfforts: FLAGSHIP_DEEP, preferredFor: ["design", "planning", "implementation_frontend_design", "review", "implementation_backend", "implementation_frontend", "consultation"], requestNames: ["opus", "опус"] }),
         "sonnet": pol({ effortFloor: "medium", maxEffort: "xhigh", tierEfforts: WORKER_RANGES, preferredFor: ["implementation_backend", "implementation_frontend", "operations", "debugging", "planning", "analysis", "review", "testing", "writing", "implementation_frontend_design"] }),
       },
-      quota: [{ window: "seven_day_opus", models: ["opus"] }, { window: "seven_day_sonnet", models: ["claude-sonnet-5"] }, { window: "seven_day_fable", models: ["fable"] }, { window: "seven_day_haiku", models: ["haiku"] }],
+      quota: [{ window: "seven_day_opus", models: ["opus"] }, { window: "seven_day_sonnet", models: ["sonnet", "claude-sonnet-5"] }, { window: "seven_day_fable", models: ["fable"] }, { window: "seven_day_haiku", models: ["haiku"] }],
     },
     "codex-acp": {
       enabled: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna", "gpt-6.1-terra"],

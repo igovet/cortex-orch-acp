@@ -305,7 +305,18 @@ pub(crate) fn read_bytes(path: &Path, private: bool) -> CoreResult<Option<Vec<u8
 /// The newest Codex rollout limits of a connection: its native directory (the
 /// owner's own Codex runs) and its private `CODEX_HOME`, where its confined
 /// sessions keep their rollouts (`view`). Read only; nothing is created.
-pub(crate) fn codex_quota(environment: &RouteEnvironment, connection: &str, home: &Path) -> Value {
+pub(crate) fn codex_quota(
+    environment: &RouteEnvironment,
+    connection: &str,
+    home: &Path,
+    cache: &Value,
+) -> Value {
+    crate::config_read_model::usage_refresh::newest_codex(
+        &codex_rollout_quota(environment, connection, home),
+        cache,
+    )
+}
+fn codex_rollout_quota(environment: &RouteEnvironment, connection: &str, home: &Path) -> Value {
     let native = quota::codex(home);
     if connection.is_empty()
         || !connection

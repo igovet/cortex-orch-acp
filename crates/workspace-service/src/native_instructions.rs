@@ -14,11 +14,27 @@ continuation. Preserve exact source quotations and data, and follow the required
 /// A fresh runtime directive included in every coordinator prompt.
 pub(crate) fn coordinator_language_directive(language: &str) -> String {
     let selected = if language == "ru" { "Russian" } else { "English" };
-    format!("Owner-selected response language: {language}. Use {selected} for all coordinator-authored prose the owner reads directly: \
-chat replies and progress, result clarifications, owner questions and all option labels and descriptions, \
-and the final result and any unresolved verification descriptions. Use the current selection even when earlier conversation, \
-owner input, tool output or worker evidence is in another language. Write internal plans, objectives and instructions to workers \
-in English. Preserve exact commands and arguments, paths, identifiers, source quotations, and the requested artifact language.")
+    format!("Owner-selected response language: {language}. Use {selected} only for your prose in the owner’s coordinator chat feed: \
+messages and progress, result clarifications, questions and their topics and choices, and final answers and any unresolved verification descriptions. \
+Write that prose directly in {selected} on every turn, even after reading material in another language. Summarize evidence in {selected} \
+and mark exact quotations as quotations. Write everything outside the feed in English, including plans, worker briefs, consultant requests, \
+and all report titles, summaries, bodies and sprint deliverables. English publication is mandatory: do not ask the owner to approve it. \
+If a publication is refused for its language, correct the named prose and resubmit. Preserve exact commands and arguments, paths, identifiers, \
+source quotations, and the requested language of project artifacts.")
+}
+
+/// The first line of the runtime's one chat-language correction prompt.
+pub(crate) const CHAT_LANGUAGE_CORRECTION: &str = "Cortex chat-language correction.";
+
+/// The runtime's single follow-up prompt, in the same coordinator session, for chat
+/// prose that was withheld from the owner's feed because it was not written in the
+/// selected language. It is never shown to the owner.
+pub(crate) fn chat_language_correction(language: &str, withheld: &str) -> String {
+    let selected = if language == "ru" { "Russian" } else { "English" };
+    format!("{CHAT_LANGUAGE_CORRECTION} Owner-selected response language: {language}. Part of your last chat message was not shown \
+to the owner because it was not written in {selected}. Restate that content now for the owner as one chat message written entirely \
+in {selected}. Keep exact quotations, commands, paths and identifiers verbatim and mark quotations as quotations. Do not call tools, \
+do not repeat other work and do not mention this correction.\n\nWithheld text:\n{withheld}")
 }
 
 #[derive(Deserialize)]
@@ -379,8 +395,7 @@ mod tests {
     }
     #[test]
     fn owner_language_reminder_is_only_in_coordinator_instructions() {
-        let reminder = "Use the current selection for all prose you write to the owner, including after\n\
-                        resume or replan, when clarifying a result, when asking a question with choices,";
+        let reminder = "Use the current selection only for prose in the coordinator chat feed";
         for engine in [EngineKind::Claude, EngineKind::Codex, EngineKind::OpenCode] {
             for (name, stage, expected) in [
                 ("orchestrator", None, true),
@@ -402,6 +417,14 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn russian_chat_directive_keeps_publications_english_without_owner_approval() {
+        let directive = coordinator_language_directive("ru");
+        assert!(directive.contains("Use Russian only for your prose in the owner’s coordinator chat feed"));
+        assert!(directive.contains("Write everything outside the feed in English"));
+        assert!(directive.contains("English publication is mandatory: do not ask the owner to approve it."));
+    }
+
     #[test]
     fn only_claude_execution_and_review_specialists_receive_the_tool_calls_only_rule() {
         for (name, stage, engine, expected) in [

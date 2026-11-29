@@ -21,8 +21,9 @@ remembered arguments are not authoritative.
    and attachment references the summary lacks. Read relevant immutable reports
    by exact reference.
 
-Follow the runtime's per-turn language directive (English or Russian), not the
-language of a recovery summary. Worker messages and briefs stay in English.
+Use the runtime's per-turn language directive for the coordinator chat feed,
+not the language of a recovery summary. Write reports, briefs, and all other
+authored material outside that feed in English.
 The coordinator may read bounded project files or code-index results for a direct
 answer, orientation or evidence reconciliation, consistent with the orchestrator.
 Harvest-specific source discovery remains worker-owned. Project edits and checks

@@ -554,6 +554,16 @@ fn sources(
     rows.truncate(limit as usize + 1);
     Ok(rows)
 }
+/// Older runtimes persisted a generated language notice as one plain transcript
+/// chunk, discarding its diagnostic metadata. Hide only those exact agent rows,
+/// without rewriting retained history or treating arbitrary quotes as notices.
+pub fn is_legacy_language_notice(kind: &str, text: Option<&str>) -> bool {
+    kind == "agent_message"
+        && matches!(text,
+            Some("\n[Часть сообщения скрыта: ответ был дан на другом языке.]\n"
+                | "\n[Part of the message was withheld because it was written in a different language.]\n"))
+}
+
 /// The display row one source row reads as, or None for a row the conversation leaves out (a worker's narration or
 /// tool call, a hidden update). Every row reads the same whichever direction it is read in: what it merges (its
 /// call's earlier updates, the message before it) is looked up by its own position.
@@ -566,7 +576,9 @@ fn display_row(
     let (seq, kind, text, update, at, message) = source;
     // A worker's or reviewer's narration is not the task's conversation: it is read on that worker's own page. A row
     // left out is consumed like a hidden update, so paging never stalls on it.
-    if kind == "agent_message" && from_worker(db, runtime, message.as_deref())? {
+    if is_legacy_language_notice(kind, text.as_deref())
+        || (kind == "agent_message" && from_worker(db, runtime, message.as_deref())?)
+    {
         return Ok(None);
     }
     // A worker's tool calls (call identity `{attempt}:{call}`) belong to its own page, like its narration.
@@ -918,6 +930,27 @@ mod tests {
         .unwrap();
         db
     }
+    #[test]
+    fn history_hides_retained_language_notices_without_changing_user_text() {
+        let db = fixture();
+        let ru = "\n[Часть сообщения скрыта: ответ был дан на другом языке.]\n";
+        let en = "\n[Part of the message was withheld because it was written in a different language.]\n";
+        for (seq, kind, text) in [
+            (0, "agent_message", "Результат готов."),
+            (1, "agent_message", ru),
+            (2, "agent_message", en),
+            (3, "user_message", ru),
+        ] {
+            db.execute(
+                "INSERT INTO host_transcript VALUES ('s',?,?,?,'xa_c:message','now')",
+                (seq, kind, text),
+            ).unwrap();
+        }
+        let result = page(&db, "p", &Page { target: "t".into(), cursor: None, limit: 20 }).unwrap();
+        assert_eq!(result.items.iter().map(|row| row.text.as_deref().unwrap()).collect::<Vec<_>>(),
+            vec!["Результат готов.", ru]);
+    }
+
     #[test]
     fn command_output_ref_on_conversation_is_a_namespaced_receipt_only() {
         let db = fixture();

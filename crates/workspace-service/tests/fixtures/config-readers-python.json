@@ -63,8 +63,14 @@
             "claude-agent-acp": [],
             "codex-acp": [
               {
+                "percent": 12.0,
+                "window": "primary",
+                "windowMinutes": 300
+              },
+              {
                 "percent": 53.0,
-                "window": "secondary"
+                "window": "secondary",
+                "windowMinutes": 10080
               }
             ],
             "opencode": []
@@ -656,8 +662,14 @@
             ],
             "codex-acp": [
               {
+                "percent": 13.0,
+                "window": "primary",
+                "windowMinutes": 300
+              },
+              {
                 "percent": 54.0,
-                "window": "secondary"
+                "window": "secondary",
+                "windowMinutes": 10080
               }
             ],
             "opencode": []
@@ -849,7 +861,14 @@
             "resetAt": "2027-01-16T08:00:00Z",
             "usedPercent": 42.5,
             "window": "weekly",
-            "windows": [{"name": "seven_day", "observedAt": "2027-01-15T08:00:00Z", "resetAt": "2027-01-16T08:00:00Z", "usedPercent": 42.5}]
+            "windows": [
+              {
+                "name": "seven_day",
+                "observedAt": "2027-01-15T08:00:00Z",
+                "resetAt": "2027-01-16T08:00:00Z",
+                "usedPercent": 42.5
+              }
+            ]
           }
         ]
       },
@@ -1254,8 +1273,14 @@
             ],
             "codex-acp": [
               {
+                "percent": 14.0,
+                "window": "primary",
+                "windowMinutes": 300
+              },
+              {
                 "percent": 55.0,
-                "window": "secondary"
+                "window": "secondary",
+                "windowMinutes": 10080
               }
             ],
             "opencode": []
@@ -1831,13 +1856,20 @@
             "claude-agent-acp": [
               {
                 "percent": 100.0,
-                "window": "seven_day"
+                "window": "seven_day",
+                "windowMinutes": 10080
               }
             ],
             "codex-acp": [
               {
+                "percent": 15.0,
+                "window": "primary",
+                "windowMinutes": 300
+              },
+              {
                 "percent": 56.0,
-                "window": "secondary"
+                "window": "secondary",
+                "windowMinutes": 10080
               }
             ],
             "opencode": []
@@ -2029,7 +2061,14 @@
             "resetAt": "2027-01-15T08:00:01Z",
             "usedPercent": 100.0,
             "window": "weekly",
-            "windows": [{"name": "seven_day", "observedAt": null, "resetAt": "2027-01-15T08:00:01Z", "usedPercent": 100.0}]
+            "windows": [
+              {
+                "name": "seven_day",
+                "observedAt": null,
+                "resetAt": "2027-01-15T08:00:01Z",
+                "usedPercent": 100.0
+              }
+            ]
           }
         ]
       },

@@ -80,14 +80,19 @@ The final text for a session is built in
 **Per-turn chat language.** Every native coordinator prompt carries the current
 selection. This includes answer continuations in a reused process, replanning,
 reconciliation, recovery, and live steering. English or Russian is used for
-coordinator-authored chat, questions and choices, result clarifications, final
-results, and verification limits. Automatic uses the original request's
-language. The next prompt picks up setting changes. Exact command arguments,
-paths, identifiers, source quotations, and requested artifact languages are
-preserved. The material shown to the coordinator as evidence can use another
-language. A publication check catches clearly mismatched prose before durable
-submission and leaves quoted evidence and commands intact. It recognizes
-obvious mismatches and cannot certify arbitrary natural-language output.
+coordinator-authored prose in the feed: messages, questions and choices,
+result clarifications, final answers and verification limits. Automatic uses
+the original request's language. The next prompt picks up setting changes.
+Outside that feed, all authored material is in English, including reports,
+sprint deliverables and requests to workers or consultants. The coordinator
+corrects a publication-language refusal without asking the owner to approve
+English. Exact command arguments, paths, identifiers, source quotations and
+requested project artifact languages are preserved. The runtime checks for
+obvious mismatches; it does not automatically translate or certify arbitrary
+natural-language output. Clearly mismatched streamed chat prose gets one
+runtime correction prompt, `Cortex chat-language correction.`, in the same
+coordinator session. The coordinator restates the prose in the selected
+language, and the prompt is never shown to the owner.
 
 The Rust host does **not** add an attached-MCP-servers section, a
 worker-capability summary or an environment section to the system text. External

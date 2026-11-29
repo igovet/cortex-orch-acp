@@ -77,7 +77,7 @@ export type ConfigFiles = { envRouting: string | null; invalidRouting: boolean; 
 export type MachineConfig = {
   revisions: Record<SurfaceKey, number>; surfaces: Surfaces; projects: Record<string, { routing?: RoutingRules; ceiling?: Ceiling; mcp?: ProjectMcp; revisions?: Partial<Record<SurfaceKey,number>> }>;
   active: string | null; interrupted: boolean; unavailable: string | null; profiles: Profile[];
-  catalogue: Record<EngineKey, EngineCatalogue>; quotaObserved: Record<EngineKey, { window: string; percent: number }[]>;
+  catalogue: Record<EngineKey, EngineCatalogue>; quotaObserved: Record<EngineKey, { window: string; percent: number; windowMinutes?: number; connectionId?: string }[]>;
   mcpObserved: Record<string, McpObservation>; setup: Record<EngineKey, EngineSetup>; files: ConfigFiles;
 };
 /** A running Workspace process. Projects live on a machine; a project is never a machine. */

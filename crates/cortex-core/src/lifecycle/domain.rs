@@ -172,7 +172,7 @@ pub fn cancel_nodes_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRe
     Ok(refs)
 }
 /// The language the owner chose for this task's messages: the task settings' `en`/`ru`, and
-/// for `auto` (or no setting) the language of the task's own goal text.
+/// for `auto` (or no setting) the language of the original owner request.
 pub fn task_language_tx(db: &Connection, task: &str) -> CoreResult<&'static str> {
     let chosen: Option<String> = db
         .query_row(
@@ -188,16 +188,17 @@ pub fn task_language_tx(db: &Connection, task: &str) -> CoreResult<&'static str>
         Some("en") => return Ok("en"),
         _ => {}
     }
-    let goal: Option<String> = db
+    let admission: Option<(String, Option<String>)> = db
         .query_row(
-            "SELECT coalesce(json_extract(payload_json,'$.goal'),'') FROM runtime_events
+            "SELECT coalesce(json_extract(payload_json,'$.goal'),''),
+                    json_extract(payload_json,'$.options.sprintChatLanguage') FROM runtime_events
              WHERE task_id=? AND type='NATIVE_START_ADMITTED' ORDER BY id LIMIT 1",
             [task],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
     // Older rows may have a retained effective language but no native admission.
-    if goal.is_none() {
+    if admission.is_none() {
         let retained: Option<String> = db
             .query_row("SELECT language FROM task_language WHERE task_id=?", [task], |r| r.get(0))
             .optional()?;
@@ -207,7 +208,13 @@ pub fn task_language_tx(db: &Connection, task: &str) -> CoreResult<&'static str>
             _ => {}
         }
     }
-    let goal = goal.as_deref().unwrap_or_default();
+    let (goal, sprint_language) = admission.unwrap_or_default();
+    match sprint_language.as_deref() {
+        Some("ru") => return Ok("ru"),
+        Some("en") => return Ok("en"),
+        _ => {}
+    }
+    let goal = goal.as_str();
     if goal.starts_with(super::sprint_planning::PROMPT_PREFIX)
         && super::sprint_planning::enabled(db, task)?
     {
@@ -218,7 +225,7 @@ pub fn task_language_tx(db: &Connection, task: &str) -> CoreResult<&'static str>
     Ok(infer_language(goal))
 }
 
-pub(super) fn infer_language(goal: &str) -> &'static str {
+pub fn infer_language(goal: &str) -> &'static str {
     let cyrillic = goal
         .chars()
         .filter(|c| c.is_alphabetic())

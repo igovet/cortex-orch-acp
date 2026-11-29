@@ -900,7 +900,7 @@ impl Fixture {
     }
 }
 #[test]
-fn preset_keeps_sonnet_enabled_and_associates_quota_with_the_exact_versioned_model() {
+fn preset_associates_the_sonnet_window_with_both_exact_sonnet_routes() {
     let preset: Value =
         serde_json::from_str(include_str!("../../../policy/model-settings-default.json")).unwrap();
     let routing = &preset["routing"];
@@ -920,7 +920,7 @@ fn preset_keeps_sonnet_enabled_and_associates_quota_with_the_exact_versioned_mod
     assert_eq!(models[claude]["policy"]["claude-sonnet-5"]["max_effort"], "xhigh");
     assert_eq!(
         routing["quota_windows"][claude][1],
-        json!({"window":"seven_day_sonnet","models":["claude-sonnet-5"]})
+        json!({"window":"seven_day_sonnet","models":["sonnet","claude-sonnet-5"]})
     );
     for (engine, model) in [(claude, "haiku"), ("codex-acp", "gpt-6-luna")] {
         assert_eq!(
@@ -1038,7 +1038,7 @@ fn preset_routing_preferences_and_role_tiers_follow_complexity() {
     }
     assert_eq!(
         menu["quota_window_policy"]["rules"]["claude-agent-acp"][1],
-        json!({"window":"seven_day_sonnet","models":["claude-sonnet-5"]})
+        json!({"window":"seven_day_sonnet","models":["sonnet","claude-sonnet-5"]})
     );
     for role in ["worker-general", "worker-explorer"] {
         assert_eq!(
@@ -1134,6 +1134,23 @@ fn preset_routing_preferences_and_role_tiers_follow_complexity() {
             );
         }
     }
+}
+
+#[test]
+fn codex_route_uses_newer_account_window_with_an_older_rollout() {
+    let f = Fixture::new();
+    let rules = f.parity();
+    f.write("config/cortex/routing.json", &rules);
+    f.used("cn_fixture", 15.0);
+    std::fs::DirBuilder::new().mode(0o700).recursive(true)
+        .create(f.base.join("state/cortex/quota")).unwrap();
+    f.write("state/cortex/quota/cn_fixture.json", &json!({
+        "primary":{"source":"cli","observed_at":1800000000,"used":96.0,"resets_at":4102444800.0}
+    }));
+    let menu = f.load().unwrap().menu(&Default::default()).unwrap();
+    let sol = menu["tiers"]["standard"].as_array().unwrap().iter()
+        .find(|entry| entry["model"] == "sol").unwrap();
+    assert_eq!(sol["quota"]["used_percent"], 96.0);
 }
 
 #[test]

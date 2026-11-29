@@ -280,6 +280,12 @@ fn page(
         let Some(sequence) = seq.checked_add(1).filter(|s| *s > 0) else {
             return invalid();
         };
+        if cortex_core::projections::is_legacy_language_notice(
+            row["kind"].as_str().unwrap_or_default(), row["text"].as_str(),
+        ) {
+            consumed = seq;
+            continue;
+        }
         let mut kind = if row["kind"] == "user_message" {
             "user"
         } else {
@@ -686,6 +692,31 @@ mod tests {
         assert!(since.is_some());
         db.execute("UPDATE delegation_provisioning SET status='terminated' WHERE attempt_id='co_new'", []).unwrap();
         assert_eq!(coordinator_metrics(&db, "task", &totals).unwrap(), (Some(7000), None, Some(11)));
+    }
+
+    #[test]
+    fn sprint_coordinator_history_skips_retained_language_notice() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(cortex_core::store::schema::SQL).unwrap();
+        db.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+        for (seq, kind, text) in [
+            (0, "agent_message", "Результат готов."),
+            (1, "agent_message", "\n[Часть сообщения скрыта: ответ был дан на другом языке.]\n"),
+            (2, "agent_message", "Проверка завершена."),
+        ] {
+            db.execute(
+                "INSERT INTO host_transcript (session_id,seq,kind,text,message_id,created_at)
+                 VALUES ('s',?,?,?,'xa_c:message','2026-11-24T01:00:00Z')",
+                (seq, kind, text),
+            ).unwrap();
+        }
+        let result = page(&db, "p", "draft", &json!("s"), &Value::Null, &json!("runtime")).unwrap();
+        let items = result["activity"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "{result}");
+        assert_eq!(items[0]["sequence"], 1);
+        assert_eq!(items[1]["sequence"], 3);
+        assert_eq!(result["activityPartial"], false);
+        assert!(!result.to_string().contains("Часть сообщения скрыта"));
     }
 
     #[test]
