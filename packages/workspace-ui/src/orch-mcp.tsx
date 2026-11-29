@@ -6,6 +6,7 @@ import { A, Count, I, Keyed, MenuItem, Pop } from "./kit";
 import { share } from "./stable";
 import { ActionBar } from "./layout";
 import { HELP } from "./orch-help";
+import { Catalog } from "./orch-mcp-catalog";
 import { Bar, orchTo, Shell, slug, useMcp, useProjectName, useReadOnly } from "./orch-shared";
 import { clock } from "./selectors";
 import { Adv, Chk, Err, Hint, Lines, Lock, Pick, Seg, SetH, Srow, Sw, Tabs, Tags } from "./settings-kit";
@@ -370,9 +371,12 @@ function InheritedServers(props: { d: Mcp }) {
   </>;
 }
 
-function ServerList() {
+function ServerList(props: { tab?: string }) {
   const ws = useWs(), project = useProjectName();
   const d = useMcp(), off = d.off;
+  // The catalog installs on the machine, never into one project's registry.
+  const catalog = () => props.tab === "catalog" && !d.scope();
+  const taken = () => [...new Set([...m().config.surfaces.mcp_servers.map(s => s.name), ...(d.scope() ? [] : d.value().map(s => s.name))])];
 
   const m = () => ws.machine();
   const open = (name: string) => ws.go(orchTo(m().id, "tools", { server: name, tab: "tools" }));
@@ -382,6 +386,8 @@ function ServerList() {
   const add = () => { if (!off()) ws.go(orchTo(m().id, "tools", { server: "new" })); };
   return <Shell section="tools" wide title="MCP servers" lead={d.scope() ? workspaceCopy("mcpProjectLead").replace("{project}", project(d.scope()) ?? "") : "External tools for agents on this machine, and who may use each one. Choose a project to give one project its own servers or switch machine servers on or off there."} bar={<Bar d={d.raw} />}
     head={<button class="btn btn-line btn-sm" aria-disabled={off() ? "true" : undefined} data-why={off()} onClick={add}><I n="plus" s={12} />Add server</button>}>
+    <Tabs label="MCP servers" tabs={[{ id: "servers", label: workspaceCopy("mcpTabServers") }, { id: "catalog", label: workspaceCopy("mcpTabCatalog"), off: d.scope() ? workspaceCopy("mcpCatalogMachineOnly") : undefined }]} current={catalog() ? "catalog" : "servers"} route={id => orchTo(m().id, "tools", id === "catalog" ? { tab: "catalog" } : {})} />
+    <Show when={!catalog()} fallback={<Catalog taken={taken} dirty={() => d.dirty()} />}>
     <Show when={d.scope()}><InheritedServers d={d} /></Show>
     <SetH title={d.scope() ? workspaceCopy("mcpOwn") : "Servers"} count={d.value().length || undefined}><Hint text={HELP.mcpIntro} label="MCP servers" /></SetH>
     <p class="set-grp-lead">Switching a server on or off is a draft change: it is written when you save.</p>
@@ -410,11 +416,12 @@ function ServerList() {
       </div></div>
     </Show>
     <div class="note-box plain"><I n="lock" s={14} /><span>The senior consultant never receives external servers. A grant is per server and per access class; engines apply to the whole server.</span></div>
+    </Show>
   </Shell>;
 }
 
 export function Tools(props: { server?: string; tab?: string }) {
-  return <Switch fallback={<ServerList />}>
+  return <Switch fallback={<ServerList tab={props.tab} />}>
     <Match when={props.server === "new"}><AddServer tab={props.tab} /></Match>
     <Match when={props.server}>{name => <EditServer name={name()} tab={props.tab} />}</Match>
   </Switch>;

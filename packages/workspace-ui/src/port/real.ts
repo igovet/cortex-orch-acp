@@ -19,6 +19,7 @@ import { readBoards, writeBoards, type BoardStorage, type CachedBoard } from "./
 import { liveMembers, presentSprint, unreadMembers, type SavedSprint } from "./sprint-members";
 import { createProjectReleasePort } from "./project-release";
 import { createSideChatPort, createResultQaPort } from "./side-chat";
+import { createMarketplacePort, registrySnapshot, registryToken, type MarketplacePort } from "./marketplace";
 import type { TaskSettings, Attachment, AttachmentRef, CatalogueState, CommandEnvelope, CommandOutput, CommandReceipt, DirectorySearch, GitInterest, EngineConnection, EngineWeeklyUsage, FileDiff, FileRead, FolderListing, IntegrationText, Machine, MachineConfig, MachineFacts, Message, PlanItem, PortCapabilities, PortUpdate, ProjectFacts, ProjectionUpdate, ProjectRepo, ProjectSkills, ProjectSlice, QueryOperation, QueryParameters, QueryResults, SessionOptions, Sprint, TaskChanges, TaskOverlay, Worker, WorkspaceCommand, WorkspacePort } from "@cortex/workspace-domain";
 
 /** Whether two facts reads say the same thing: their place in the read order is not part of what they say. */
@@ -318,7 +319,7 @@ function changesOf(repo: ProjectRepo | null, taskId?: string, overlay?: TaskOver
  * The production port. It speaks only the public contract, validates every response, and holds the wire identities the
  * view models leave out. A command gets one attempt: a lost response is an unknown outcome and is never sent again.
  */
-export function createRealPort(options: RealPortOptions): WorkspacePort & LocalCodePort & FirstViewPort & { sidebar?: SidebarPort } {
+export function createRealPort(options: RealPortOptions): WorkspacePort & LocalCodePort & FirstViewPort & { sidebar?: SidebarPort; marketplace?: MarketplacePort } {
   const [sidebarAvailability, setSidebarAvailability] = createSignal<ReturnType<SidebarPort["availability"]>>("pending");
   const { transport, actorId } = options, projects = options.projects ?? [];
   const observers = new Set<(update: PortUpdate) => void>();
@@ -657,28 +658,32 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     machineName = name;
     for (const notify of observers) notify({ kind: "machine", facts: { machineId: LOCAL_MACHINE_ID, patch: { name } } });
   }
+  let publishedFacts: { sequence: number; facts: MachineFacts } | undefined;
   async function readMachineFacts(): Promise<MachineFacts> {
     const identityRead = ++identitySequence;
     const currentRead = await machine<ConfigRead>("config.read");
     confirmMachineName(identityRead, currentRead.machineName);
     // First activation and background engine setup can create files without a UI command.
-    configRead = currentRead;
-    configTokens = currentRead.tokens;
-    for (const [surface, revision] of Object.entries(currentRead.config.revisions ?? {})) configBases.set(`${surface}:${revision}`, currentRead.tokens);
     // One project's refused store must not hide the machine's own settings behind
     // the empty placeholder. Its overrides stay unread, and unsaveable, until a read succeeds.
     const saves = await Promise.all(projects.filter(p => p.activated !== false).map(async project => {
       try { return { project, saved: await machine<{value: MachineConfig["projects"][string]; tokens: Record<string, unknown>}>("project.config.read", project.projectId) }; }
-      catch (error) { if (!(error instanceof Refusal)) throw error; projectConfigTokens.delete(project.projectId); return null; }
+      catch (error) { if (!(error instanceof Refusal)) throw error; return { project, saved: null }; }
     }));
-    for (const entry of saves) {
-      if (!entry) continue;
-      const { project, saved } = entry;
+    // A newer complete read may have been published while project enrichment waited.
+    if (publishedFacts && publishedFacts.sequence > identityRead) return publishedFacts.facts;
+    configRead = currentRead;
+    configTokens = currentRead.tokens;
+    for (const [surface, revision] of Object.entries(currentRead.config.revisions ?? {})) configBases.set(`${surface}:${revision}`, currentRead.tokens);
+    for (const { project, saved } of saves) {
+      if (!saved) { projectConfigTokens.delete(project.projectId); continue; }
       currentRead.config.projects[project.projectId] = saved.value;
       projectConfigTokens.set(project.projectId, saved.tokens);
       for (const [surface,revision] of Object.entries(saved.value.revisions ?? {})) projectConfigBases.set(`${project.projectId}:${surface}:${revision}`, saved.tokens);
     }
-    return { machineId: LOCAL_MACHINE_ID, engineUsage: weeklyUsage(currentRead.usage ?? []), options: sessionOptions(currentRead.config), catalogue: currentRead.catalogueRefresh, patch: { config: currentRead.config, connections: currentRead.connections, lastConfirmedAt: new Date().toISOString() } };
+    const facts: MachineFacts = { machineId: LOCAL_MACHINE_ID, engineUsage: weeklyUsage(currentRead.usage ?? []), options: sessionOptions(currentRead.config), catalogue: currentRead.catalogueRefresh, patch: { config: registrySnapshot(currentRead.config, currentRead.tokens?.mcp_servers), connections: currentRead.connections, lastConfirmedAt: new Date().toISOString() } };
+    publishedFacts = { sequence: identityRead, facts };
+    return facts;
   }
   /** Read when a screen that shows storage, retention, worktrees, the version or GitHub CLI opens. While one is on view
    *  (`watchOverview`), the machine poll keeps it current; with none on view it is not read again. */
@@ -2777,6 +2782,19 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       return raw.content;
     },
     projectRelease: createProjectReleasePort(transport),
+    // Probe and install are the computer's own: a paired device never sends them (`localCode` is the desktop's local peer).
+    marketplace: createMarketplacePort({
+      call: (op, params) => transport.request("machine.call", { op, params }),
+      online: () => machineOn, local: options.localCode === true,
+      async reread() {
+        configRead = null;
+        const facts = await machineFacts();
+        const servers = facts.patch.config?.surfaces?.mcp_servers;
+        if (!servers || !registryToken(facts.patch.config)) throw new Error("Invalid MCP server list");
+        for (const notify of observers) notify({ kind: "machine", facts });
+        return { servers };
+      },
+    }),
     sideChat: createSideChatPort((projectId, params) => transport.request("machine.call", { op: "product.task", projectId, params }) as Promise<{ ok?: boolean; result?: Record<string, unknown>; code?: string; message?: string }>, taskId => machineOn ? projectOfTask(taskId) : null),
     resultQa: createResultQaPort((projectId, params) => transport.request("machine.call", { op: "product.task", projectId, params }) as Promise<{ ok?: boolean; result?: Record<string, unknown>; code?: string; message?: string }>, taskId => machineOn ? projectOfTask(taskId) : null),
     async takeDroppedFiles() {

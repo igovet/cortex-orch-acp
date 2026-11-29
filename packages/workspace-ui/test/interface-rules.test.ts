@@ -286,6 +286,17 @@ describe("interface rules", () => {
       `${copyPath}: mcpOwn: "Только в этом проекте",`,
       `${copyPath}: mcpOwnNone: "У проекта нет своих серверов. Добавьте сервер, чтобы дать дополнительные инструменты только этому проекту."`,
       `${copyPath}: mcpReplacesMachine: "Здесь заменяет сервер машины с тем же именем",`,
+      `${copyPath}: mcpTabServers: "Серверы",`,
+      `${copyPath}: mcpTabCatalog: "Каталог",`,
+      `${copyPath}: mcpCatalogLead: "Найдите локальный сервер в реестре MCP, проверьте его инструменты и выберите, что разрешить.",`,
+      `${copyPath}: mcpCatalogSearch: "Поиск в каталоге",`,
+      `${copyPath}: mcpCatalogFind: "Найти",`,
+      `${copyPath}: mcpCatalogMore: "Показать ещё",`,
+      `${copyPath}: mcpCatalogStart: "Ищите по названию или оставьте поле пустым, чтобы увидеть новые серверы.",`,
+      `${copyPath}: mcpCatalogNone: "Нет серверов по этому запросу.",`,
+      `${copyPath}: mcpCatalogInstall: "Установить…",`,
+      `${copyPath}: mcpCatalogMachineOnly: "Каталог ставит серверы на всю машину. Выберите машину вместо проекта.",`,
+      `${copyPath}: mcpCatalogUnavailable: "На этой машине нет каталога.",`,
     ]);
     expect(hits(/[\u0400-\u04ff]/).filter(line => !approved.has(line))).toEqual([]);
     expect(JSON.stringify(HELP)).not.toMatch(/[\u0400-\u04ff]/);

@@ -465,7 +465,7 @@ case "$line" in
                 *'Owner-selected response language: en. Use English'*) directive=en ;;
             esac
             if /usr/bin/grep -Fq 'Owner-selected response language:' "$instructions"; then directive=stale; fi
-            if /usr/bin/grep -Fq 'After submitting a plan or reading English tool output, do not recap the plan to the owner.' "$instructions"; then reminder=yes; fi
+            if /usr/bin/grep -Fq 'After submitting a plan or reading English tool output, do not recap the plan to' "$instructions"; then reminder=yes; fi
             case "$line" in
                 *'Live steering snapshot'*'steering fixture'*) kind=steering ;;
                 *'Recorded owner answer: Не меняйте --exact'*) kind=answer ;;

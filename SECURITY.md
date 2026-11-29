@@ -87,7 +87,7 @@ operation allowlist are unchanged. Paging does not send messages or start an eng
 The conversation's decision revision links two authorized display projections;
 neither it nor a card's ordering keys can answer a question or grant permission.
 
-Coordinator language reminders are prompt guidance, not output filtering or authorization. They do not change who may ask or answer a decision or how the runtime validates an answer.
+Coordinator language reminders are prompt guidance. Separate display and publication checks handle clear mismatches without changing who may ask or answer a decision or how the runtime validates an answer.
 
 Conversation fallback text grants no decision authority. Answers still require the existing decision identity, capability and runtime validation. A draft kept visible in a read-only composer remains unsent; its explanation does not enable message delivery or change the capability check. For route consent, an option plus a comment must match exactly one recorded option in the stored answer format. The comment cannot grant another route or set effort, but recognized refusals still apply.
 
@@ -1058,7 +1058,7 @@ and need explicit owner consent before probe and install. Env values are never p
 responses or evidence, and exact configured values are suppressed in attachment diagnostics. A pin is not package
 authentication. Install requires a matching in-memory probe proof (ten-minute life), two separate owner confirmations
 (`allowedTools`, and a `readOnlyTools` subset), the registry revision, and appends exactly one entry through the
-existing atomic writer; annotation hints never confer read-only authority. Live catalog and real package or container
+existing atomic writer; annotation hints never confer read-only authority. The Workspace Catalog wizard hides secret inputs and keeps them only in memory during the wizard (never in browser storage or logs). Multiline values are captured before the input can strip line breaks and are not rendered. The wizard starts both grant lists empty, requires the separate Docker/no-sandbox agreement before probing, and never retries a conflicting, expired or unknown install automatically. After an unknown install outcome it does not try to prove from the redacted saved list that a same-name entry is the approved one: such an entry is shown as unconfirmed, installs stay blocked and the owner inspects it under Servers; only a successful read showing no entry with that name allows a new owner-confirmed attempt, and an unread list keeps installs blocked. The app requires an exact, validated MCP revision: an independently read full hash remains usable with an unrelated settings error, but an ambiguous missing-file token with a settings error is never proof of absence. Live catalog and real package or container
 launches are not qualified by the offline tests.
 
 Owner `product.task` deletion actions `purge` and `clear_old` now use the native machine action lane and
@@ -2020,7 +2020,7 @@ status/login display only, never a proven refresh or persistence). See
 Localized final-answer disclosure descriptions replace raw check names only in
 display. Original names remain unchanged in retained structured evidence and
 gap matching; a translated description cannot satisfy a missing exact-name
-disclosure. Coordinator-authored prose is not translated or language-validated.
+disclosure. Coordinator-authored prose is not automatically translated; its language check only catches clear mismatches.
 Runtime-authored consent copy can use the effective response language; operation,
 option identity and required authority do not depend on the translated text.
 See [final disclosures](docs/features/task-lifecycle/index.md).
@@ -3260,9 +3260,9 @@ read-only refusals are immediate runtime decisions. Retained old access cards ar
 cancelled; late user answers cannot grant access. Retry scheduling is retained
 runtime state, not a synthesized user answer; authority loss fences the wait. The
 advertised worker question tool is reserved for genuine user decisions, not
-missing project access. Its question and options must use the selected chat
-language while internal worker communication stays English; these are generation
-instructions, not runtime translation or semantic enforcement of arbitrary prose.
+missing project access. Workers submit the question and options in English;
+the owner-facing rendering follows the selected chat language. Language checks
+do not enforce the meaning of arbitrary prose.
 A question recommendation is display metadata: it neither selects an option
 nor constitutes an owner answer, permission grant or skill approval.
 See [the access flow](docs/features/orchestration/index.md#worker-questions-and-additional-access).
@@ -4222,7 +4222,15 @@ The coordinator's chat language comes from the current bound execution setting
 at each prompt. Result clarifications use the same selection from the exact
 displayed result's bound execution. Language guidance grants no permissions
 and preserves commands, arguments, paths, identifiers and quoted evidence.
-A clearly mismatched response may be withheld. The check does not rewrite
+For clearly mismatched streamed chat prose, Cortex may send one additional
+prompt to the same coordinator session, with up to 8 KiB of withheld text.
+A completed restatement is shown without a notice. If the correction fails,
+echoes the prompt or exceeds its buffer, the original prose is used instead.
+A failed correction does not retry the original task turn.
+Structured coordinator chat submissions are checked against the selected
+language, while reports and other guarded publications outside chat use English.
+For new sprint members, the runtime carries the sprint chat language separately from the English plan text; later explicit task language choices take precedence.
+A structured publication refusal identifies the field for correction; that check does not rewrite
 messages, retry a model or authorize a lifecycle transition.
 
 Concurrent MCP reads use the same authenticated channel and tool grants as

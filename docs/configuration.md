@@ -502,6 +502,45 @@ without proof, even if the query printed the name before failing or stalling.
 Probe has its own 120-second service budget; other operations keep 30 seconds.
 See the [wire contract](features/mcp-marketplace/index.md).
 
+Settings > MCP servers > Catalog is the owner-facing flow over these operations.
+Choose machine scope to browse it: the tab is unavailable while a project is
+selected, because an install writes to the machine registry. Search by name with
+at least three Unicode code points, or leave the field empty to list the latest
+servers. Cards show why an unavailable server or package cannot be installed.
+On the local desktop the wizard asks for the server name, declared environment
+values and arguments, the isolation choice, and a separate agreement to run
+without the sandbox (always needed for Docker). Paste a multiline environment
+value in full to preserve its line breaks. The field shows that a multiline
+value is set, not its contents; select **Clear** to replace it. Secret values
+stay hidden and in memory during the wizard; they are not logged or saved in
+browser storage. After installation, they are stored in the machine's private
+MCP registry. Probe
+runs publisher code as you, so only probe packages you trust; it calls no tool.
+Probe errors (missing `npx`, `uvx` or `docker`, timeout, empty tool list,
+unconfirmed cleanup) save nothing. Hints from the server are shown as text and
+never tick anything: you choose the allowed tools, then the read-only subset, and
+confirm each. A conflict, expired proof or unknown write outcome is never retried
+automatically. After a revision conflict the wizard re-reads the list and asks for
+both confirmations again. When the machine did not confirm an install (for example the
+reply was lost), the wizard reads the list: if the list was read successfully and no
+entry with that name is present it allows one new attempt that you confirm again; if an
+entry with that name is present it is shown as unconfirmed, further installs stay
+blocked, the entered values and the probe are cleared, and you inspect the entry under
+Servers (its saved command and arguments are under Edit > Connection). The wizard never
+decides that a saved entry is the one you approved: the list masks environment values,
+and a later configuration snapshot does not bind an entry to your install request, so
+the match cannot be proved; a same-name or same-package entry is not taken as proof of
+your install. If the re-read itself fails, or the list is unavailable (for example the
+registry file cannot be parsed), the wizard keeps further installs blocked and
+offers "Check the list again". A valid hashed MCP list can still be used if
+another settings section fails to load. An empty list with a missing-file token
+and a settings error does not establish that the registry is absent. Only a
+confirmed install is reported as installed, even if its list refresh fails. A Docker image pinned by tag or
+digest has no separate version: the card shows the image reference and the wizard
+probes and installs it with the version left empty. A paired device can search and read
+cards but cannot probe or install; a project scope shows the Catalog tab disabled, with the reason. The manual Add flow and
+its Tool access step are unchanged. See [Settings screens](cortex-workspace/SCREENS.md).
+
 ### Native machine saves
 
 Machine `config.save` selects Rust for all three surfaces before any effects;
@@ -1016,7 +1055,7 @@ not a universal preset; exact model/connection identifiers must exist locally.
 | Setting | What it changes | Level | Profile-bound? | Example |
 |---|---|---|---|---|
 | Default route (engine, connection, exact model) | Route used as the user default for new work when no more specific choice applies | User defaults | Yes | `codex-acp`, `cn_0123456789ab`, `gpt-5.6-luna` |
-| Default language | Language for coordinator replies and Cortex status text. Workers communicate in English. | User defaults | Yes | `en` |
+| Default language | Language for the coordinator feed and localized Cortex status text. Reports and worker communication stay English. | User defaults | Yes | `en` |
 | Named parameters | Default runtime parameters associated with work | User defaults | Yes | `effort=high` |
 | Owner policy ceiling | Widest owner-level allowed routes, recipients, permission level, limits, spend/fallback policy | User policy | Yes | `permission_level: "STANDARD"` |
 | Project policy ceiling | Narrows the owner ceiling for one project | Project | No | `permission_level: "READ_ONLY"` |

@@ -11,6 +11,7 @@ import { share } from "./stable";
 import { createSends } from "./sends";
 import { slowRead } from "./first-view";
 import type { FirstViewPort, ScopedFacts } from "./port/real";
+import type { MarketplacePort } from "./port/marketplace";
 
 /** Not a machine capability: whether this shell may save an attachment where the owner picks. Only a shell withholds it. */
 export const SAVE_ATTACHMENT = "workspace.save_attachment";
@@ -807,6 +808,8 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
     resultQa: port.resultQa,
     readReleaseLog: port.readReleaseLog,
     projectRelease: port.projectRelease,
+    /** The MCP catalog and its install wizard, or undefined where this port has none. Its drafts are never held here. */
+    marketplace: (port as { marketplace?: MarketplacePort }).marketplace,
     /** Bytes of one picture, video or sound; a port without them shows the file as not viewable. */
     readMedia: (checkoutId: string, file: string): Promise<FileRead> => port.readMedia?.(checkoutId, file) ?? Promise.resolve({ text: null, reason: "Viewing this file is not available here." }),
     /** The project's own skills for a composer's `/` list; null when this port has no such read or it failed. */

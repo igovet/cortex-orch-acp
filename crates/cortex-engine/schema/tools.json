@@ -1,7 +1,7 @@
 {
   "catalogues": {
     "coordinator||": [
-      "db2f0af9b002b034919dc0cf6903aba349417ce731b6e8be5a3c6680ae828c2e",
+      "1a9a98f678e790ca5f2d4c75810da9c0cc6dce2f40f364d9031c234d38cb9235",
       "683f5d4b358f9dc15eb476df2109cfd26e8cfc0002f1d165f6afb85b82ca2e3b",
       "50a7c4f79e323927175c272e23107c53e61649e985305b37eb142c6b6be50b56",
       "3f2fde80256358bc6b166c7a59c65f564691c43fd199a17c9aaed92ce747dd70",
@@ -30,7 +30,7 @@
       "d68696d117dfe278a96b53a038ab90d5485941e52a9d6402da8018b9e224c68d",
       "a19421bb86dcfad9dc0236c6c06c7cd2e8ba0254b500780cb22fa3053338d6d9",
       "440d4469274bb6c959c72a436dfed887550d75903238060f6dbfef4c73437c32",
-      "737656af55ff6fa3818cc9dbf59f9b3e263847ff1835ef8ea1c6ff309f2c7d0c",
+      "b263a478f599dc466632d618a2425dc2ebd32bbe86894910c7007f7355cf7246",
       "5119f0b1096435810766510aa7d3150614f0bde8fc642cd8214c2b65f9e8bdc7"
     ],
     "worker|worker-accessibility-auditor|execution": [
@@ -1392,7 +1392,7 @@
         }
       }
     },
-    "db2f0af9b002b034919dc0cf6903aba349417ce731b6e8be5a3c6680ae828c2e": {
+    "1a9a98f678e790ca5f2d4c75810da9c0cc6dce2f40f364d9031c234d38cb9235": {
       "_meta": {
         "anthropic/alwaysLoad": true
       },
@@ -1494,7 +1494,7 @@
                   "type": "array"
                 },
                 "description": {
-                  "description": "Self-contained plain owner-readable text for only this task, in the selected language: its own work, acceptance criteria, relevant facts found in the project and relevant owner answers, with only minimal shared context. Never sibling work, the whole sprint description or serialized conversation records. Aim for about 500 characters.",
+                  "description": "Self-contained plain owner-readable text for only this task, in English: its own work, acceptance criteria, relevant facts found in the project and relevant owner answers, with only minimal shared context. Never sibling work, the whole sprint description or serialized conversation records. Aim for about 500 characters.",
                   "maxLength": 8000,
                   "minLength": 1,
                   "type": "string"
@@ -8154,7 +8154,7 @@
       "name": "sprint_graph",
       "title": "Sprint graph"
     },
-    "737656af55ff6fa3818cc9dbf59f9b3e263847ff1835ef8ea1c6ff309f2c7d0c": {
+    "b263a478f599dc466632d618a2425dc2ebd32bbe86894910c7007f7355cf7246": {
       "_meta": {
         "anthropic/alwaysLoad": true
       },
@@ -8206,7 +8206,7 @@
                   "type": "array"
                 },
                 "description": {
-                  "description": "update (optional) and add: the complete new self-contained owner-readable task text in the selected language, replacing the saved one: its own work, acceptance criteria and the relevant facts, including what the owner's change requires of it.",
+                  "description": "update (optional) and add: the complete new self-contained owner-readable task text in English, replacing the saved one: its own work, acceptance criteria and the relevant facts, including what the owner's change requires of it.",
                   "maxLength": 8000,
                   "minLength": 1,
                   "type": "string"
@@ -8261,7 +8261,7 @@
             "type": "array"
           },
           "reason": {
-            "description": "Short owner-readable reason for the verdict in the selected language: why the remaining tasks need these changes, or why none are needed.",
+            "description": "Short owner-readable reason for the verdict in English: why the remaining tasks need these changes, or why none are needed.",
             "maxLength": 2000,
             "minLength": 1,
             "type": "string"
