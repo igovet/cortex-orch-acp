@@ -787,6 +787,69 @@ fn safe_path(root: &str, path: &str) -> bool {
     }
     true
 }
+
+struct AccessRequest<'a> {
+    wait: &'a Value,
+    task: &'a str,
+    assignment: &'a str,
+    paths: Vec<String>,
+}
+
+impl AccessRequest<'_> {
+    fn order(&self) -> (Option<&str>, Option<&str>) {
+        (self.wait["created_at"].as_str(), self.wait["wait_id"].as_str())
+    }
+
+    fn owns(&self, holding: &Holding) -> bool {
+        holding.task == self.task && holding.assignment.as_deref() == Some(self.assignment)
+    }
+
+    fn is_held_by(&self, holding: &Holding) -> bool {
+        !self.owns(holding)
+            && self
+                .paths
+                .iter()
+                .any(|p| holding.paths.iter().any(|h| overlaps(p, h)))
+    }
+
+    fn queues_behind(&self, other: &Self) -> bool {
+        other.order() < self.order()
+            && self
+                .paths
+                .iter()
+                .any(|p| other.paths.iter().any(|h| overlaps(p, h)))
+    }
+}
+
+/// Walk backwards from the requesting assignment through the open waits. A
+/// holding belongs to an assignment, so a different worker in the same task
+/// does not inherit the holder's place in the graph.
+fn access_dependents(
+    current: usize,
+    requests: &[AccessRequest<'_>],
+    holdings: &[Holding],
+    include_queue: bool,
+) -> BTreeSet<usize> {
+    let mut seen = BTreeSet::from([current]);
+    let mut frontier = vec![current];
+    while let Some(index) = frontier.pop() {
+        let blocker = &requests[index];
+        let blocker_holdings = holdings.iter().filter(|holding| blocker.owns(holding));
+        for (other, request) in requests.iter().enumerate() {
+            if seen.contains(&other) {
+                continue;
+            }
+            if (include_queue && request.queues_behind(blocker))
+                || blocker_holdings.clone().any(|holding| request.is_held_by(holding))
+            {
+                seen.insert(other);
+                frontier.push(other);
+            }
+        }
+    }
+    seen
+}
+
 fn predicate_tx(
     db: &Transaction<'_>,
     w: &Value,
@@ -816,32 +879,47 @@ fn predicate_tx(
     if paths.iter().any(|p| denied.iter().any(|d| overlaps(p, d))) {
         return Ok(Some("deny_write_policy"));
     }
-    let requested = absolute(&root, paths);
-    for h in holdings_tx(db)? {
-        if h.task == task && h.assignment.as_deref() == Some(assignment) {
-            continue;
-        }
-        if requested
-            .iter()
-            .any(|p| h.paths.iter().any(|h| overlaps(p, h)))
-        {
-            return Ok(Some("active_writer_conflict"));
+    let holdings = holdings_tx(db)?;
+    let pending = pending_tx(db)?;
+    let mut requests = vec![AccessRequest {
+        wait: w,
+        task,
+        assignment,
+        paths: absolute(&root, paths),
+    }];
+    for other in &pending {
+        if other["request_id"] != w["request_id"] {
+            let task = waits::field(other, "task_id")?;
+            requests.push(AccessRequest {
+                wait: other,
+                task,
+                assignment: waits::field(other, "assignment_ref")?,
+                paths: absolute(&root_tx(db, task)?, &strings(&other["paths"])?),
+            });
         }
     }
-    for other in pending_tx(db)? {
-        if other["request_id"] == w["request_id"]
-            || other["created_at"].as_str() > w["created_at"].as_str()
-        {
-            continue;
+    let request = &requests[0];
+    if holdings.iter().any(|holding| request.is_held_by(holding)) {
+        // A cycle formed entirely by active holdings cannot be resolved by
+        // changing queue order. Return a decision so the worker can continue
+        // without the additional reservation or finish and release its scope.
+        let dependents = access_dependents(0, &requests, &holdings, false);
+        if dependents.into_iter().filter(|&i| i != 0).any(|i| {
+            holdings
+                .iter()
+                .any(|holding| requests[i].owns(holding) && request.is_held_by(holding))
+        }) {
+            return Ok(Some("access_deadlock"));
         }
-        let held = absolute(
-            &root_tx(db, waits::field(&other, "task_id")?)?,
-            &strings(&other["paths"])?,
-        );
-        if requested
-            .iter()
-            .any(|p| held.iter().any(|h| overlaps(p, h)))
-        {
+        return Ok(Some("active_writer_conflict"));
+    }
+    if requests.iter().skip(1).any(|other| request.queues_behind(other)) {
+        // Queue precedence must not prevent a holder from advancing when an
+        // earlier request is waiting for that same holder to release scope.
+        let dependents = access_dependents(0, &requests, &holdings, true);
+        if requests.iter().enumerate().skip(1).any(|(i, other)| {
+            request.queues_behind(other) && !dependents.contains(&i)
+        }) {
             return Ok(Some("active_writer_conflict"));
         }
     }
@@ -997,9 +1075,8 @@ pub fn poll_access_tx(
     }
     let reason = predicate_tx(db, wait, &strings(&wait["paths"])?)?;
     let attempt = wait["retry_attempt"].as_u64().unwrap_or(0);
-    // A writer conflict never ends in a refusal: the reservation stays queued and
-    // is rechecked at the capped backoff until the path frees (or the task is
-    // cancelled, which ends the wait through authority loss).
+    // Ordinary writer conflicts stay queued at the capped backoff. A cycle of
+    // active holdings returns a denial so one worker can resume.
     if reason != Some("active_writer_conflict") {
         resolve_tx(db, wait, reason)?;
         return Ok(None);
