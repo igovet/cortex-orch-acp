@@ -647,6 +647,7 @@ pub fn build_deb(root: &Path, o: &Options) -> Res<()> {
         return Err("build output must not be a symlink".into());
     }
     fs::create_dir_all(&output_root).map_err(|e| e.to_string())?;
+    crate::builds::reconcile_intermediates(&output_root)?;
     let out = match &o.resume {
         Some(id) => output_root.join(id),
         None => {
@@ -662,6 +663,11 @@ pub fn build_deb(root: &Path, o: &Options) -> Res<()> {
     }
     // Held for the whole build: build hygiene never removes a locked build.
     let _in_progress = crate::builds::lock_build(&out)?;
+    if out.join("scratch-owned").exists() {
+        return Err("previous build still owns scratch in this directory".into());
+    }
+    fs::write(out.join("scratch-owned"), b"package-build-v1\n").map_err(|e| e.to_string())?;
+    let _scratch = crate::builds::BuildScratch(&out);
     let stamp = select_stamp(&output_root, &out, o.build_stamp.as_deref())?;
     for name in ["manifest.json", "container.cid"] {
         let _ = fs::remove_file(out.join(name));
@@ -709,6 +715,8 @@ pub fn build_deb(root: &Path, o: &Options) -> Res<()> {
         }
         fs::copy(&source, context.join(name)).map_err(|e| format!("{}: {e}", source.display()))?;
     }
+    // The builder runs as a non-root user even for a private checkout.
+    readable(&context)?;
     if let Some(verified) = &verified {
         verify_build_inputs(&input, &context, verified)?;
     }

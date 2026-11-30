@@ -48,8 +48,8 @@ naming the exact location, when the request exceeds its byte or depth bound
 `calls[i].tool`) or a member's arguments do not match that tool's own schema
 (`tool`, `reason` and the precise field path, for example
 `calls[4].arguments.limit`). No member runs after this refusal, and invalid
-argument values are not echoed. Each member uses the same guards, path rules, paging and size bounds as its
-direct call. Independent reads may overlap. The returned items always follow
+argument values are not echoed. Each member uses the same guards and path rules as its direct call. Batch
+delivery can return smaller pages. Independent reads may overlap. The returned items always follow
 the original request order. An inline `project_read` adds channel
 read coverage just like a direct read; `project_git` retains its snapshot under
 its `request_key`. A refusal of a member, such as a private path, is that item's
@@ -80,15 +80,23 @@ Argument contracts and units live in the advertised schemas. Current limits:
   `result_too_large` tool error). Larger item results are retained whole as
   owner-private output and the item is `deferred` with its `large_output_id`,
   `byte_count` and `result_sha256`, readable with `read_large_output`. Nothing is
-  silently cut to fit. An oversized `read_large_output` page returns `batch_result_limit`
-  instead of recursively spilling; request a smaller original page.
+  silently cut to fit. A `read_large_output` member fits a source-byte prefix
+  to the inline result budget, accounting for JSON escaping and encoding. It
+  stays inline and does not retain a second copy, even with the default limit.
 - Five seconds is a monotonic admission budget, not an interruptible read timeout.
 
 Each member observes the state available to its own read. There is no shared
 transaction or point-in-time snapshot. Each native read
 retains its task/owner binding, authorization and cursor semantics. A native
 `next_cursor` or `next_offset`, failure, encoding or truncation flag remains
-inside that item's result unchanged. Caller-selected small pages avoid waste.
+inside that item's result. For retained output, read `chunk` using each page's
+`encoding` (UTF-8 or base64). Append the decoded bytes in order. With the same
+`large_output_id`, pass `next_offset` as `offset` to another direct or batched
+`read_large_output` call until the offset is null. A null offset ends traversal;
+a final page starting after offset zero does not claim whole-output coverage.
+The caller can compare the assembled bytes against the original byte count and,
+for a deferred item, the original result hash. Fitting the page does not hide an
+underlying truncation or integrity failure.
 
 Every member retains its id/tool and `ok`, `error`, `deferred` or `not_run`
 status; an `error` item carries the member's structured error (`code`, `field`

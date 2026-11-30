@@ -83,6 +83,14 @@ does not release a group with active children. See
 [cleanup boundaries](../failures-and-cancellation/index.md#terminal-resource-cleanup).
 
 All project operations by Cortex MCP tools use the authenticated runtime gateway.
+For a project-relative `project_read`, the caller supplies the direct path from
+the bound checkout before dispatch, both individually and in a batch. For
+example, if `episode/preparation/plan.md` names the verified sibling
+`../narration/readme.md`, pass `episode/narration/readme.md`, not
+`episode/preparation/../narration/readme.md`. Establish the reference's base
+and target from source or an authorized directory listing; do not guess, cross
+symlinks, escape the checkout, or rewrite an access refusal. A project-relative
+request with parent segments is rejected, not normalized by the gateway.
 Native-tool disabling is engine-specific, not a uniform guarantee: Claude's native
 `Bash`/`Read`/`Edit`/`Write`/`Grep`/`Glob`/`NotebookEdit` are refused through
 `disallowedTools` (see [claude-engine](../claude-engine/index.md)), so its project
@@ -140,3 +148,5 @@ Workspace owner actions operate on the registered checkout or the verified task 
 The Workspace service can provision a linked checkout for a writing assignment that would otherwise wait behind another task's active review of the canonical checkout. The scopes must be disjoint. Selection uses retained worker and reviewer durations and a conservative cost from matching checkout preparation and verification measurements. The project must have a clean committed checkout, and the selected scope must consist of bounded literal tracked files. Missing timing or unsupported host or engine evidence leaves the ordinary shared-checkout wait in force.
 
 The service records the intent before Git runs and binds the observed checkout to the exact assignment, plan revision and owner epoch. The worker uses that checkout for scoped effects. After a completed assignment, the runtime validates and transfers its bounded patch under the repository and destination write fences. It checks scope, base and destination evidence before applying. Dependent work remains blocked until integration settles. Conflicts or uncertain effects retain the checkout and custody record, prevent automatic replay, and block completion. Task-level worktree controls remain separate. See [Core selection and integration](../../../crates/cortex-core/src/workspace_worktrees/assignments.rs) and the [service launch and settlement](../../../crates/workspace-service/src/machine.rs).
+
+When planning independent package qualification, give the build step the paths it actually modifies. Separate archive-only checks from source changes so they can run without claiming write access to the checkout.

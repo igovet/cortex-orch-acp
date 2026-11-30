@@ -2013,9 +2013,11 @@ publishing or mutations.
 Fresh task/channel/assignment authority and catalogue checks surround execution
 and delivery; revocation or changed offers withhold all accumulated bodies.
 Reads can still write runtime bookkeeping and owner-private retained outputs;
-they are not filesystem isolation or zero-write transactions. Batches are
-sequential, not snapshots, with cooperative authority-based cancellation, not
-preemptible stdio execution. See [bounds and evidence semantics](docs/features/tool-discovery-and-read-batch/index.md).
+they are not filesystem isolation or zero-write transactions. Batched retained-output
+pages fit the inline byte budget without creating another retained result.
+Continuations reuse the original output ID and recheck the same ownership and
+integrity rules. Batches are not snapshots and use cooperative authority-based
+cancellation, not preemptible stdio execution. See [bounds and evidence semantics](docs/features/tool-discovery-and-read-batch/index.md).
 
 Explicit worker effort comes only from the same retained user source that
 authorizes the exact planned model, or an owner effort pin; model-authored reasons
@@ -2717,7 +2719,11 @@ therefore still fails as a stale read, and partial coverage never becomes overwr
 a runtime ledger, not a permission grant: private, link and deny-write checks still apply before any read
 or write. `project_read` returns at most 2000 characters of one line per page; a longer line ends its page
 with `next_column`, and it counts as read only once every segment was returned in order from its first
-character, so a skipped segment never becomes complete coverage.
+character, so a skipped segment never becomes complete coverage. For a known
+file-relative reference the caller supplies the direct checkout-relative target
+before dispatch. Cortex does not rewrite `..` path arguments, follow symlinks
+in project-relative reads, or grant access to a protected target by resolving a
+reference.
 
 Gateway writes and edits of the root `.gitignore` add the active channel's rule only when no line already equals it. This is not post-command reconciliation. Edit presentation uses the protected bytes committed by the writer. Diff matching is skipped before computation when combined input exceeds 32,000 characters or the before/after line-count product exceeds 250,000; the receipt marks `diff_omitted: "input_budget"` and `diff_truncated: true`. Hash and size evidence remain available.
 
@@ -4307,3 +4313,5 @@ Concurrent MCP reads use the same authenticated channel and tool grants as
 individual reads. A request ID correlates a reply with a call and grants no
 additional authority. Read batching preserves individual read and delivery
 requirements.
+
+For a project rooted at the owner's home directory, a failed verifier preparation can retry with the entire home tree hidden and no project write grant. System observations still run under Landlock and require a successful command receipt.

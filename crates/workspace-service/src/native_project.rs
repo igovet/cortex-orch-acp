@@ -2286,6 +2286,9 @@ pub(super) fn execute(
         }
         return read(store, i, c, args, batched);
     }
+    if name == "read_large_output" {
+        return crate::native_commands::read_output(store, i, c, args, batched);
+    }
     let mut failed_field: Option<String> = None;
     let result = execute_inner(store, i, c, name, args, &mut failed_field, root, scoped, binding.as_ref());
     // A failed match returns the current page and sha inline; delivering it is a
@@ -2371,9 +2374,6 @@ fn execute_inner(
             &c.channel_id,
             text(args, "tool_call_ref")?,
         );
-    }
-    if name == "read_large_output" {
-        return crate::native_commands::read_output(store, i, c, args);
     }
     if name == "access_request" {
         let paths: Vec<String> = serde_json::from_value(args["paths"].clone())?;

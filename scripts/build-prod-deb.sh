@@ -1,20 +1,20 @@
 #!/bin/sh
 set -eu
-umask 022
-export PATH="$HOME/.cargo/bin:$PATH"
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 cd "$root"
+umask 022
+. "$root/scripts/build-storage.sh"
 # The build driver is the Rust cortex-xtask tool; no scripting runtime is involved.
-xtask() { cargo run --locked --quiet -p cortex-xtask -- "$@"; }
+xtask() { "$HOME/.cargo/bin/cargo" run --locked --quiet -p cortex-xtask -- "$@"; }
 
 # The wrapper owns channel selection and a fresh, invocation-specific output.
 for arg do
     case "$arg" in
-        --release|--release=*|--local-release|--local-release=*|--ci-dev|--ci-dev=*|--resume|--resume=*)
+        --release|--release=*|--local-release|--local-release=*|--ci-dev|--ci-dev=*|--output-root|--output-root=*|--resume|--resume=*)
             printf '%s\n' 'Channel and --resume options are reserved by this wrapper.' >&2
             exit 2 ;;
         -h|--help)
-            exec cargo run --locked --quiet -p cortex-xtask -- build-deb --local-release "$@" ;;
+            exec "$HOME/.cargo/bin/cargo" run --locked --quiet -p cortex-xtask -- build-deb --local-release "$@" ;;
     esac
 done
 if [ -L .workspace-build ] || [ -L .workspace-build/local-prod ]; then
@@ -22,17 +22,27 @@ if [ -L .workspace-build ] || [ -L .workspace-build/local-prod ]; then
     exit 1
 fi
 mkdir -p .workspace-build/local-prod
-build=$(xtask new-build-dir .workspace-build)
-xtask build-deb --local-release --resume "$build" "$@"
-set -- ".workspace-build/$build/artifacts/"*.deb
+reserve_package_space
+mkdir -p -- "$build_output"
+build=$(xtask new-build-dir "$build_output")
+xtask build-deb --local-release --output-root "$build_output" --resume "$build" "$@"
+if [ "$build_output" != "$root/.workspace-build" ]; then
+    original="$root/.workspace-build/$build"
+    mkdir -m 700 -- "$original"
+    mkdir -- "$original/artifacts"
+    cp -- "$build_output/$build/manifest.json" "$original/"
+    cp -- "$build_output/$build/artifacts/"* "$original/artifacts/"
+    (cd "$original/artifacts"; jq -r '.artifacts[] | "\(.sha256)  \(.file)"' ../manifest.json | sha256sum --check --strict >&2)
+fi
+set -- "$root/.workspace-build/$build/artifacts/"*.deb
 if [ ! -f "$1" ]; then
     printf '%s\n' 'Builder produced no Debian archive.' >&2
     exit 1
 fi
 dest="$root/.workspace-build/local-prod/$build"
 mkdir "$dest"
-cp ".workspace-build/$build/manifest.json" "$dest/"
+cp "$root/.workspace-build/$build/manifest.json" "$dest/"
 for archive do
-    cp "$archive" "$dest/"
+    ln "$archive" "$dest/" || cp "$archive" "$dest/"
     printf '%s/%s\n' "$dest" "${archive##*/}"
 done

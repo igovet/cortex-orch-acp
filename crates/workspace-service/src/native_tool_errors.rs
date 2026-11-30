@@ -181,7 +181,6 @@ fn hint(code: &str) -> &'static str {
         "plan_outcome_deferral_reason_required" => "A deferred outcome needs a concrete reason.",
         "plan_outcome_unknown" => "A task's delivers names an id that plan.outcomes does not define; use only ids from plan.outcomes.",
         "plan_outcome_dropped" => "Keep every outcome of the plan in force with its exact id and statement (plan_summary.outcomes in task_get_context lists them verbatim), or send only its id and the runtime fills the recorded statement; add new outcomes instead of dropping or rewording one.",
-        "batch_result_limit" => "This output is larger than one read_batch item. Call read_large_output directly, outside read_batch (it pages with offset and limit), to read it. A deferred task_get_context or read_capsule keeps state, revision, required_verification and plan_outcomes inline, so the goal outcomes to carry into a new plan never need this read.",
         "plan_outcome_statement_required" => "An outcome without a statement must name an outcome of the plan in force by its id (plan_summary.outcomes in task_get_context); give a new outcome its statement.",
         "verification_goal_commands_missing" => "The previous plan's approved stage did not meet the goal before its verification ran; keep its verification commands with their exact argv in this plan.",
         "final_outcomes_required" | "final_outcome_unknown" | "invalid_final_outcomes" => "Report every goal outcome of the accepted plan (plan_summary.outcomes in task_get_context) exactly once in outcomes with done or not_done; for a plan without outcomes, list the original goal's required results yourself.",
@@ -324,10 +323,7 @@ pub(crate) fn enrich(value: Value) -> Value {
 mod tests {
     use super::*;
     #[test]
-    fn batch_result_limit_and_outcome_refusals_say_how_to_continue() {
-        let limit = reply("batch_result_limit");
-        let hint = limit["structuredContent"]["hint"].as_str().unwrap();
-        assert!(hint.contains("read_large_output directly") && hint.contains("plan_outcomes inline"), "{hint}");
+    fn outcome_refusals_say_how_to_continue() {
         for code in ["plan_outcome_dropped", "plan_outcome_statement_required"] {
             let r = reply(code);
             assert_eq!(r["structuredContent"]["field"], "plan.outcomes");

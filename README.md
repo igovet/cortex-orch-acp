@@ -1526,9 +1526,11 @@ card](docs/cortex-workspace/SCREENS.md#owner-action-card).
 
 Workers can open a verified sprint input by the report ID in their assignment, including when a predecessor task published it.
 
-Codex and Claude discover Cortex tools through `tools_discover`. Engines can issue separate independent read calls in the same turn or group eligible Cortex reads in `read_batch`. Workers can hand a long foreground command back to the runtime and resume with its terminal receipt. Its reference also supports a status read while other work continues. With project read access, workers can also wait for an existing external job's status file in their checkout. Cortex observes the producer's status and resumes the worker when the wait ends. See [tool discovery and waits](docs/features/tool-discovery-and-read-batch/index.md).
+Codex and Claude discover Cortex tools through `tools_discover`. Engines can issue separate independent read calls in the same turn or group eligible Cortex reads in `read_batch`. In a batch, a retained-output page that reaches the inline limit returns a smaller successful page; follow its `next_offset` with the same `large_output_id`. When reading a known sibling referenced by a file, pass its direct checkout-relative path without dot segments. Workers can hand a long foreground command back to the runtime and resume with its terminal receipt. Its reference also supports a status read while other work continues. With project read access, workers can also wait for an existing external job's status file in their checkout. Cortex observes the producer's status and resumes the worker when the wait ends. See [tool discovery and waits](docs/features/tool-discovery-and-read-batch/index.md).
 
 Workspace restores unsent conversation text on the same device when the same
 conversation reopens. A confirmed send clears the submitted version. During a
 tab switch, files and uploads stay with their original editor. After relaunch,
 reattach files before sending. See [Workspace screens](docs/cortex-workspace/SCREENS.md#unsent-conversation-input).
+
+Local builders can share compiler and package caches on a dedicated filesystem across linked checkouts. See [local build storage](docs/project/packaging.md#local-build-storage).

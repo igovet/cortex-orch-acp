@@ -7583,7 +7583,7 @@ async fn reopened_synthesis_feedback() -> bool {
                     .await.unwrap();
                 // A batched context read larger than one batch item is deferred, and the
                 // deferred item still carries the outcomes inline (live: the coordinator
-                // only got batch_result_limit and could not replan).
+                // previously could not retrieve the outcomes from an oversized batch).
                 d.prompt(&format!("call:{}", json!({"name":"read_batch",
                     "arguments":{"calls":[{"id":"capsule","tool":"read_capsule","arguments":{}},
                         {"id":"ctx","tool":"task_get_context","arguments":{}}]},
@@ -8395,7 +8395,10 @@ async fn recovery_project_operations_and_structured_tool_errors() {
         expected: Value,
         stop: &str,
     ) {
-        let target = args["request_key"].as_str().or_else(|| args["path"].as_str()).unwrap_or("-");
+        let batch_members = args["calls"].as_array().map(|calls| calls.iter()
+            .filter_map(|call| call["id"].as_str()).collect::<Vec<_>>().join(","));
+        let target = args["request_key"].as_str().or_else(|| args["path"].as_str())
+            .or(batch_members.as_deref()).unwrap_or("-");
         let prompt = format!(
             "call:{}",
             json!({"name":name,"arguments":args,"__fixture_expect":expected})
@@ -8529,6 +8532,43 @@ async fn recovery_project_operations_and_structured_tool_errors() {
         )
         .await;
     }
+    // The calling peer constructs a project-relative target from a known
+    // file-relative sibling reference before sending either request.
+    let source = "episode/preparation/plan.md";
+    let reference = "../narration/U01.receipt.json";
+    let (parent, _) = source.rsplit_once('/').unwrap();
+    let (grandparent, _) = parent.rsplit_once('/').unwrap();
+    let target = format!("{grandparent}/{}", reference.strip_prefix("../").unwrap());
+    std::fs::create_dir_all(p.0.join(parent)).unwrap();
+    std::fs::create_dir_all(p.0.join("episode/narration")).unwrap();
+    std::fs::write(p.0.join(source), reference).unwrap();
+    std::fs::write(p.0.join(&target), "public fixture").unwrap();
+    std::os::unix::fs::symlink("narration", p.0.join("episode/linked")).unwrap();
+    checked(&d, "project_read", json!({"path":target,"line_numbers":false}),
+        json!({"/result/isError":false,"/result/structuredContent/path":target,
+            "/result/structuredContent/content":"public fixture"}), "end_turn").await;
+    let refused = [
+        (format!("{parent}/{reference}"), "private_or_invalid_path"),
+        ("../outside.txt".into(), "private_or_invalid_path"),
+        ("episode/linked/U01.receipt.json".into(), "symlink_refused"),
+    ];
+    for (path, code) in &refused {
+        checked(&d, "project_read", json!({"path":path}),
+            json!({"/result/isError":true,"/result/structuredContent/code":code,
+                "/result/structuredContent/field":"path"}), "end_turn").await;
+    }
+    checked(&d, "project_read", json!({"path":".cortex-dev/cortex.sqlite3"}),
+        json!({"/result/isError":true}), "end_turn").await;
+    let mut calls = vec![json!({"id":"sibling","tool":"project_read","arguments":{"path":target,"line_numbers":false}})];
+    let mut expected = json!({"/result/isError":true,"/result/structuredContent/outcome":"incomplete",
+        "/result/structuredContent/results/0/status":"ok",
+        "/result/structuredContent/results/0/result/content":"public fixture"});
+    for (index, (path, code)) in refused.iter().enumerate() {
+        calls.push(json!({"id":format!("bad{index}"),"tool":"project_read","arguments":{"path":path}}));
+        expected[format!("/result/structuredContent/results/{}/error/code", index + 1)] = json!(code);
+    }
+    checked(&d, "read_batch", json!({"calls":calls}), expected, "end_turn").await;
+
     // Newly batchable reads run through their own handlers. A private path is refused
     // inside the batch (a direct project_read of it is decided by the runtime and
     // asks the owner outside Auto); the other items still deliver.
@@ -8632,6 +8672,52 @@ async fn recovery_project_operations_and_structured_tool_errors() {
             json!({"/result/isError":false,"/result/structuredContent/results/0/status":"deferred",
                 "/result/structuredContent/outcome":"complete","/result/structuredContent/deferred_count":1,
                 "/result/structuredContent/returned_count":0}), "end_turn").await;
+        let (retained, filename, digest): (String, String, String) = s.read(|db| {
+            Ok(db.query_row("SELECT id,filename,source_ref FROM large_outputs WHERE task_id='t' ORDER BY rowid DESC LIMIT 1",
+                [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?)
+        }).unwrap();
+        let original = std::fs::read(s.key().directory().join("t/.native-output").join(&filename)).unwrap();
+        assert_eq!(format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&original)), digest);
+        let full = std::str::from_utf8(&original).unwrap();
+        assert!(original.len() > 6144);
+        checked(&d, "read_large_output", json!({"large_output_id":retained}),
+            json!({"/result/isError":false,"/result/structuredContent/complete":true,
+                "/result/structuredContent/next_offset":null,"/result/structuredContent/chunk":full}), "end_turn").await;
+        let retention_count = || s.read(|db| Ok(db.query_row(
+            "SELECT count(*) FROM large_outputs WHERE task_id='t'", [], |r| r.get::<_, i64>(0))?)).unwrap();
+        let before = retention_count();
+        // Begin with the screenshot shape (a default-size retained read mixed
+        // with another read), then consume each asserted byte cursor in order.
+        use base64::Engine as _;
+        for (page, bytes) in original.chunks(1536).enumerate() {
+            let start = page * 1536;
+            let end = start + bytes.len();
+            let next = if end < original.len() { json!(end) } else { Value::Null };
+            let (encoding, chunk) = match std::str::from_utf8(bytes) {
+                Ok(text) => ("utf-8", text.to_owned()),
+                Err(_) => ("base64", base64::engine::general_purpose::STANDARD.encode(bytes)),
+            };
+            let mut args = json!({"large_output_id":retained,"offset":start});
+            if page != 0 {
+                args["limit"] = json!(1536);
+            }
+            checked(&d, "read_batch", json!({"calls":[
+                {"id":"schema","tool":"tools_discover","arguments":{"name":"read_large_output"}},
+                {"id":"page","tool":"read_large_output","arguments":args}]}),
+                json!({"/result/isError":false,"/result/structuredContent/outcome":"complete",
+                    "/result/structuredContent/deferred_count":0,"/result/structuredContent/returned_count":2,
+                    "/result/structuredContent/results/0/id":"schema",
+                    "/result/structuredContent/results/1/id":"page","/result/structuredContent/results/1/status":"ok",
+                    "/result/structuredContent/results/1/result/large_output_id":retained,
+                    "/result/structuredContent/results/1/result/offset":start,
+                    "/result/structuredContent/results/1/result/next_offset":next,
+                    "/result/structuredContent/results/1/result/complete":false,
+                    "/result/structuredContent/results/1/result/integrity_verified":true,
+                    "/result/structuredContent/results/1/result/byte_count":original.len(),
+                    "/result/structuredContent/results/1/result/encoding":encoding,
+                    "/result/structuredContent/results/1/result/chunk":chunk}), "end_turn").await;
+        }
+        assert_eq!(retention_count(), before, "continuations never spool a new result");
         // An item error still makes the batch incomplete and an MCP error.
         checked(&d, "read_batch", json!({"calls":[{"id":"big","tool":"read_report","arguments":{"report_id":large.report_id}},
             {"id":"gone","tool":"read_report","arguments":{"report_id":"r_000000000000"}}]}),

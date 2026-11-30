@@ -1577,3 +1577,5 @@ replanning the producer invalidates earlier evidence until the producer
 publishes and clears the same review and verification gates again. A running
 consumer keeps its original binding. Once the producer has repaired the
 output, the consumer needs a fresh execution plan to adopt the new binding.
+
+At a planning continuation, the coordinator can deliver an evidenced Direct answer for an eligible informational request or assign collection of missing observations. Recovery guidance asks the coordinator to check an earlier worker's prerequisites against current owner decisions and provider requirements. An unavailable verification sandbox is reported as an infrastructure failure.

@@ -349,7 +349,7 @@ pub(crate) struct Runtime {
 /// recovery/escalation action and must not be suggested again from PLANNING.
 pub(crate) fn coordinator_continuation_prompt(state: &str) -> String {
     let action = if state == "PLANNING" {
-        "You are at a planning boundary. Read the relevant retained reports and page sources on demand until the evidence needed for the next plan is complete, then submit plan_submit for the remaining outcomes. Do not send replan_request: this turn already follows an accepted planning/replan transition. A plan may preserve completed outcomes by id and must include every unresolved verification command."
+        "You are at a planning boundary. For a bounded informational request whose answer you can establish now, use answer_submit while the Direct route is eligible. If new observations are needed, delegate their collection in a plan. Assign host-only observations to an eligible worker on the current access mode, with an explicit observation-only objective. Reserve only the paths a step actually writes. Give archive-only checks their own step after the archive is built. Streamed prose does not settle the request. Read the relevant retained reports and page sources on demand until the evidence needed for the next plan is complete, then submit plan_submit for the remaining outcomes. Do not send replan_request: this turn already follows an accepted planning/replan transition. A plan may preserve completed outcomes by id and must include every unresolved verification command."
     } else {
         "When any outcome is not done, do not synthesize: continue with replan_request and a plan that delivers the remaining outcomes (the capsule's plan_summary.outcomes lists every outcome verbatim; a new plan keeps each by its id)."
     };
@@ -909,7 +909,7 @@ impl Runtime {
             if reports.is_empty() { return Ok(goal); }
             let more = reports.len() > 8;
             reports.truncate(8);
-            Ok(format!("{goal}\nPreviously failed worker reports: {}. {}Read relevant reports, assign in-scope fixes to a writer, and rerun each outstanding check with the same argv and working directory. A passing final check can cover a project command at the same working directory.", reports.join(", "),
+            Ok(format!("{goal}\nPreviously failed worker reports: {}. {}Compare the reported blocker with the latest owner decisions and actual provider requirements. A failed worker’s suggested prerequisite is a hypothesis. Carry it forward only with a source that still applies. Use the authorized route to the outstanding deliverable, respecting actual spending limits and known or uncertain side effects. Keep implementation steps in tasks, and reserve outcomes for the requested deliverables. Read relevant reports, assign in-scope fixes to a writer, and rerun each outstanding check with the same argv and working directory. A passing final check can cover a project command at the same working directory.", reports.join(", "),
                 if more { "More reports are available in the task catalogue. " } else { "" }))
         })?.await.map_err(|_| CoreError::Refused("native_host_closed"))?
     }

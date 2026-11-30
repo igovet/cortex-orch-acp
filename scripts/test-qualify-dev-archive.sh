@@ -6,7 +6,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 fixture=$(mktemp -d)
 trap 'rm -rf -- "$fixture"' EXIT
 mkdir -p "$fixture"/{bin,scripts,home,images}
-cp "$root/scripts/qualify-dev-deb.sh" "$fixture/scripts/"
+cp "$root/scripts/qualify-dev-deb.sh" "$root/scripts/build-storage.sh" "$fixture/scripts/"
 launcher="$fixture/scripts/qualify-dev-deb.sh"
 helper="$fixture/cortex-install-local-deb"
 printf '#!/bin/bash\nexit 0\n' >"$helper"

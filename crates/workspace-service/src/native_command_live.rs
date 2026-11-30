@@ -96,6 +96,21 @@ impl Sandbox {
         )
     }
 
+    /// On a project rooted at HOME, a system verifier may use the stronger
+    /// restriction of hiding the entire checkout if the normal policy fails.
+    pub(crate) fn system_verifier(
+        root: &Path,
+        environment: BTreeMap<OsString, OsString>,
+    ) -> io::Result<Self> {
+        if policy::env_path(&environment, "HOME").and_then(|p| p.canonicalize().ok()).as_deref() != Some(root) {
+            return Err(unavailable("invalid_system_verifier_root"));
+        }
+        Self::with_environment_timed(
+            root, Profile::ReadOnly, &[], &[], false, environment,
+            Some(&[root.to_path_buf()]), &mut || Ok(()), &mut BTreeMap::new(),
+        )
+    }
+
     /// `timings` receives per-stage durations (milliseconds) and counts, also when
     /// preparation fails: numbers only, never paths or names. `secrets` is the
     /// service's index of the checkout's secret files (`indexed_project_secrets`);
@@ -654,6 +669,19 @@ pub(crate) mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+    #[test]
+    fn home_system_verifier_reads_host_facts_and_denies_home_files() {
+        let f = Fixture::new();
+        let home = f.0.join("home");
+        let env = BTreeMap::from([("HOME".into(), home.clone().into_os_string())]);
+        let result = Sandbox::system_verifier(&home, env);
+        if !capability() {
+            assert!(result.is_err());
+            return;
+        }
+        run(&result.unwrap(), "/usr/bin/grep -q '^MemAvailable:' /proc/meminfo; deny /bin/cat .ssh/id_ed25519; deny put probe", &[]);
+    }
+
     /// Whether this kernel enforces Landlock; without it every preparation fails closed.
     pub(crate) fn capability() -> bool {
         crate::native_sandbox::abi() >= 1

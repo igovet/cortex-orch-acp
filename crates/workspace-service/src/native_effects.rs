@@ -384,12 +384,15 @@ async fn verify_with_deadline(
 ) -> CoreResult<Value> {
     let r = root.clone();
     let sandbox = tokio::task::spawn_blocking(move || {
-        let ignored = ignored_directories(&r)?;
-        match environment {
-            None => Sandbox::prepare(&r, Profile::ReadOnly, &ignored, &[], false),
-            Some(environment) => {
-                Sandbox::with_environment(&r, Profile::ReadOnly, &ignored, &[], false, environment)
-            }
+        let environment = environment.unwrap_or_else(crate::tool_path::environment);
+        let prepared = ignored_directories(&r).and_then(|ignored|
+            Sandbox::with_environment(&r, Profile::ReadOnly, &ignored, &[], false, environment.clone())
+        );
+        match prepared {
+            Err(_) if environment.get(std::ffi::OsStr::new("HOME"))
+                .is_some_and(|home| std::path::Path::new(home) == r) =>
+                Sandbox::system_verifier(&r, environment),
+            result => result,
         }
     })
     .await

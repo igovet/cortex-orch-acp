@@ -117,6 +117,61 @@ pub fn lock_build(path: &Path) -> Res<fs::File> {
     Ok(dir)
 }
 
+/// Only package intermediates owned by this invocation. The caller holds the
+/// directory lock. A lost client can leave its container running on the daemon.
+pub struct BuildScratch<'a>(pub &'a Path);
+
+impl Drop for BuildScratch<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = retire_intermediates(self.0) {
+            eprintln!("retained scratch {}: {error}", self.0.display());
+        }
+    }
+}
+
+fn retire_intermediates(out: &Path) -> Res<()> {
+    let mut protect = Protect::default();
+    containers(&mut protect)?;
+    let parent = out.canonicalize().map_err(|e| e.to_string())?;
+    if protect.mounts.iter().any(|m| m.starts_with(&parent) || parent.starts_with(m)) {
+        return Err("container still references build".into());
+    }
+    // mountinfo escapes whitespace and backslashes as octal sequences.
+    let escaped = parent.to_str().ok_or("non-UTF8 build path")?
+        .replace('\\', "\\134").replace(' ', "\\040").replace('\t', "\\011").replace('\n', "\\012");
+    let mounts = fs::read_to_string("/proc/self/mountinfo").map_err(|e| e.to_string())?;
+    let prefix = format!("{escaped}/");
+    if mounts.lines().filter_map(|line| line.split_whitespace().nth(4))
+        .any(|path| path == escaped || path.starts_with(&prefix)) {
+        return Err("filesystem mounted inside build".into());
+    }
+    let mut removed = 0;
+    for name in ["work", "input", "context", "home", "client-home", "cache"] {
+        let path = out.join(name);
+        if real_dir(&path) {
+            let bytes = size(&path);
+            fs::remove_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            removed += bytes;
+        }
+    }
+    fs::remove_file(out.join("scratch-owned")).map_err(|e| e.to_string())?;
+    eprintln!("retired {} of package scratch in {}", human(removed), out.display());
+    Ok(())
+}
+
+pub fn reconcile_intermediates(root: &Path) -> Res<()> {
+    for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if !build_name(&entry.file_name().to_string_lossy()) || !real_dir(&path)
+            || !path.join("scratch-owned").is_file() { continue; }
+        if let Ok(_lock) = lock_build(&path) {
+            drop(BuildScratch(&path));
+        }
+    }
+    Ok(())
+}
+
 /// Every `build-*` directory and `.cache/<channel>-<image>` below `output_root`.
 pub fn inventory(output_root: &Path) -> Res<Vec<Item>> {
     let mut items = Vec::new();
@@ -362,11 +417,10 @@ fn bounded(command: &mut Command) -> Res<Option<String>> {
         }
     };
     let text = reader.join().unwrap_or_default();
-    Ok(Some(if status.success() {
-        text
-    } else {
-        String::new()
-    }))
+    if !status.success() && command.get_program() != "dpkg-query" {
+        return Err(format!("{label} returned {status}"));
+    }
+    Ok(Some(text))
 }
 
 /// Running containers and their bind-mount sources, for each engine present. An

@@ -141,6 +141,7 @@ fn validate_result_with(
                 i,
                 c,
                 &json!({"large_output_id":id,"limit":1}),
+                false,
             );
             if let Ok(output) = output {
                 let v = &output["structuredContent"];

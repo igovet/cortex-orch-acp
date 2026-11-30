@@ -1335,7 +1335,7 @@ mod tests {
         let title = json!({"title":"mcp.cortex.read_batch"});
         let mut complete = json!({"outcome":"complete","executed_count":2,"returned_count":1,"deferred_count":1,
             "results":[
-                {"id":"page","tool":"project_read","status":"ok","result":{"complete":false,"next_offset":42}},
+                {"id":"page","tool":"read_large_output","status":"ok","result":{"complete":false,"large_output_id":"lo_page","next_offset":42}},
                 {"id":"later","tool":"read_report","status":"deferred","large_output_id":"lo_example"}
             ]});
         let shown = displayed_after(json!({"sessionUpdate":"tool_call_update","toolCallId":"ok",
@@ -1350,9 +1350,10 @@ mod tests {
         let (step, _) = cortex_core::projections::tool_step_from(&db, "s", 1, &raw, call, &[raw.clone()])
             .unwrap().unwrap();
         assert!(step.contains("More pages to read (1)."), "{step}");
+        assert!(step.contains(r#""status":"completed""#), "{step}");
 
         complete["outcome"] = json!("incomplete");
-        complete["results"][0]["result"]["content"] = json!("page body ".repeat(1700));
+        complete["results"][0]["result"]["chunk"] = json!("page body ".repeat(1700));
         complete["results"].as_array_mut().unwrap().extend([
             json!({"id":"missing","tool":"read_report","status":"error","error":{"code":"not_found"}}),
             json!({"id":"unrun","tool":"list_reports","status":"not_run","reason":"batch_budget_exhausted"}),

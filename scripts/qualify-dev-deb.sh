@@ -9,6 +9,7 @@ umask 022
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 cd "$root"
 export PATH="$HOME/.cargo/bin:$PATH"
+. "$root/scripts/build-storage.sh"
 builds="$root/.workspace-build"
 local_dev="$builds/local-dev"
 package=cortex-workspace-dev
@@ -329,7 +330,7 @@ case ${1:-} in
         [[ $# == 3 && $2 == --archive ]] || { usage >&2; exit 2; }
         archive_arg "$3"
         new_evidence
-        scratch=$(mktemp -d /tmp/cwq.XXXXXXXX)
+        scratch=$(mktemp -d "${build_tmp:-/tmp}/cwq.XXXXXXXX")
         trap 'rm -rf --one-file-system -- "$scratch"' EXIT
         snapshot_dev_archive
         run_bundled_gate
@@ -355,7 +356,7 @@ case ${1:-} in
         [[ $askpass == no || -n ${SUDO_ASKPASS:-} ]] || die '--askpass requires SUDO_ASKPASS.'
         archive_arg "$2"
         new_evidence
-        scratch=$(mktemp -d /tmp/cwq.XXXXXXXX)
+        scratch=$(mktemp -d "${build_tmp:-/tmp}/cwq.XXXXXXXX")
         trap 'rm -rf --one-file-system -- "$scratch"' EXIT
         snapshot_dev_archive
         # A root-owned helper may be granted narrowly in sudoers.  The helper
@@ -455,7 +456,7 @@ fi
 for name in dpkg-deb jq sha256sum setsid; do have "$name" || die "Missing required host tool: $name."; done
 
 new_evidence
-scratch=$(mktemp -d /tmp/cwq.XXXXXXXX)
+scratch=$(mktemp -d "${build_tmp:-/tmp}/cwq.XXXXXXXX")
 prefix="$scratch/p"
 declare -a groups=()
 teardown() {

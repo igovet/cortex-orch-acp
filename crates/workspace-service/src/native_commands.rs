@@ -318,6 +318,7 @@ pub(super) fn read_output(
     i: &Identity,
     c: &Credential,
     args: &Value,
+    batched: bool,
 ) -> CoreResult<Value> {
     let id = args["large_output_id"]
         .as_str()
@@ -367,7 +368,14 @@ pub(super) fn read_output(
     };
     let offset = args["offset"].as_u64().unwrap_or(0);
     let limit = args["limit"].as_u64().unwrap_or(65536);
-    let b = if file.starts_with("skill-") {
+    // Both output and chunk carry the same bytes (one may be base64). Start with
+    // at most half the item budget, then account for JSON escaping and metadata.
+    let limit = if batched {
+        limit.min((crate::native_batch::ITEM_BYTES / 2) as u64)
+    } else {
+        limit
+    };
+    let mut b = if file.starts_with("skill-") {
         // The digest covers the same buffer from which the returned page is taken.
         // JSON escaping may expand the bounded UTF-8 skill body up to sixfold.
         const LIMIT: u64 = crate::native_skills::MAX_SKILL_BYTES * 6 + 4096;
@@ -392,18 +400,33 @@ pub(super) fn read_output(
         bytes
     };
     use base64::Engine;
-    let (chunk, encoding) = match std::str::from_utf8(&b) {
-        Ok(s) => (s.to_owned(), "utf-8"),
-        Err(_) => (
-            base64::engine::general_purpose::STANDARD.encode(&b),
-            "base64",
-        ),
-    };
-    Ok(crate::native_sources::reply(
-        json!({"id":id,"large_output_id":id,"offset":offset,"output":String::from_utf8_lossy(&b),"chunk":chunk,"encoding":encoding,"byte_count":count,
-        "truncated":truncated,"exit_status":{"exit_code":code,"signal":signal},"failure":failure,"source_kind":kind,"source_ref":if native{Value::Null}else{json!(hash)},
-        "integrity_verified":native,"next_offset":if offset+(b.len() as u64)<count as u64{json!(offset+b.len() as u64)}else{Value::Null},"complete":offset==0&&b.len() as i64==count}),
-    ))
+    loop {
+        let (chunk, encoding) = match std::str::from_utf8(&b) {
+            Ok(s) => (s.to_owned(), "utf-8"),
+            Err(_) => (
+                base64::engine::general_purpose::STANDARD.encode(&b),
+                "base64",
+            ),
+        };
+        let end = offset + b.len() as u64;
+        let page = json!({
+            "id":id,"large_output_id":id,"offset":offset,"output":String::from_utf8_lossy(&b),
+            "chunk":chunk,"encoding":encoding,"byte_count":count,"truncated":truncated,
+            "exit_status":{"exit_code":code,"signal":signal},"failure":failure,
+            "source_kind":kind,"source_ref":if native{Value::Null}else{json!(hash)},
+            "integrity_verified":native,"next_offset":if end<count as u64{json!(end)}else{Value::Null},
+            "complete":offset==0&&b.len() as i64==count
+        });
+        if !batched || serde_json::to_vec(&page)?.len() <= crate::native_batch::ITEM_BYTES {
+            return Ok(crate::native_sources::reply(page));
+        }
+        // Never spill retained output again, or return an empty page while bytes
+        // remain. If even one byte cannot fit, the metadata is genuinely oversized.
+        if b.len() <= 1 {
+            return Err(CoreError::Refused("result_too_large"));
+        }
+        b.truncate(b.len() / 2);
+    }
 }
 /// A private scratch directory removed when the host command ends.
 struct ScratchDir(PathBuf);

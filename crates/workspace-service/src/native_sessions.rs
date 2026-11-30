@@ -4027,8 +4027,9 @@ impl CorePolicy {
                     item["status"] = json!("ok");
                     item["result"] = data;
                 } else if tool == "read_large_output" {
+                    // The retained-output reader fits its own page; never spill it again.
                     item["status"] = json!("error");
-                    item["error"] = crate::native_tool_errors::reply("batch_result_limit")
+                    item["error"] = crate::native_tool_errors::reply("result_too_large")
                         ["structuredContent"]
                         .clone();
                 } else {
@@ -4958,6 +4959,10 @@ fn tool_error(error: CoreError) -> Error {
 /// a corrected proposal instead of giving up on `authority_refused`.
 fn content_refusal(what: &str, error: CoreError, plan: Option<&Value>) -> Value {
     let code = error.code();
+    if code == "native_verification_sandbox_unavailable" {
+        let value = json!({"code":code,"recorded":false,"message":format!("No {what} was recorded. The runtime could not launch its confined verification probe. Changing the verification program does not restore that environment. Report the infrastructure failure and use a supported read-only answer only if you already have sufficient evidence.")});
+        return json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"isError":true});
+    }
     let hint = match code {
         "verification_trivial_command" => " A verification command only prints, reads, lists or searches (echo, cat, ls, a grep or rg without -q, find, true, read-only git and the like), so its exit status cannot prove the work. Use the project's documented check (test runner, build, linter, type checker) or another command that exits nonzero when the result is wrong; a file test (test -f path, [ -s path ]) or a quiet search (grep -q pattern path) is such a check.",
         "verification_executable_unavailable" => " A verification program was not found on the command search path that worker commands and the final verifier use (the project's own tool directories, then the owner's PATH); use a program that is installed there.",
