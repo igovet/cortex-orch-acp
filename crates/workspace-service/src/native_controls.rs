@@ -3651,7 +3651,9 @@ pub(crate) fn continuation_prompt(evidence: &Value) -> String {
     let refs = json!({"reason":evidence["reason"],"processReason":evidence["process_reason"],
         "revision":evidence["revision"],"events":evidence["events"],"reports":evidence["reports"],
         "continuation":evidence["count"],"strategy":strategy});
-    let mut prompt = if strategy == "ask_owner" {
+    let mut prompt = if evidence["initial_planning"] == true {
+        format!("Continue the original request from the retained-state capsule. {instruction} Submit an evidence-backed informational answer, a plan, or a structured question as appropriate. Do not present missing evidence as a result.")
+    } else if strategy == "ask_owner" {
         // An owner decision: the turn asks; it does not plan the blocked work (a plan
         // is refused with owner_question_required until the question is asked).
         format!("Ask the owner before planning the blocked work. {instruction} Read the current capsule (obstacles.owner_decisions) and the cited reports. Runtime evidence: {}",

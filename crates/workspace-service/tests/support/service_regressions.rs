@@ -7,6 +7,8 @@ use tokio::io::BufReader;
 const VERIFY: &str = "service-regression-verification";
 const BATCH: &str = "service-regression-answer-files";
 const SPRINT: &str = "service-regression-sprint-questions";
+const NO_PROGRESS: &str = "service-regression-planning-no-progress";
+const NEW_EVIDENCE: &str = "The disposable measurement is now available.";
 const FAILED: [&str; 3] = ["/usr/bin/cmp", "expected.txt", "work.txt"];
 const FIXED: [&str; 3] = ["/usr/bin/cmp", "correct-expected.txt", "work.txt"];
 const QUESTIONS: [&str; 3] = ["Which output?", "Which language?", "Which format?"];
@@ -25,7 +27,7 @@ fn question() -> Value {
 }
 
 pub(super) fn run(mode: &str) -> bool {
-    if !matches!(mode, VERIFY | BATCH | SPRINT) {
+    if !matches!(mode, VERIFY | BATCH | SPRINT | NO_PROGRESS) {
         return false;
     }
     tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -39,6 +41,7 @@ pub(super) fn run(mode: &str) -> bool {
             }
             BATCH => batch().await,
             SPRINT => sprint().await,
+            NO_PROGRESS => planning_no_progress().await,
             _ => return false,
         }
         println!("{mode}: passed");
@@ -227,6 +230,70 @@ async fn completed(store: &Store, execution: &str) {
         }
     })
     .await
+}
+
+pub(super) async fn planning_no_progress() {
+    let (f, service, project, runner) = setup(NO_PROGRESS).await;
+    let execution = start(&service, &project).await;
+    let store = f.store();
+
+    // Observe the old failure immediately if a third prompt was dispatched.
+    until("one runtime question or a redundant third dispatch", || async {
+        (state(&store, &execution).0 == "WAITING_USER" || engine_prompts(&f).len() >= 3)
+            .then_some(())
+    }).await;
+    let prompts = engine_prompts(&f);
+    assert_eq!(
+        (state(&store, &execution).0.as_str(), prompts.len()),
+        ("WAITING_USER", 2),
+        "distinct fake ACP prompts, not conversation replay"
+    );
+    let questions = open_questions(&service, &project, &execution, 1).await;
+    assert!(!questions[0]["prompt"].as_str().unwrap().contains("All 4 strategies"));
+    assert_eq!(events(&store, &execution, "USER_QUESTION_REQUESTED").len(), 1);
+    assert_eq!(events(&store, &execution, "PLAN_ACCEPTED").len(), 0);
+
+    let (draft,): (String,) = store.read(|db| {
+        Ok(db.query_row(
+            "SELECT task_id FROM workspace_executions WHERE execution_id=?",
+            [&execution], |row| Ok((row.get(0)?,)),
+        )?)
+    }).unwrap();
+    let history = || async {
+        // A new connection on each read exercises client reconnect independently
+        // of a new dispatch to the engine.
+        let mut stream = workspace_service::connect(service.socket_path()).await.unwrap();
+        workspace_service::write_frame(&mut stream, &json!({
+            "jsonrpc":"2.0","id":1,"method":"native.query","params":{
+                "protocol":{"major":2,"mapping":2},"requestId":"planning-history",
+                "projectId":project,"operation":"history.page",
+                "payload":{"target":draft,"cursor":null,"limit":100}
+            }
+        })).await.unwrap();
+        let reply = workspace_service::read_frame(&mut stream).await.unwrap();
+        assert!(reply.get("error").is_none(), "{reply}");
+        let page = reply["result"]["data"]["value"].clone();
+        assert_eq!(page["nextCursor"], Value::Null);
+        page
+    };
+    let before = history().await;
+    let text = before["items"].as_array().unwrap().iter()
+        .filter_map(|row| row["text"].as_str()).collect::<Vec<_>>();
+    for message in ["No fixture measurement is available.", "The fixture evidence is still missing."] {
+        assert_eq!(text.iter().filter(|row| row.contains(message)).count(), 1, "{text:?}");
+    }
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    assert_eq!(history().await, before);
+    assert_eq!(engine_prompts(&f).len(), 2);
+    assert_eq!(events(&store, &execution, "USER_QUESTION_REQUESTED").len(), 1);
+    assert!(events(&store, &execution, "ANSWER_SUBMITTED").is_empty());
+
+    answer(&service, &project, &execution, &questions, &[NEW_EVIDENCE], &[vec![]]).await;
+    completed(&store, &execution).await;
+    assert_eq!(engine_prompts(&f).len(), 3);
+    assert_eq!(events(&store, &execution, "USER_ANSWER_RECEIVED").len(), 1);
+    service.stop().await.unwrap();
+    runner.await.unwrap().unwrap();
 }
 
 pub(super) async fn verification() {
@@ -497,7 +564,29 @@ pub(super) async fn peer() {
                         .unwrap();
                     writeln!(log, "{}", json!({"prompt":prompt})).unwrap();
                 }
-                let call = if scenario == VERIFY {
+                if scenario == NO_PROGRESS && !body.contains(NEW_EVIDENCE) {
+                    let count = std::fs::read_to_string("prompt-log.jsonl").unwrap().lines().count();
+                    let text = match count {
+                        1 => "No fixture measurement is available.",
+                        2 => "The fixture evidence is still missing.",
+                        _ => "The data needed for this fixture has not arrived.",
+                    };
+                    wire::write_frame(&mut output, &json!({
+                        "jsonrpc":"2.0","method":"session/update","params":{
+                            "sessionId":"scripted-coordinator","update":{
+                                "sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}
+                            }
+                        }
+                    })).await.unwrap();
+                    wire::write_frame(&mut output, &json!({
+                        "jsonrpc":"2.0","id":frame["id"],"result":{"stopReason":"end_turn"}
+                    })).await.unwrap();
+                    continue;
+                }
+                let call = if scenario == NO_PROGRESS {
+                    json!({"name":"answer_submit","arguments":{"request_key":"new-evidence-answer",
+                        "text":"The disposable measurement was received."}})
+                } else if scenario == VERIFY {
                     let context = prompt
                         .as_array()
                         .unwrap()

@@ -1626,6 +1626,62 @@ fn loop_question_tx(
     )
 }
 
+/// Admission at an ordinary task's planning boundary, before its first accepted plan.
+#[derive(Debug, PartialEq, Eq)]
+pub enum InitialPlanning {
+    Proceed,
+    CorrectOnce,
+    WaitingForOwner,
+}
+
+/// Count actual, clean coordinator settlements, not redispatches, prose, or feed
+/// reads. Replacements and automatic resumes do not renew this budget. A real
+/// owner answer, message, reopen or explicit Resume can change the situation.
+pub fn initial_planning_tx(db: &Transaction<'_>, task: &str) -> CoreResult<InitialPlanning> {
+    if domain::task_tx(db, task)? != (TaskState::Planning, 0)
+        || latest(db, task, "SPRINT_PLANNING_BOUND")?.is_some()
+    {
+        return Ok(InitialPlanning::Proceed);
+    }
+    let turns: i64 = db.query_row(
+        "SELECT count(*) FROM (
+            SELECT e.id FROM runtime_events e JOIN delegation_provisioning p
+              ON p.task_id=e.task_id AND p.channel_id=json_extract(e.payload_json,'$.channel_id')
+            WHERE e.task_id=?1 AND e.type='NATIVE_TURN_SETTLED'
+              AND p.role_id='orchestrator'
+              AND json_extract(e.payload_json,'$.stop_reason')='end_turn'
+              AND e.id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type IN
+                ('USER_ANSWER_RECEIVED','USER_STEERING','TASK_REOPENED','OWNER_TASK_RESUMED')),0)
+            LIMIT 2)",
+        [task],
+        |r| r.get(0),
+    )?;
+    match turns {
+        0 => return Ok(InitialPlanning::Proceed),
+        1 => return Ok(InitialPlanning::CorrectOnce),
+        _ => {}
+    }
+    require_processes_gone(db, task)?;
+    let reason = "coordinator_no_progress_limit";
+    let key = super::loop_guard::key("stop", "", "initial_planning_no_checkpoint");
+    let history = super::loop_guard::history(db, task, &key, false)?;
+    let attempt = question_attempt(db, task, &key)?;
+    let ru = domain::task_language_tx(db, task)? == "ru";
+    let name = task_name(db, task)?;
+    let text = if ru {
+        format!("Задача «{name}» ещё не выполнена: после двух ходов координатора нет ни принятого плана, ни результата. Автоматические повторы приостановлены. Добавьте недостающие сведения или выберите, как продолжить.")
+    } else {
+        format!("Task \"{name}\" is still incomplete: two coordinator turns ended without an accepted plan or result. Automatic retries are paused. Add missing information or choose how to continue.")
+    };
+    runtime_question_tx(
+        db, task, 0, reason, &history, &[],
+        json!({"reason":reason,"revision":0,"initial_planning":true,"settled_turns":turns,
+            "loop_key":key,"switch_coordinator":false}),
+        &text, attempt, ru,
+    )?;
+    Ok(InitialPlanning::WaitingForOwner)
+}
+
 /// Break a coordinator replan loop through the same runtime-owned question path
 /// used by automatic loop guards. This preserves the supported Continue/close
 /// semantics; an ordinary coordinator question must not masquerade as a stop.
@@ -1676,8 +1732,9 @@ pub(crate) fn runtime_question_tx(
     ru: bool,
 ) -> CoreResult<TaskState> {
     let interruption = interruption_question(&details);
-    let (option_ids, options) = question_options(interruption, ru);
-    let stored = recommended_question_options(interruption, options);
+    let retry_only = interruption || details["initial_planning"] == true;
+    let (option_ids, options) = question_options(retry_only, ru);
+    let stored = recommended_question_options(retry_only, options);
     let question = format!("pq_{}", uuid::Uuid::new_v4().simple());
     db.execute(
         "INSERT INTO pending_questions(id,task_id,dedup_key,text,options_json,status,created_at)
@@ -1807,9 +1864,10 @@ fn loop_answered(
 /// wait before the runtime continues.
 fn apply_loop_answer(evidence: &mut Value, answer: Option<(String, i64)>) -> Vec<Value> {
     let interruption = interruption_question(evidence);
+    let initial_planning = evidence["initial_planning"] == true;
     let (choice, words, at) = match answer {
         Some((text, at)) => {
-            let (choice, words) = loop_choice(&text, interruption);
+            let (choice, words) = loop_choice(&text, interruption || initial_planning);
             (choice, words, at)
         }
         // A question another authority replaced: continue as on `retry_now`.
@@ -1818,6 +1876,12 @@ fn apply_loop_answer(evidence: &mut Value, answer: Option<(String, i64)>) -> Vec
     evidence["owner_choice"] = json!(choice);
     let round = "The owner was asked after every strategy failed the same way";
     let instruction = match choice {
+        "other_approach" if initial_planning && !words.is_empty() => {
+            evidence["owner_direction"] = json!(words);
+            format!("The owner added this information after planning stalled: \"{words}\". Apply it to the original request.")
+        }
+        "other_approach" if initial_planning => "The owner asked for a different approach after planning stalled. Do not repeat the incomplete reply.".to_owned(),
+        _ if initial_planning => "The owner authorized another attempt after planning stalled. Do not repeat the incomplete reply.".to_owned(),
         "other_approach" if interruption && !words.is_empty() => {
             evidence["owner_direction"] = json!(words);
             format!("The owner gave this direction after repeated coordinator interruptions: \"{words}\". Continue along it from the retained task state.")
@@ -1891,7 +1955,7 @@ pub fn owner_accepted_commands(db: &Connection, task: &str) -> CoreResult<Vec<Va
 fn record_loop_answer_tx(db: &Transaction<'_>, task: &str, evidence: &Value) -> CoreResult<()> {
     // The exact owner answer resets this loop's window; it is not another
     // interruption and does not consume a repair rung or waive any verification.
-    if interruption_question(evidence) {
+    if interruption_question(evidence) || evidence["initial_planning"] == true {
         return Ok(());
     }
     let Some(choice) = evidence["owner_choice"].as_str() else {

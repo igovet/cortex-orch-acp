@@ -344,6 +344,8 @@ pub(crate) struct Runtime {
     pub(super) followers: std::sync::atomic::AtomicBool,
 }
 
+const CORRECT_INITIAL_PLANNING: &str = "The previous coordinator turn ended without a recorded plan, answer, or question. Do not repeat its prose. Submit a supported plan for the work, use answer_submit only for an evidence-backed informational answer, or ask a structured question if the owner must supply information or make a decision. Do not claim missing work or evidence is complete.";
+
 /// Prompt for the coordinator continuation boundary. Planning is a fresh plan
 /// boundary (including after an accepted replan); `replan_request` is only a
 /// recovery/escalation action and must not be suggested again from PLANNING.
@@ -709,21 +711,34 @@ impl Runtime {
         // Owner messages recorded for the next boundary (for example before a restart
         // or a later message's relaunch), and queued ones, reach this coordinator turn.
         self.take_queued(task).await?;
+        use cortex_core::lifecycle::{automatic, steering};
         let t = task.to_owned();
-        let messages = self
+        let o = owner.clone();
+        let boundary = self
             .host
             .executor
-            .write(move |db| cortex_core::lifecycle::steering::deliver_tx(db, &t))?
+            .write(move |db| {
+                cortex_core::ownership::check_tx(db, &t, &o)?;
+                match automatic::initial_planning_tx(db, &t)? {
+                    automatic::InitialPlanning::WaitingForOwner => Ok(None),
+                    step => Ok(Some((step, steering::deliver_tx(db, &t)?))),
+                }
+            })?
             .await
             .map_err(|_| CoreError::Refused("native_host_closed"))??;
-        let goal = if messages.is_empty() {
-            goal.to_owned()
-        } else {
-            format!(
-                "{goal}\n\n{}",
-                cortex_core::lifecycle::steering::guidance_prompt(&messages)
-            )
+        let Some((step, messages)) = boundary else {
+            crate::native_pipeline::publish(&self.host.executor, task, None).await;
+            return Ok(());
         };
+        let mut goal = goal.to_owned();
+        if step == automatic::InitialPlanning::CorrectOnce {
+            goal.push_str("\n\n");
+            goal.push_str(CORRECT_INITIAL_PLANNING);
+        }
+        if !messages.is_empty() {
+            goal.push_str("\n\n");
+            goal.push_str(&steering::guidance_prompt(&messages));
+        }
         // The initial (or next) runtime pipeline edition precedes the coordinator turn.
         crate::native_pipeline::publish(&self.host.executor, task, Some(&route)).await;
         let turn = if let Some(request) = merge_handoff.as_deref() {
@@ -1099,6 +1114,11 @@ impl Runtime {
                     if cortex_core::lifecycle::domain::task_tx(db,&t)?.0==cortex_core::TaskState::Recovering {
                         cortex_core::lifecycle::domain::settle_recovery_tx(db,&t,cortex_core::TaskState::Planning)?;
                     }
+                    use cortex_core::lifecycle::automatic::{initial_planning_tx, InitialPlanning};
+                    let initial = initial_planning_tx(db, &t)?;
+                    if initial == InitialPlanning::WaitingForOwner {
+                        return Ok(None);
+                    }
                     let count:i64=db.query_row("SELECT count(*) FROM runtime_events WHERE task_id=? AND type='NATIVE_COORDINATOR_CONTINUED'
                         AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=? AND type IN
                         ('PLAN_ACCEPTED','VERIFICATION_PASSED','VERIFICATION_FAILED','REPLAN_REQUEST_ACCEPTED','USER_ANSWER_RECEIVED','USER_STEERING','AUTOMATIC_RESUMED','OWNER_TASK_RESUMED')),0)",(&t,&t),|r|r.get(0))?;
@@ -1106,11 +1126,18 @@ impl Runtime {
                     let messages=cortex_core::lifecycle::steering::deliver_tx(db,&t)?;
                     let state = cortex_core::lifecycle::domain::task_tx(db,&t)?.0;
                     cortex_core::lifecycle::event_tx(db,&t,"NATIVE_COORDINATOR_CONTINUED",json!({"state":state}))?;
-                    Ok((messages, state))
+                    Ok(Some((messages, state, initial)))
                 })?.await.map_err(|_|CoreError::Refused("native_host_closed"))??;
-                let (messages, continuation_state) = messages;
+                let Some((messages, continuation_state, initial)) = messages else {
+                    crate::native_pipeline::publish(&self.host.executor, task, None).await;
+                    return Ok(());
+                };
                 let continuation_state = continuation_state.as_str();
-                let mut prompt = coordinator_continuation_prompt(continuation_state);
+                let mut prompt = if initial == cortex_core::lifecycle::automatic::InitialPlanning::CorrectOnce {
+                    format!("Continue from the retained-state capsule. {CORRECT_INITIAL_PLANNING}")
+                } else {
+                    coordinator_continuation_prompt(continuation_state)
+                };
                 if continuation_state != "RECONCILING" {
                     prompt.push_str(&self.recovery_failure_guidance(task).await?);
                 }
