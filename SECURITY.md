@@ -335,6 +335,8 @@ Oversized authorized JSON replies are retained
 whole for bounded output paging and marked incomplete until read. Native input
 redaction is unavailable, so the document tools no longer advertise
 `redact_values`; a call that sends it fails schema validation.
+An incoming ACP prompt follows its session-bound public history through task settlement.
+The terminal response follows the last eligible public update, including on a hidden task bound to `/cortex-new-task`.
 Native project writes additionally enforce current channel authority, read coverage,
 whole-file hashes, no-follow parent descriptors and owner denials. Interrupted
 file/command intents remain non-replayable. File intents bind both hashes and

@@ -1286,6 +1286,26 @@ async fn cursor(sid: &str, session: &ClientSession) -> io::Result<i64> {
         after = last["seq"].as_i64().unwrap();
     }
 }
+
+/// Observe state before reading the bounded page. A terminal response may only
+/// use an empty page read after all work for this session has settled.
+async fn turn_history_page(
+    host: &IncomingHost,
+    sid: &str,
+    after: &mut i64,
+) -> io::Result<(Value, bool, Vec<Value>)> {
+    let state = host.session(sid).await?;
+    let terminal = matches!(state["state"].as_str(), Some("COMPLETED" | "CANCELLED" | "PAUSED" | "FAILED"));
+    if terminal {
+        host.settled(sid).await?;
+    }
+    let rows = host.history(sid, *after).await?;
+    if let Some(last) = rows.last() {
+        *after = last["seq"].as_i64().unwrap();
+    }
+    Ok((state, terminal, rows))
+}
+
 /// Python `_run_prompt_body`: admit one ordinary prompt, then follow it.
 async fn turn(
     sid: &str,
@@ -1351,9 +1371,8 @@ async fn new_task(
             paused = true;
             host.cancel(&hidden).await?;
         }
-        let rows = host.history(&hidden, after).await?;
+        let (state, terminal, rows) = turn_history_page(host, &hidden, &mut after).await?;
         for row in &rows {
-            after = row["seq"].as_i64().unwrap();
             let update = &row["update"];
             if let ("agent_message_chunk", Some(text)) = (
                 update["sessionUpdate"].as_str().unwrap_or_default(),
@@ -1366,12 +1385,7 @@ async fn new_task(
                 }
             }
         }
-        let state = host.session(&hidden).await?;
-        if matches!(
-            state["state"].as_str(),
-            Some("COMPLETED" | "CANCELLED" | "PAUSED" | "FAILED")
-        ) {
-            host.settled(&hidden).await?;
+        if terminal {
             if rows.is_empty() {
                 break state;
             }
@@ -1433,30 +1447,20 @@ async fn follow(
                 other => other?,
             }
         }
-        // Drain the durable public stream before inspecting terminal state.
-        let rows = session.host.history(sid, after).await?;
+        let (state, terminal, rows) = turn_history_page(&session.host, sid, &mut after).await?;
         for row in &rows {
-            after = row["seq"].as_i64().unwrap();
             if !row["update"].is_null() && row["update"]["sessionUpdate"] != "user_message_chunk" {
                 out.send(update(sid, session.project_update(row["update"].clone())))
                     .await
                     .map_err(|_| invalid("client_closed"))?;
             }
         }
-        let state = session.host.session(sid).await?;
-        if matches!(
-            state["state"].as_str(),
-            Some("COMPLETED" | "CANCELLED" | "PAUSED" | "FAILED")
-        ) {
-            // A completed task is evidence from Core, never inferred from ACP end_turn.
-            // Likewise cancellation waits for observed termination, not only Pause.
-            session.host.settled(sid).await?;
+        if terminal {
             if !rows.is_empty() {
                 continue;
             }
-            return Ok(
-                json!({"stopReason":if matches!(state["state"].as_str(),Some("PAUSED"|"CANCELLED")){"cancelled"}else{"end_turn"}}),
-            );
+            let stopped = paused || matches!(state["state"].as_str(), Some("PAUSED" | "CANCELLED"));
+            return Ok(json!({"stopReason": if stopped { "cancelled" } else { "end_turn" }}));
         }
         let ru = state["language"] == "ru";
         let decisions = session.host.decisions(sid).await?;

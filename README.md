@@ -160,6 +160,8 @@ counts toward coverage once every segment was returned.
 Question cards use Python's Paseo card shape, and the cancel Paseo sends before a
 follow-up message is held for five seconds as in Python, so the message steers and
 `/cortex-answer` still answers instead of pausing the task.
+ACP sends the final answer before `end_turn`. After the task settles, it reads
+any remaining public updates from the last sequence it sent.
 The exact-hash Codex 2.3.0 and 2.6.0 installs' model catalogue is observed natively.
 The binary must be built separately. Startup checks, model-efforts output, preset
 and default-profile seeding, approved-adapter following and Python's request

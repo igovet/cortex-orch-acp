@@ -323,6 +323,10 @@ Reply text for these commands is English.
   unrelated task bound to the invoking session. Idle cancellation has no task
   effect; `/cortex-stop` and `/cortex-finish` remain explicit bound-task controls.
   A Paseo session's cancel is held as described under Busy sessions.
+- An ordinary prompt and `/cortex-new-task` read the task state before each
+  page of public history. After observing a terminal state, they wait for
+  settlement and send any remaining updates in sequence. An empty page after
+  settlement ends the turn. The command keeps its own message ID.
 - `/harvest`, `/harvest-refresh` and `/skill-management <request>`: fixed goal
   and instruction text (English or Russian from the session language), run as an
   ordinary prompt; `/skill-management` without a request replies with its usage.

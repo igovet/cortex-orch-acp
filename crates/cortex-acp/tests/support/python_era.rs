@@ -493,9 +493,10 @@ async fn acp_roundtrip(root: &Path, version: u32) {
         })
         .filter_map(|frame| frame["params"]["update"]["content"]["text"].as_str())
         .collect::<String>();
-    assert!(
-        text.contains("The new session can answer without changing the old project."),
-        "{text:?}"
+    assert_eq!(
+        text.matches("The new session can answer without changing the old project.").count(),
+        1,
+        "exactly one final answer must precede end_turn: {text:?}"
     );
     client.close().await;
     let store = Store::open(
