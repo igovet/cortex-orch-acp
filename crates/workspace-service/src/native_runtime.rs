@@ -61,7 +61,6 @@ const STORAGE_RETRY_PAUSES: [std::time::Duration; 3] = [
     std::time::Duration::from_secs(3),
     std::time::Duration::from_secs(10),
 ];
-
 enum TurnOutcome {
     Ordinary,
     SteeringConfirmed,
@@ -375,6 +374,30 @@ pub(crate) fn has_legacy_tasks(db: &rusqlite::Connection) -> CoreResult<bool> {
         [], |r| r.get(0))?)
 }
 impl Runtime {
+    /// One in-flight claim per batch. Only a store busy refusal is retryable.
+    async fn refill_when_available(
+        &self,
+        task: &str,
+        owner: &OwnerEpoch,
+        revision: i64,
+        mut cancelled: watch::Receiver<bool>,
+    ) -> CoreResult<Vec<Value>> {
+        let mut pause = std::time::Duration::from_millis(50);
+        while !*cancelled.borrow() {
+            match self.host.refill_execution(task.into(), owner.clone(), revision).await {
+                Err(error) if error.code() == "busy" => {
+                    tokio::select! {
+                        _ = cancelled.changed() => break,
+                        _ = tokio::time::sleep(pause) => {}
+                    }
+                    pause = (pause * 2).min(std::time::Duration::from_millis(500));
+                }
+                result => return result,
+            }
+        }
+        Ok(Vec::new())
+    }
+
     #[cfg(test)]
     pub(crate) fn open(
         root: &Path,
@@ -1205,8 +1228,14 @@ impl Runtime {
             obstacle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut rechecking = None;
             let mut live_decision = None;
+            let mut refill: Option<futures::future::BoxFuture<'_, CoreResult<Vec<Value>>>> = None;
+            let mut service_stop = self.stop.subscribe();
             let mut check_decision = execution;
-            while !turns.is_empty() || live_steer.is_some() || live_decision.is_some() {
+            while !turns.is_empty()
+                || live_steer.is_some()
+                || live_decision.is_some()
+                || refill.is_some()
+            {
                 if *parent.borrow() || *self.stop.borrow() {
                     batch.send_replace(true);
                 }
@@ -1238,6 +1267,7 @@ impl Runtime {
                 let result = tokio::select! {
                     biased;
                     Ok(()) = parent.changed(), if !*batch_cancelled.borrow() => continue,
+                    Ok(()) = service_stop.changed(), if !*batch_cancelled.borrow() => continue,
                     result = async { live_steer.as_mut().unwrap().await }, if live_steer.is_some() => {
                         live_steer = None;
                         check_steering = true;
@@ -1284,6 +1314,21 @@ impl Runtime {
                         }
                         Ok(())
                     },
+                    result = async { refill.as_mut().unwrap().await }, if refill.is_some() => {
+                        refill = None;
+                        match result {
+                            Ok(next) => {
+                                if !*parent.borrow() && !*batch_cancelled.borrow() && !*self.stop.borrow() {
+                                    turns.extend(next.into_iter().map(turn));
+                                }
+                            }
+                            Err(error) => {
+                                first = Some(error);
+                                batch.send_replace(true);
+                            }
+                        }
+                        continue;
+                    },
                     Some(result) = turns.next() => {
                         check_decision = execution;
                         result
@@ -1298,24 +1343,12 @@ impl Runtime {
                     }
                     batch.send_replace(true);
                 }
-                // Always settle every launched session, including on a refill error.
-                if !execution || turns.is_empty()
-                    || *batch_cancelled.borrow()
-                    || *parent.borrow()
-                    || *self.stop.borrow()
+                if execution && !turns.is_empty() && refill.is_none()
+                    && !*batch_cancelled.borrow() && !*parent.borrow() && !*self.stop.borrow()
                 {
-                    continue;
-                }
-                match self
-                    .host
-                    .refill_execution(task.into(), owner.clone(), revision)
-                    .await
-                {
-                    Ok(next) => turns.extend(next.into_iter().map(turn)),
-                    Err(error) => {
-                        first = Some(error);
-                        batch.send_replace(true);
-                    }
+                    refill = Some(Box::pin(self.refill_when_available(
+                        task, owner, revision, batch_cancelled.clone(),
+                    )));
                 }
             }
             if stale.load(std::sync::atomic::Ordering::SeqCst)

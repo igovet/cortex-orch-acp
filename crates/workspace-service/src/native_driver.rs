@@ -22,6 +22,7 @@ impl scheduler::SchedulingPolicy for WorkspaceScheduling {
         self.0
     }
 }
+
 async fn recv<T>(r: tokio::sync::oneshot::Receiver<CoreResult<T>>) -> CoreResult<T> {
     r.await
         .map_err(|_| CoreError::Refused("native_host_closed"))?
@@ -151,6 +152,18 @@ impl NativeHost {
         o: OwnerEpoch,
         expected_revision: i64,
     ) -> CoreResult<Vec<Value>> {
+        #[cfg(test)]
+        if self
+            .refill_busy_faults
+            .try_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |remaining| remaining.checked_sub(1),
+            )
+            .is_ok()
+        {
+            return Err(CoreError::Refused("busy"));
+        }
         let _driver = self.driver.lock().await;
         recv(self.executor.publication(move |store| store.write(|db| {
             ownership::check_tx(db, &t, &o)?;
@@ -195,6 +208,12 @@ impl NativeHost {
             Ok(assignments)
         }))?)
         .await
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_refill_busy_faults(&self, count: usize) {
+        self.refill_busy_faults
+            .store(count, std::sync::atomic::Ordering::SeqCst);
     }
     /// Serialized host driver. Returns durable dispatch descriptions or a stopped
     /// state; never starts/replays an ambiguous process. No model-callable route.
@@ -339,19 +358,16 @@ impl NativeHost {
                         }
                         let current=domain::task_tx(db,&t)?.0;
                         if !matches!(current,TaskState::Executing|TaskState::Reviewing){return Ok(json!({"continue":true}));}
-                        let batch = scheduler::claim_ready_batch_tx(db,&t,&o,"native-host",&scheduling)?;
-                        let mut rows=db.prepare("SELECT n.assignment_ref,n.node_id,n.role,n.objective,n.scope_json,n.stage FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
+                        scheduler::claim_ready_tx(db,&t,&o,"native-host",&scheduling)?;
+                        let rows=db.prepare("SELECT n.assignment_ref,n.node_id,n.role,n.objective,n.scope_json,n.stage FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
                             WHERE n.task_id=? AND n.revision=t.revision AND n.status='running'
-                            AND NOT EXISTS(SELECT 1 FROM delegation_provisioning p WHERE p.task_id=n.task_id AND p.idempotency_key=n.assignment_ref) ORDER BY n.rowid")?
+                            AND NOT EXISTS(SELECT 1 FROM delegation_provisioning p WHERE p.task_id=n.task_id AND p.idempotency_key=n.assignment_ref)
+                            ORDER BY (SELECT e.id FROM runtime_events e
+                                WHERE e.task_id=n.task_id AND e.type='ASSIGNMENT_CREATED'
+                                AND json_extract(e.payload_json,'$.assignment_ref')=n.assignment_ref
+                                ORDER BY e.id DESC LIMIT 1), n.rowid")?
                             .query_map([&t],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?)))?
                             .collect::<Result<Vec<_>,_>>()?;
-                        if batch.measured_priority {
-                            // Older undispatched claims retain their place ahead of
-                            // this batch; its newly claimed nodes follow the DAG rank.
-                            rows.sort_by_key(|(assignment, ..)| {
-                                batch.assignments.iter().position(|claimed| claimed == assignment)
-                            });
-                        }
                         let mut assignments=Vec::new();
                         for (a,node,role,objective,scope,stage) in rows{
                             let mut item=assignment_brief(db,&t,&a,&node,&role,&objective,&scope,&stage)?;

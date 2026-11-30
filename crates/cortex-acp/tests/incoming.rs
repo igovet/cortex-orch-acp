@@ -1915,8 +1915,9 @@ async fn skill_proposals() {
         .await;
         if decision == "invalid" {
             // The fake peer reports refusal; the invalid proposal must never persist.
-            // No-stop policy: the runtime asks no stop question; it continues the task
-            // with a changed approach, and the owner's cancel ends the prompt.
+            // The two-empty-turn policy may already have published its ordinary
+            // owner question before this cancellation reaches the session. That
+            // question is a valid lifecycle boundary, not the rejected proposal.
             tokio::time::timeout(Duration::from_secs(20), async {
                 while f.query(
                     "SELECT count(*) FROM runtime_events WHERE type='AUTOMATIC_CONTINUATION'",
@@ -1931,10 +1932,19 @@ async fn skill_proposals() {
                 .await;
             loop {
                 let frame = c.recv().await;
-                assert_ne!(
-                    frame["method"], "session/request_permission",
-                    "the runtime asked a stop question: {frame}"
-                );
+                if frame["method"] == "session/request_permission" {
+                    assert_eq!(frame["params"]["_meta"]["cortexQuestion"], true);
+                    let question = frame["params"]["toolCall"]["rawInput"]["questionId"].as_str().unwrap();
+                    let store = cortex_core::Store::open(f.key(), cortex_core::OpenMode::LiveReadOnly).unwrap();
+                    let matching: i64 = store.read(|db| Ok(db.query_row(
+                        "SELECT COUNT(*) FROM runtime_events WHERE type='AUTOMATIC_CONTINUATION'
+                         AND json_extract(payload_json,'$.owner_question')=?
+                         AND json_extract(payload_json,'$.initial_planning')=1
+                         AND json_extract(payload_json,'$.settled_turns')=2",
+                        [question], |row| row.get(0),
+                    )?)).unwrap();
+                    assert_eq!(matching, 1, "unexpected permission card while cancelling");
+                }
                 if frame["id"] == 3 {
                     break;
                 }

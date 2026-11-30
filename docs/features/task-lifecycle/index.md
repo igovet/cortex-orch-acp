@@ -14,8 +14,11 @@ retained successful worker measurements in the same project store, matched by
 role, work kind and complexity. When a graph has some measurements, an unmeasured
 node uses the median of the estimates available for that graph. With no matching
 measurements, the runtime uses the original longest-chain order. Equal priorities
-keep the retained plan order. Measurements removed by task retention are no
-longer available.
+keep the retained plan order. Workspace uses the claim order when two workers need
+the same connection slot. A temporary store refusal while claiming the next ready
+node delays that claim. Workers already running can finish and the owner can still
+cancel them. The next claim rechecks the owner and current revision.
+Measurements removed by task retention are no longer available.
 
 The host environment variable `CORTEX_WORKER_LIMIT` configures the task's worker
 ceiling from one to four. The default and hard safety ceiling are four. Core
@@ -92,6 +95,9 @@ submits after a user message returned a verified revision to planning
 while `RECONCILING`. If review or verification did not pass for that work,
 the task ends `FAILED` with blocker `answer_not_certified:<gap>` and an
 `ANSWER_NOT_CERTIFIED` event. The answer is still shown to the user.
+An exact replay of a coordinator’s final synthesis acknowledges the saved result.
+Changing a recorded outcome’s evidence or a disclosed limitation returns
+`synthesis_conflict` and preserves the original publication.
 Before recording a planned-work answer, the runtime applies the same unresolved
 check assessment and disclosure guard as synthesis. An omitted gap or blank
 blocker refuses the proposal without changing state. Accepted disclosures are

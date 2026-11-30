@@ -56,7 +56,11 @@ fn dependency_ready_with_durations(
     estimates: &BTreeMap<String, u64>,
 ) -> CoreResult<Vec<String>> {
     let map: BTreeMap<_, _> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-    if map.len() != nodes.len() || nodes.len() > crate::lifecycle::MAX_NODES {
+    // The coordinator's plan is capped at MAX_NODES external steps. Runtime
+    // review, consultation and rework nodes are internal graph bookkeeping and
+    // must fit alongside that plan without making a valid 64-step plan fail.
+    let external = nodes.iter().filter(|n| !n.id.starts_with('_')).count();
+    if map.len() != nodes.len() || external > crate::lifecycle::MAX_NODES {
         return refuse("invalid_plan_graph");
     }
     let mut depth = BTreeMap::new();
@@ -524,5 +528,41 @@ mod tests {
             bounded_worker_limit(Some("18446744073709551615")),
             MAX_WORKER_LIMIT
         );
+    }
+
+    #[test]
+    fn sixty_four_external_steps_allow_internal_review_and_rework_nodes() {
+        let mut nodes: Vec<Node> = (0..64)
+            .map(|i| Node {
+                id: format!("step{i}"),
+                stage: "execution".into(),
+                status: "completed".into(),
+                dependencies: Vec::new(),
+            })
+            .collect();
+        nodes.push(Node {
+            id: "_review_1".into(),
+            stage: "review".into(),
+            status: "completed".into(),
+            dependencies: Vec::new(),
+        });
+        nodes.push(Node {
+            id: "_fix_1_step0".into(),
+            stage: "execution".into(),
+            status: "pending".into(),
+            dependencies: vec!["_review_1".into()],
+        });
+        assert_eq!(dependency_ready(&nodes, "execution").unwrap(), ["_fix_1_step0"]);
+
+        nodes.insert(
+            0,
+            Node {
+                id: "step64".into(),
+                stage: "execution".into(),
+                status: "pending".into(),
+                dependencies: Vec::new(),
+            },
+        );
+        assert!(dependency_ready(&nodes, "execution").is_err());
     }
 }

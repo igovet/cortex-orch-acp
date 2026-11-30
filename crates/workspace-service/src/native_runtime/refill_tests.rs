@@ -530,7 +530,7 @@ done
             } else {
                 ".cortex"
             }),
-            connection: if label == "other" { "other" } else { "limited" }.into(),
+            connection: match label { "other" | "after-busy" => label, _ => "limited" }.into(),
             connection_limit: 1,
             model: "fixture-model".into(),
             parameters: Default::default(),
@@ -1508,6 +1508,53 @@ async fn local_capacity_queue_starts_once_in_claim_order_and_leaves_other_connec
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn native_launch_admission_keeps_core_chain_order_without_history() {
+    let (runtime, owner, task, root) = fixture_with_routes(Arc::new(CapacityPeer)).await;
+    // A is inserted first in rowid order, while C depends on B. With no
+    // duration observations Core must claim the longer remaining chain first.
+    runtime.host.executor.write(|db| {
+        db.execute("UPDATE runtime_nodes SET status='completed' WHERE node_id='next'", [])?;
+        db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'A','worker-devops-engineer','A','[]','[\"A\"]','execution','pending',NULL,NULL)", [])?;
+        db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'B','worker-devops-engineer','B','[]','[\"B\"]','execution','pending',NULL,NULL)", [])?;
+        db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'C','worker-devops-engineer','C','[\"B\"]','[\"C\"]','execution','pending',NULL,NULL)", [])?;
+        Ok(())
+    }).unwrap().await.unwrap().unwrap();
+    let step = runtime.host.advance_step(task.clone(), owner.clone(), false).await.unwrap();
+    let claims = step["assignments"].as_array().unwrap().clone();
+    assert_eq!(claims.iter().map(|claim| claim["node"].as_str().unwrap()).collect::<Vec<_>>(), ["B", "A"]);
+
+    let batch = CapacityBatch::new();
+    let b_job = batch.launch(&runtime, &owner, &claims[0]);
+    let a_job = batch.launch(&runtime, &owner, &claims[1]);
+    let b = launched(b_job).await;
+    observe_waits(&runtime, 1).await;
+    assert_eq!(starts(&root), ["B"]);
+    b.shutdown().await.unwrap();
+    let a = launched(a_job).await;
+    assert_eq!(starts(&root), ["B", "A"]);
+    runtime.host.executor.write(|db| {
+        db.execute("UPDATE runtime_nodes SET status='completed' WHERE node_id='B'", [])?;
+        Ok(())
+    }).unwrap().await.unwrap().unwrap();
+
+    a.shutdown().await.unwrap();
+    runtime.host.executor.write(|db| {
+        db.execute("UPDATE runtime_nodes SET status='completed' WHERE node_id='A'", [])?;
+        Ok(())
+    }).unwrap().await.unwrap().unwrap();
+
+    let step = runtime.host.advance_step(task.clone(), owner.clone(), false).await.unwrap();
+    let next = step["assignments"].as_array().unwrap().clone();
+    assert_eq!(next.iter().map(|claim| claim["node"].as_str().unwrap()).collect::<Vec<_>>(), ["C"]);
+    let c = launched(batch.launch(&runtime, &owner, &next[0])).await;
+    c.shutdown().await.unwrap();
+    assert_eq!(starts(&root), ["B", "A", "C"]);
+    runtime.shutdown().await;
+    drop(runtime);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn local_capacity_queue_cancellation_or_pause_prevents_launch_after_release() {
     for pause in [false, true] {
         let (runtime, owner, task, root) = fixture().await;
@@ -1683,6 +1730,56 @@ async fn local_capacity_queue_keeps_the_live_scheduler_batch_running() {
     runtime.shutdown().await;
     drop(runtime);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refill_busy_keeps_live_workers_and_claims_one_replacement() {
+    for cancel_during_retry in [false, true] {
+        let (runtime, owner, task, root) = fixture_with_routes(Arc::new(CapacityPeer)).await;
+        runtime.host.executor.write(|db| {
+            db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'other','worker-devops-engineer','Work','[]','[\"other\"]','execution','pending',NULL,NULL)", [])?;
+            Ok(())
+        }).unwrap().await.unwrap().unwrap();
+        let (stop, cancelled) = watch::channel(false);
+        let run = {
+            let runtime = runtime.clone();
+            tokio::spawn(async move { runtime.progress(&task, &owner, cancelled).await })
+        };
+        entered(&root, "next").await;
+        entered(&root, "other").await;
+        runtime.host.set_refill_busy_faults(usize::MAX);
+        runtime.host.executor.write(|db| {
+            db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'after-busy','worker-devops-engineer','Work','[]','[\"after-busy\"]','execution','pending',NULL,NULL)", [])?;
+            Ok(())
+        }).unwrap().await.unwrap().unwrap();
+        runtime.wake.notify_waiters();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while runtime.host.refill_busy_faults.load(std::sync::atomic::Ordering::SeqCst) == usize::MAX {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.expect("the live scheduler did not attempt a refill");
+        let live: i64 = runtime.host.executor.read(|db| Ok(db.query_row(
+            "SELECT count(*) FROM capacity_reservations WHERE state='reserved' AND connection_id IN ('limited','other')",
+            [], |r| r.get(0),
+        )?)).unwrap().await.unwrap().unwrap();
+        assert_eq!(live, 2, "a busy refill interrupted a running worker");
+        assert!(!root.join("entered-after-busy").exists());
+        if !cancel_during_retry {
+            runtime.host.set_refill_busy_faults(0);
+            entered(&root, "after-busy").await;
+        }
+        stop.send_replace(true);
+        let end = tokio::time::timeout(std::time::Duration::from_secs(8), run)
+            .await.unwrap().unwrap().unwrap_err();
+        assert!(matches!(end.code(), "native_task_interrupted" | "native_service_stopped"));
+        let mut observed = starts(&root);
+        observed.sort();
+        let expected = if cancel_during_retry { vec!["next", "other"] } else { vec!["after-busy", "next", "other"] };
+        assert_eq!(observed, expected);
+        runtime.shutdown().await;
+        drop(runtime);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

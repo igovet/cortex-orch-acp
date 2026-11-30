@@ -306,6 +306,8 @@ pub struct NativeHost {
     pub(super) guidance_read_idle: Arc<tokio::sync::Notify>,
     #[cfg(test)]
     pub(super) guidance_question_wait: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(super) refill_busy_faults: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl NativeHost {
     /// Test-only observation inside the regular file capture lane.
@@ -436,6 +438,8 @@ impl NativeHost {
             guidance_read_idle: Default::default(),
             #[cfg(test)]
             guidance_question_wait: Default::default(),
+            #[cfg(test)]
+            refill_busy_faults: Default::default(),
         })
     }
     pub async fn create(

@@ -141,8 +141,23 @@ fn synthesis_disclosures_conflicts_and_certified_completion() {
     );
     let args = json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Done","not_verified":[{"item":"Live check","description":"Live behavior","blocker":"Paid call not authorized"}]});
     s.write(|db| {
-        submit_synthesis_tx(db, "t", &args)?;
-        submit_synthesis_tx(db, "t", &args)?;
+        let first = submit_synthesis_tx(db, "t", &args)?;
+        assert_eq!(submit_synthesis_tx(db, "t", &args)?, first);
+        for (path, replacement) in [
+            ("/outcomes/0/evidence", "another report"),
+            ("/not_verified/0/item", "LIVE CHECK"),
+            ("/not_verified/0/blocker", "a different limitation"),
+        ] {
+            let mut changed = args.clone();
+            *changed.pointer_mut(path).unwrap() = json!(replacement);
+            assert_eq!(submit_synthesis_tx(db, "t", &changed).unwrap_err().code(), "synthesis_conflict");
+        }
+        let (count, evidence): (i64, String) = db.query_row(
+            "SELECT count(*), json_extract(payload_json,'$.outcomes[0].evidence')
+             FROM runtime_events WHERE task_id='t' AND type='SYNTHESIS_SUBMITTED'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!((count, evidence.as_str()), (1, "r"));
         Ok(())
     })
     .unwrap();
@@ -179,6 +194,26 @@ fn synthesis_disclosures_conflicts_and_certified_completion() {
 /// A verification receipt kept only `complete` and `exit_code`, so a timed-out or
 /// signalled command reached the coordinator and the owner as a bare "no exit
 /// code". The retained cause of the same run now stays with the check.
+#[test]
+fn legacy_synthesis_replay_cannot_introduce_new_evidence() {
+    let project = Project::new();
+    let store = project.open();
+    TaskMachine::new(&store).create("t", "goal", "owner").unwrap();
+    store.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='RECONCILING',synthesis='Done' WHERE task_id='t'", [])?;
+        let text = json!({"text":"Done","not_verified":[]});
+        let with_evidence = json!({"text":"Done","outcomes":[{"id":"goal","status":"done","evidence":"new"}]});
+        for has_event in [false, true] {
+            if has_event {
+                lifecycle::event_tx(db, "t", "SYNTHESIS_SUBMITTED", json!({"text":"Done"}))?;
+            }
+            assert_eq!(submit_synthesis_tx(db, "t", &text)?["recorded"], true);
+            assert_eq!(submit_synthesis_tx(db, "t", &with_evidence).unwrap_err().code(), "synthesis_conflict");
+        }
+        Ok(())
+    }).unwrap();
+}
+
 #[test]
 fn a_failed_verification_keeps_the_retained_cause_of_its_run() {
     let (_p, s, o, e) = setup();

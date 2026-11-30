@@ -298,6 +298,8 @@ and answers or refuse on overflow; transport acknowledgements never establish
 model understanding or measured context savings. Replacements require settlement
 of the old owned process and revocation of its channel.
 
+A repeated coordinator synthesis must match its recorded text, outcome evidence
+and disclosed limitations. A conflicting submission leaves the original publication intact.
 Coordinator reconciliation proposals cannot certify their own checks.
 Synthesis/answers must disclose retained unverified checks; only matching runtime
 verification can close a declared-command gap here. For an authenticated

@@ -395,6 +395,16 @@ pub fn disclosed(db: &Connection, task: &str, text: &str, entries: &Value) -> Co
             .join("\n")
     ))
 }
+
+/// Older synthesis records omitted empty lists.
+fn same_synthesis_items(saved: &Value, submitted: &[Value]) -> bool {
+    match saved {
+        Value::Null => submitted.is_empty(),
+        Value::Array(items) => items == submitted,
+        _ => false,
+    }
+}
+
 pub fn submit_synthesis_tx(db: &Transaction<'_>, task: &str, args: &Value) -> CoreResult<Value> {
     if domain::task_tx(db, task)?.0 != TaskState::Reconciling {
         return refuse("synthesis_not_expected");
@@ -417,6 +427,25 @@ pub fn submit_synthesis_tx(db: &Transaction<'_>, task: &str, args: &Value) -> Co
     )?;
     if let Some(previous) = previous {
         if previous != text {
+            return refuse("synthesis_conflict");
+        }
+        let raw: Option<String> = db.query_row(
+            "SELECT payload_json FROM runtime_events WHERE task_id=?
+             AND type IN ('SYNTHESIS_SUBMITTED','SYNTHESIS_RUNTIME_COMPOSED')
+             ORDER BY id DESC LIMIT 1",
+            [task], |row| row.get(0),
+        ).optional()?;
+        let entries = args["not_verified"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let same = if let Some(raw) = raw {
+            let saved: Value = serde_json::from_str(&raw)?;
+            saved["text"].as_str() == Some(previous.as_str())
+                && same_synthesis_items(&saved["not_verified"], entries)
+                && same_synthesis_items(&saved["outcomes"], &outcomes)
+        } else {
+            // A legacy text-only record can acknowledge only that text.
+            entries.is_empty() && outcomes.is_empty()
+        };
+        if !same {
             return refuse("synthesis_conflict");
         }
     } else {
@@ -1709,6 +1738,7 @@ mod tests {
             Store::open(key, crate::OpenMode::Initialize).unwrap(),
         )
     }
+
     #[test]
     fn direct_followup_binds_exactly_to_completed_planless_answer() {
         let (root, store) = store();

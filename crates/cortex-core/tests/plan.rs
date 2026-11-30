@@ -7,6 +7,36 @@ fn proposal() -> Value {
     json!({"tasks":[{"id":"n","role":"backend-dev","objective":"Work","dependencies":[],"scope":["./src//","src"],"model":"auto","delivers":["work"],"competencies":["backend"]}],
         "verification":[["cargo","test"]],"outcomes":[{"id":"work","statement":"The work is done"}]})
 }
+
+#[test]
+fn sixty_four_external_steps_are_admitted_but_sixty_five_are_refused() {
+    let mut plan = proposal();
+    let tasks = (0..64)
+        .map(|i| json!({
+            "id": format!("step{i}"),
+            "role": "backend-dev",
+            "objective": "Work",
+            "dependencies": [],
+            "scope": ["src"],
+            "model": "auto",
+            "delivers": ["work"],
+            "competencies": ["backend"]
+        }))
+        .collect::<Vec<_>>();
+    plan["tasks"] = json!(tasks);
+    assert!(plan::validate(&plan).is_ok());
+    plan["tasks"].as_array_mut().unwrap().push(json!({
+        "id": "step64",
+        "role": "backend-dev",
+        "objective": "Work",
+        "dependencies": [],
+        "scope": ["src"],
+        "model": "auto",
+        "delivers": ["work"],
+        "competencies": ["backend"]
+    }));
+    assert_eq!(plan::validate(&plan).unwrap_err().code(), "invalid_plan_size");
+}
 fn planning(s: &cortex_core::Store) {
     s.write(|db| {
         db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'", [])?;

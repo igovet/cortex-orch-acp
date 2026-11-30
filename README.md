@@ -977,14 +977,17 @@ flowchart LR
    session runs up to four workers at once across every engine and role. The
    host can lower that ceiling. Ready nodes are claimed by estimated remaining
    time when the project retains comparable measurements, or by remaining chain
-   length when it has no matching history.
+   length when it has no matching history. Workers waiting for the same engine
+   connection start in claim order. If the store is briefly busy when the runtime
+   claims more work, the current workers keep their sessions.
    Workers whose declared write scopes overlap are serialized so they never
    race on the same files; read-only and non-overlapping work runs
    concurrently. See
    [plan submission and scheduling](docs/features/orchestration/index.md#plan-submission-and-coordinator-polling).
 4. **A fresh, independent reviewer checks the diff** before anything counts
    as done, unless a plan genuinely changed no project file. The reviewer
-   never wrote the code it is reviewing. See
+   never wrote the code it is reviewing. A plan may contain up to 64 coordinator
+   steps. The runtime can still add the reviewer and any required fixes at that limit. See
    [review and verification](docs/features/index.md).
 5. **Final verification runs the project's own documented commands** —
    tests, type checks, lints, whatever the plan declared — against the real

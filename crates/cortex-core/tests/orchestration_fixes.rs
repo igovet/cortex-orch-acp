@@ -6,6 +6,7 @@ use cortex_core::{
     lifecycle::{self, completion::*, domain::*, plan, reconciliation, review, *},
     ownership::OwnerEpoch,
     ports::CommandObservation,
+    scheduler::{self, SchedulingPolicy},
     CoreResult, Store, TaskState,
 };
 use rusqlite::Transaction;
@@ -46,6 +47,14 @@ fn publish(db: &Transaction<'_>, a: &str, report: &str) -> CoreResult<()> {
         VALUES ('t','worker_result',?,?,?,'runtime','now')", (a, format!("result:{a}"), json!({"report_ref":report}).to_string()))?;
     Ok(())
 }
+fn release_worker(db: &Transaction<'_>, a: &str) -> CoreResult<()> {
+    db.execute(
+        "UPDATE delegation_provisioning SET status='terminated',updated_at='now' WHERE task_id='t' AND idempotency_key=?",
+        [a],
+    )?;
+    event_tx(db, "t", "WORKER_RELEASED", json!({"assignment_ref":a}))?;
+    Ok(())
+}
 fn routed(db: &Transaction<'_>, node: &str, a: &str, model: &str, warning: bool) -> CoreResult<()> {
     let mut decision = json!({});
     if warning {
@@ -58,6 +67,13 @@ fn routed(db: &Transaction<'_>, node: &str, a: &str, model: &str, warning: bool)
         json!({"assignment_ref":a,"node":node,"revision":1,"route_engine":"codex","model":model,"decision":decision}),
     )?;
     Ok(())
+}
+
+struct AllowClaims;
+impl SchedulingPolicy for AllowClaims {
+    fn may_claim(&self, _db: &Transaction<'_>, _task: &str, _node: &str) -> CoreResult<bool> {
+        Ok(true)
+    }
 }
 
 #[test]
@@ -1462,4 +1478,80 @@ fn an_investigation_only_plan_keeps_the_coordinator() {
     })
     .unwrap();
     assert!(!s.read(|db| reconciliation::investigation_only(db, "t")).unwrap());
+}
+
+#[test]
+fn sixty_four_steps_complete_review_rework_rereview_and_verification() {
+    let p = Project::new();
+    let s = p.open();
+    let owner = TaskMachine::new(&s).create("t", "goal", "owner").unwrap();
+    let mut e = evidence();
+    let tasks: Vec<Value> = (0..64)
+        .map(|i| json!({"id":format!("step{i}"),"role":"backend-dev","objective":"Work",
+            "dependencies":[],"scope":["src"],"complexity":"normal","work_kind":"implementation_backend",
+            "provider":"codex-acp","model":"gpt-x","model_reason":"fixture","delivers":[]}))
+        .collect();
+    let plan = json!({"tasks":tasks,"verification":[["cargo","test"]]});
+    s.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='PLAN_READY',revision=1,plan_json=? WHERE task_id='t'", [plan.to_string()])?;
+        execution_baseline_tx(db, "t", &EvidenceSnapshot { project_digest: Some("a".repeat(64)), ignored_digest: Some("i".repeat(64)), ..Default::default() })?;
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING' WHERE task_id='t'", [])?;
+        for i in 0..64 {
+            let id = format!("step{i}");
+            let assignment = format!("original-{i}");
+            db.execute("INSERT INTO runtime_nodes VALUES ('t',1,?,'worker-backend-dev','Work','[]','[\"src\"]','execution','completed',?,?)",
+                (&id, &assignment, json!({"report_ref":format!("original-report-{i}"),"summary":"done"}).to_string()))?;
+        }
+        add_review_tx(db, "t", &e)
+    }).unwrap();
+    assert_eq!(state(&s), "REVIEWING");
+    let claimed = scheduler::claim_ready(&s, "t", &owner, "fixture", &AllowClaims).unwrap();
+    assert_eq!(claimed.len(), 1);
+    let review_assignment = claimed[0].clone();
+    e.artifacts.insert("review-1".into(), "e".repeat(64));
+    s.write(|db| {
+        bind(db, "_review_1", &review_assignment, "review-attempt-1", "review-channel-1")?;
+        start_review_tx(db, "t", &review_assignment, &e)?;
+        publish(db, &review_assignment, "review-1")?;
+        record_result_tx(db, "t", &review_assignment, &json!({"report_ref":"review-1","summary":"fix all","verdict":"REQUEST_CHANGES","findings":[{"node":"step0","cross_cutting":true,"files":["src"]}]}), &e)?;
+        release_worker(db, &review_assignment)?;
+        review::advance_tx(db, "t")
+    }).unwrap();
+    assert_eq!(state(&s), "EXECUTING");
+    let mut fixed = 0;
+    while fixed < 64 {
+        let assignments = scheduler::claim_ready(&s, "t", &owner, "fixture", &AllowClaims).unwrap();
+        assert!(!assignments.is_empty(), "scheduler stopped before all fixes were claimed: fixed={fixed}");
+        for assignment in assignments {
+            let node: String = s.read(|db| Ok(db.query_row("SELECT node_id FROM runtime_nodes WHERE task_id='t' AND assignment_ref=?", [&assignment], |r| r.get(0))?)).unwrap();
+            let report = format!("fix-report-{fixed}");
+            e.artifacts.insert(report.clone(), "f".repeat(64));
+            s.write(|db| {
+                bind(db, &node, &assignment, &format!("fix-attempt-{fixed}"), &format!("fix-channel-{fixed}"))?;
+                publish(db, &assignment, &report)?;
+                record_result_tx(db, "t", &assignment, &json!({"report_ref":report,"summary":"fixed","checks":[]}), &e)?;
+                release_worker(db, &assignment)
+            }).unwrap();
+            fixed += 1;
+        }
+    }
+    assert_eq!(fixed, 64);
+    s.write(|db| add_review_tx(db, "t", &e)).unwrap();
+    assert_eq!(state(&s), "REVIEWING");
+    let claimed = scheduler::claim_ready(&s, "t", &owner, "fixture", &AllowClaims).unwrap();
+    assert_eq!(claimed.len(), 1);
+    let review_assignment = claimed[0].clone();
+    e.artifacts.insert("review-2".into(), "d".repeat(64));
+    s.write(|db| {
+        bind(db, "_review_2", &review_assignment, "review-attempt-2", "review-channel-2")?;
+        start_review_tx(db, "t", &review_assignment, &e)?;
+        publish(db, &review_assignment, "review-2")?;
+        record_result_tx(db, "t", &review_assignment, &json!({"report_ref":"review-2","summary":"approved","verdict":"APPROVE","checks":[]}), &e)?;
+        release_worker(db, &review_assignment)?;
+        review::advance_tx(db, "t")?;
+        retain_check_tx(db, "t", &owner, "verify-1", &["cargo".into(),"test".into()], &CommandObservation { complete:true, exit_code:Some(0), receipt_ref:"receipt-1".into() }, &e)?;
+        assert!(record_verification_tx(db, "t", &["verify-1".into()], &e)?);
+        Ok(())
+    }).unwrap();
+    assert_eq!(state(&s), "RECONCILING");
 }

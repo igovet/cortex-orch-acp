@@ -35,6 +35,10 @@ verification.
 
 ## Risk-based review
 
+A coordinator plan can contain up to 64 steps. Scheduling counts these steps
+separately from the reviewer and the fixes created by a review. A full-size
+plan follows the same review, rework and verification cycle as a smaller one.
+
 The runtime classifies the task's attributed paths, plan complexity and visible
 change size. Security, permissions, storage migrations, and concurrency paths
 raise risk. Large change sets and incomplete change attribution also get the
