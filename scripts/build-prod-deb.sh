@@ -26,23 +26,4 @@ reserve_package_space
 mkdir -p -- "$build_output"
 build=$(xtask new-build-dir "$build_output")
 xtask build-deb --local-release --output-root "$build_output" --resume "$build" "$@"
-if [ "$build_output" != "$root/.workspace-build" ]; then
-    original="$root/.workspace-build/$build"
-    mkdir -m 700 -- "$original"
-    mkdir -- "$original/artifacts"
-    cp -- "$build_output/$build/manifest.json" "$original/"
-    cp -- "$build_output/$build/artifacts/"* "$original/artifacts/"
-    (cd "$original/artifacts"; jq -r '.artifacts[] | "\(.sha256)  \(.file)"' ../manifest.json | sha256sum --check --strict >&2)
-fi
-set -- "$root/.workspace-build/$build/artifacts/"*.deb
-if [ ! -f "$1" ]; then
-    printf '%s\n' 'Builder produced no Debian archive.' >&2
-    exit 1
-fi
-dest="$root/.workspace-build/local-prod/$build"
-mkdir "$dest"
-cp "$root/.workspace-build/$build/manifest.json" "$dest/"
-for archive do
-    ln "$archive" "$dest/" || cp "$archive" "$dest/"
-    printf '%s/%s\n' "$dest" "${archive##*/}"
-done
+publish_package prod

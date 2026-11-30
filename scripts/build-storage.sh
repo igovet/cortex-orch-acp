@@ -38,3 +38,33 @@ reserve_package_space() {
         exit 1
     fi
 }
+
+publish_package() {
+    channel_copy=$1
+    if [ "$build_output" != "$root/.workspace-build" ]; then
+        original="$root/.workspace-build/$build"
+        mkdir -m 700 -- "$original"
+        mkdir -- "$original/artifacts"
+        cp -- "$build_output/$build/manifest.json" "$original/"
+        for artifact in "$build_output/$build/artifacts/"*; do
+            ln -- "$artifact" "$original/artifacts/" 2>/dev/null || cp -- "$artifact" "$original/artifacts/"
+        done
+        (cd "$original/artifacts"; jq -r '.artifacts[] | "\(.sha256)  \(.file)"' ../manifest.json | sha256sum --check --strict >&2)
+    fi
+    set -- "$root/.workspace-build/$build/artifacts/"*.deb
+    if [ ! -f "$1" ]; then
+        printf '%s\n' 'Builder produced no Debian archive.' >&2
+        exit 1
+    fi
+    dest="$root/.workspace-build/local-$channel_copy/$build"
+    mkdir "$dest"
+    cp "$root/.workspace-build/$build/manifest.json" "$dest/"
+    for archive do
+        ln "$archive" "$dest/" || cp "$archive" "$dest/"
+        printf '%s/%s\n' "$dest" "${archive##*/}"
+    done
+    if [ "$build_output" != "$root/.workspace-build" ]; then
+        # The retained checkout copies follow the same per-channel policy.
+        xtask clean-builds >&2
+    fi
+}
