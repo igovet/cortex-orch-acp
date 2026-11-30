@@ -288,7 +288,10 @@ coordinator at once, without waiting for the workers or restarting unaffected on
 The Workspace service runs one serial steering turn beside the active workers on the
 existing coordinator route. In it the coordinator can answer in the conversation,
 submit `steer_plan` to add, edit or explicitly cancel steps no worker has
-claimed, or send instructions to one exact live worker attempt. Prefer a
+claimed, or send instructions to one exact live worker attempt. For Codex,
+the tool start identifies `steer_worker`. The following approval can carry
+only the matching call ID. Workspace uses that identity to apply the
+coordinator's tool permissions before the guidance reaches the broker. Prefer a
 targeted amendment: the runtime carries unmentioned steps, prior outcomes and
 verification from the current plan. The full-plan form still treats omitted
 unclaimed steps as cancellations. A new step can take on a deferred outcome

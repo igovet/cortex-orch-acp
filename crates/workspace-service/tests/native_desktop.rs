@@ -1296,6 +1296,9 @@ async fn active_steering_journey() {
     wait("SELECT count(*) FROM runtime_events WHERE type='NATIVE_COORDINATOR_GUIDANCE_SETTLED'
           AND json_extract(payload_json,'$.outcome')='delivered'").await;
     wait("SELECT count(*) FROM runtime_nodes WHERE node_id='work' AND status='completed'").await;
+    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='NATIVE_PERMISSION_AUTO_ALLOWED'
+        AND json_extract(payload_json,'$.request_id')=701 AND json_extract(payload_json,'$.rule')='channel_mcp'
+        AND json_extract(payload_json,'$.outcome.optionId')='allow_once'"), 1);
     assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='PLAN_AMENDED'"), 1);
     assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='NATIVE_COORDINATOR_GUIDANCE_QUEUED'"), 1);
     assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED'"), 3);

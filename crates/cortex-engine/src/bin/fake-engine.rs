@@ -178,7 +178,13 @@ async fn terminal_fixture_call(server: &Value, params: Value) -> Value {
     child.kill().await.unwrap();
     reply["result"].clone()
 }
-async fn steering_fixture(server: &Value, snapshot: &Value) -> String {
+async fn steering_fixture(
+    server: &Value,
+    snapshot: &Value,
+    session: &str,
+    acp_output: &mut tokio::io::Stdout,
+    acp_input: &mut tokio::sync::mpsc::Receiver<Value>,
+) -> String {
     let messages = snapshot["owner_messages"].as_array().unwrap();
     let mut relay = tokio::process::Command::new(server["command"].as_str().unwrap())
         .args(server["args"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()))
@@ -250,8 +256,28 @@ async fn steering_fixture(server: &Value, snapshot: &Value) -> String {
             foreign["arguments"]["source_request"] = json!("not-in-this-turn");
             let refused = rpc(&mut input, &mut output, 6, "tools/call", foreign).await;
             assert!(refused.to_string().contains("active_steering_source_not_handed"), "{refused}");
+            // codex-acp identifies the MCP tool in the start update. Its later
+            // permission frame carries the same call ID and omits the tool name.
+            let call_id = "steer-worker-fixture-call";
+            let update = json!({"sessionUpdate":"tool_call","toolCallId":call_id,
+                "kind":"execute","status":"in_progress","title":"mcp.cortex.steer_worker",
+                "rawInput":{"server":"cortex","tool":"steer_worker","arguments":guidance["arguments"]},
+                "_meta":{"is_mcp_tool_call":true}});
+            wire::write_frame(acp_output, &json!({"jsonrpc":"2.0","method":"session/update",
+                "params":{"sessionId":session,"update":update}})).await.unwrap();
+            wire::write_frame(acp_output, &json!({"jsonrpc":"2.0","id":701,"method":"session/request_permission",
+                "params":{"sessionId":session,"toolCall":{"toolCallId":call_id,"kind":"execute","status":"pending"},
+                    "_meta":{"is_mcp_tool_approval":true},"options":[
+                        {"optionId":"allow_once","name":"Allow","kind":"allow_once"},
+                        {"optionId":"cancel","name":"Cancel","kind":"reject_once"}]}})).await.unwrap();
+            let approval = acp_input.recv().await.unwrap();
+            assert_eq!(approval["id"], 701, "{approval}");
+            assert_eq!(approval["result"]["outcome"], json!({"outcome":"selected","optionId":"allow_once"}));
             let accepted = rpc(&mut input, &mut output, 7, "tools/call", guidance.clone()).await;
             assert_eq!(accepted["result"]["structuredContent"]["delivery"], "queued", "{accepted}");
+            wire::write_frame(acp_output, &json!({"jsonrpc":"2.0","method":"session/update","params":{
+                "sessionId":session,"update":{"sessionUpdate":"tool_call_update","toolCallId":call_id,
+                    "status":"completed","rawOutput":{"result":accepted["result"],"error":null}}}})).await.unwrap();
             let replay = rpc(&mut input, &mut output, 8, "tools/call", guidance.clone()).await;
             assert_eq!(accepted["result"], replay["result"]);
             let mut rekeyed = guidance;
@@ -1098,7 +1124,7 @@ pub async fn main() {
                         assert_eq!(models.get(&sid).map(String::as_str), Some("fixture-other"));
                         "Подтверждены модель и язык общения.".to_owned()
                     } else {
-                        steering_fixture(&servers[&sid], &snapshot).await
+                        steering_fixture(&servers[&sid], &snapshot, &sid, &mut output, &mut frames).await
                     };
                     wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,
                         "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}}})).await.unwrap();

@@ -58,6 +58,10 @@ struct PromptActivity {
     session: String,
     notice: Option<String>,
     work: bool,
+    /// MCP calls belonging to this live prompt. A tombstone prevents a
+    /// duplicate or terminal call id from being reused by a later request in
+    /// the same prompt.
+    mcp_calls: HashMap<String, Option<String>>,
 }
 
 impl PromptActivity {
@@ -86,6 +90,52 @@ impl PromptActivity {
             [error["message"].as_str(), error["data"]["message"].as_str()]
                 .into_iter().flatten().any(|message| message.trim() == text)
         })
+    }
+
+    fn observe_mcp(&mut self, update: &Value) {
+        let Some(id) = update["toolCallId"].as_str().filter(|id| !id.is_empty() && id.len() <= 256) else {
+            return;
+        };
+        let event = update["sessionUpdate"].as_str();
+        let status = update["status"].as_str();
+        if let Some(binding) = self.mcp_calls.get_mut(id) {
+            if event == Some("tool_call")
+                || (event == Some("tool_call_update") && matches!(status, Some("completed" | "failed" | "cancelled")))
+            {
+                *binding = None;
+            }
+            return;
+        }
+        // Keep seen IDs through the prompt so an ambiguous or consumed ID
+        // cannot acquire another identity. Match the engine's request limit.
+        if event != Some("tool_call") || self.mcp_calls.len() >= 4096 {
+            return;
+        }
+        let input = &update["rawInput"];
+        let binding = if update["_meta"]["is_mcp_tool_call"] == true
+            && update["kind"] == "execute"
+            && matches!(status, Some("pending" | "in_progress"))
+            && input["server"] == "cortex"
+        {
+            input["tool"].as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 128
+                    && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        self.mcp_calls.insert(id.to_owned(), binding);
+    }
+
+    fn take_mcp(&mut self, params: &Value) -> Option<String> {
+        let call = &params["toolCall"];
+        if params["_meta"]["is_mcp_tool_approval"] != true
+            || call["kind"] != "execute" || call["status"] != "pending"
+            || call.get("name").is_some() || call.get("rawInput").is_some()
+        {
+            return None;
+        }
+        self.mcp_calls.get_mut(call["toolCallId"].as_str()?)?.take()
     }
 }
 struct Inner {
@@ -361,6 +411,15 @@ impl Drop for TurnGuard {
     }
 }
 impl Inner {
+    fn bind_codex_mcp_approval(&self, session: &str, params: &mut Value) {
+        let mut pending = self.pending.lock().unwrap();
+        let prompt = pending.values_mut().filter_map(|p| p.prompt.as_mut())
+            .find(|p| p.session == session);
+        if let Some(tool) = prompt.and_then(|p| p.take_mcp(params)) {
+            params["toolCall"]["name"] = Value::String(format!("mcp__cortex__{tool}"));
+        }
+    }
+
     async fn send(&self, v: Value) -> Result<()> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(Error::Closed);
@@ -466,7 +525,7 @@ impl Inner {
             let prompt = (method == "session/prompt")
                 .then(|| params["sessionId"].as_str())
                 .flatten()
-                .map(|session| PromptActivity { session: session.to_owned(), notice: None, work: false });
+                .map(|session| PromptActivity { session: session.to_owned(), notice: None, work: false, mcp_calls: HashMap::new() });
             p.insert(id, PendingCall { reply: tx, prompt });
         }
         let _guard = PendingGuard {
@@ -719,7 +778,10 @@ impl Engine {
                             let inner = reader_inner.clone();
                             let policy = policy.clone();
                             let id = id.clone();
-                            let params = v["params"].clone();
+                            let mut params = v["params"].clone();
+                            if kind == crate::environment::EngineKind::Codex {
+                                reader_inner.bind_codex_mcp_approval(&sid, &mut params);
+                            }
                             let state = state.unwrap();
                             let generation = reader_inner
                                 .generations
@@ -769,6 +831,9 @@ impl Engine {
                                 if let Some(prompt) = &mut call.prompt {
                                     if prompt.session == sid {
                                         prompt.observe(&v["params"]["update"]);
+                                        if kind == crate::environment::EngineKind::Codex {
+                                            prompt.observe_mcp(&v["params"]["update"]);
+                                        }
                                     }
                                 }
                             }
@@ -1142,5 +1207,78 @@ impl Drop for Engine {
 impl Drop for Inner {
     fn drop(&mut self) {
         let _ = self.shutdown.send(true);
+    }
+}
+
+#[cfg(test)]
+mod mcp_permission_tests {
+    use super::PromptActivity;
+    use serde_json::json;
+
+    fn prompt() -> PromptActivity {
+        PromptActivity {
+            session: "session-a".to_owned(),
+            notice: None,
+            work: false,
+            mcp_calls: Default::default(),
+        }
+    }
+
+    fn start(id: &str, server: &str, tool: &str) -> serde_json::Value {
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": id,
+            "kind": "execute",
+            "status": "in_progress",
+            "_meta": {"is_mcp_tool_call": true},
+            "rawInput": {"server": server, "tool": tool, "arguments": {"x": 1}}
+        })
+    }
+
+    fn approval(id: &str) -> serde_json::Value {
+        json!({
+            "_meta": {"is_mcp_tool_approval": true},
+            "toolCall": {"toolCallId": id, "kind": "execute", "status": "pending"}
+        })
+    }
+
+    #[test]
+    fn correlated_mcp_approval_consumes_exact_live_call() {
+        let mut p = prompt();
+        p.observe_mcp(&start("call-a", "cortex", "steer_worker"));
+        assert_eq!(p.take_mcp(&approval("call-a")).as_deref(), Some("steer_worker"));
+        p.observe_mcp(&start("call-a", "cortex", "steer_worker"));
+        assert_eq!(p.take_mcp(&approval("call-a")), None);
+    }
+
+    #[test]
+    fn stale_terminal_and_duplicate_starts_are_rejected() {
+        let mut p = prompt();
+        p.observe_mcp(&start("call-a", "cortex", "steer_worker"));
+        p.observe_mcp(&json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "call-a", "status": "completed"
+        }));
+        assert_eq!(p.take_mcp(&approval("call-a")), None);
+        p.observe_mcp(&start("call-b", "cortex", "steer_worker"));
+        p.observe_mcp(&start("call-b", "cortex", "steer_worker"));
+        assert_eq!(p.take_mcp(&approval("call-b")), None);
+    }
+
+    #[test]
+    fn foreign_server_and_native_execute_never_correlate() {
+        let mut p = prompt();
+        p.observe_mcp(&start("call-a", "other", "steer_worker"));
+        p.observe_mcp(&start("call-a", "cortex", "steer_worker"));
+        assert_eq!(p.take_mcp(&approval("call-a")), None);
+        p.observe_mcp(&json!({
+            "sessionUpdate": "tool_call", "toolCallId": "call-b", "kind": "execute",
+            "status": "in_progress", "rawInput": {"command": "echo hi"}
+        }));
+        assert_eq!(p.take_mcp(&approval("call-b")), None);
+        p.observe_mcp(&start("call-c", "cortex", "steer_worker"));
+        let mut unrelated = approval("call-c");
+        unrelated["toolCall"]["rawInput"] = json!({"command":"pwd"});
+        assert_eq!(p.take_mcp(&unrelated), None);
+        assert_eq!(prompt().take_mcp(&approval("call-c")), None);
     }
 }

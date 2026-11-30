@@ -534,7 +534,9 @@ channel. A worker turn still running 10 seconds after the runtime revoked its ch
 return receipts without replaying effects; incomplete intents remain unknown.
 Owner resolution closes unfinished work without certifying it. Versioned deltas
 carry those changes; legacy-owned tasks keep their retained controls.
-Native worker guidance now reaches the same session after a confirmed prompt
+When you correct a running task, its Codex coordinator can send the correction
+to the assigned worker while its own shell access stays read-only.
+Native worker guidance reaches the same session after a confirmed prompt
 cancellation; worker stop cancels only the bound assignment and settles its owned process,
 leaving independent siblings runnable and an owner wait when no work can continue. Exact host-verifier commands can be stopped and retained checks rerun
 in the same read-only sandbox. Native task settings persist for next use: eligible

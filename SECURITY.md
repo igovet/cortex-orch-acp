@@ -3252,7 +3252,11 @@ is refused. An owner-decided request also leaves a `permission_receipts` row
 `channel_mcp`) is the single event `NATIVE_PERMISSION_AUTO_ALLOWED`, committed in
 the same transaction that re-authenticates the channel, matches the bound session
 and reads the access mode; owner decisions, refusals and requests for native tools
-keep the `NATIVE_PERMISSION_REQUESTED` record and their decision event. The [outside tools](docs/features/permissions-and-containment/index.md#access-mode-development-guarded-and-auto)
+keep the `NATIVE_PERMISSION_REQUESTED` record and their decision event. For
+a Codex approval that omits the tool name, the adapter matches the call ID
+to the Cortex MCP start update in the same live prompt. The broker still
+checks the operation against the authenticated channel at dispatch.
+The [outside tools](docs/features/permissions-and-containment/index.md#access-mode-development-guarded-and-auto)
 have their own target checks and consent decision, separate from the native
 engine table.
 
