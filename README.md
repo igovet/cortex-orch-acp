@@ -1497,15 +1497,18 @@ See [SECURITY.md](SECURITY.md#attack-surface-review-and-limits) for the current
 boundaries and [PRIVACY.md](PRIVACY.md) for data handling. Report vulnerabilities
 privately as described in SECURITY.md.
 
-In every access mode, eligible writing workers in the main checkout can
-request `outside_command`. Ordinary Auto requests use the private host namespace;
-an administrative request runs with the owner's full host access after a separate
-confirmation. Workspace-linked writers, coordinators and read-only roles
-cannot use it. Recognized privilege requests (`sudo`, `pkexec` or `doas`) use
-this route, too. A sandbox launch can be retried once through that route only
-if the supervisor proves the payload never started. Started or uncertain commands are not
-replayed. Both direct and rerouted host actions get an action-specific decision:
-Auto answers it automatically; Guarded and Development ask you. If an approved host command needs
+In every access mode, an eligible channel can request `outside_command` for a
+specific host operation. Ordinary Auto requests run on the owner's host as the
+current user.
+In Development and Guarded, the exact argv and working directory are shown in an
+owner card and run on the host only after approval. This also applies to
+workspace-linked channels, coordinators and read-only roles. The approved command
+can read and write with the current user’s operating-system permissions. The
+separate file tool `outside_write` requires a writing assignment. Recognized privilege
+requests (`sudo`, `pkexec` or `doas`) use this route, too. A sandbox launch
+can be retried once through that route only if the supervisor proves the payload
+never started. Started or uncertain commands are not replayed. Auto answers an
+eligible host decision automatically; Guarded and Development ask you. If an approved host command needs
 a sudo password, the desktop or a paired phone shows a "Password for sudo"
 card. The password goes to sudo once and is never stored or shown to a model;
 Settings, Remote access can turn off phone answers. See [outside commands and

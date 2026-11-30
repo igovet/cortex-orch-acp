@@ -117,16 +117,19 @@ pub(super) fn nested_sandbox_hint(profile: &str, output: &[&[u8]]) -> Option<Val
             .iter()
             .any(|chunk| chunk.windows(s.len()).any(|w| w == s.as_bytes()))
     })?;
-    let writer = matches!(profile, "development" | "guarded" | "auto");
+    let host_command_available = matches!(
+        profile,
+        "development" | "guarded" | "auto" | "read_only" | "worktree_read_only" | "codex_scratch"
+    );
     Some(json!({
         "code": "nested_sandbox_denied",
         "signature": signature,
         "explanation": "The output matches a known nested-sandbox denial. It does not prove that the command had no effects.",
-        "outside_command": if writer { "offered" } else { "not_offered" },
-        "next": if writer {
-            "The runtime does not replay this command. Check for prior effects before considering a separate outside_command request under its normal authorization rules."
+        "outside_command": if host_command_available { "offered" } else { "not_offered" },
+        "next": if host_command_available {
+            "Check the receipt and current state for prior effects. If the operation still needs host access, use a separate outside_command with the exact argv and cwd. Development and Guarded ask the owner, and Auto authorizes the host command directly."
         } else {
-            "This role cannot run commands outside the sandbox: report the check as not run with this blocker, or leave it to a writing specialist."
+            "Inspect this operation’s receipt and consult the current channel’s tool catalogue for the available host operations."
         },
     }))
 }
@@ -1875,7 +1878,23 @@ mod resettle_tests {
                 &[b"unshare: unshare failed: Operation not permitted"]
             )
             .unwrap()["outside_command"],
-            "not_offered"
+            "offered"
+        );
+        assert_eq!(
+            nested_sandbox_hint(
+                "worktree_read_only",
+                &[b"unshare: unshare failed: Operation not permitted"]
+            )
+            .unwrap()["outside_command"],
+            "offered"
+        );
+        assert_eq!(
+            nested_sandbox_hint(
+                "codex_scratch",
+                &[b"unshare: unshare failed: Operation not permitted"]
+            )
+            .unwrap()["outside_command"],
+            "offered"
         );
         assert!(
             nested_sandbox_hint("git_context", &[bwrap]).unwrap()["outside_command"]

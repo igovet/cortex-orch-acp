@@ -141,11 +141,16 @@ table (`classify` in `crates/cortex-engine/src/permission.rs`, path classes in
 | Live store files (`cortex.sqlite3` and its `-wal`, `-shm`, `-journal`, the store's `.*.lock` files), write | refused (`cortex_live_store`) | refused (`cortex_live_store`) | refused (`cortex_live_store`) |
 | Web fetch | ask the owner | allow | allow |
 
-Read-only roles and review-stage sessions get only the read rows and the web-fetch row:
-their native edit, execute, delete and move requests are refused in every mode, Auto included,
-under the `read_only` rule (a native write to a live store file on such a channel is refused
-under `cortex_live_store`, which is checked first). A web fetch, which only reads, is not
-refused there and follows the web-fetch row like any other channel's. This table applies to native engine tools only. Cortex private state
+Read-only roles and review-stage sessions get only the read rows and the web-fetch row.
+Their ordinary native edit, execute, delete and move requests are refused in every mode,
+Auto included, under the `read_only` rule. The structured `outside_command` tool is the
+explicit host-operation route. In Guarded and Development the owner approves the exact
+argv and working directory before launch. The child process has the current user’s
+read and write permissions. `outside_write` still
+requires a writing worker and an allowed scope. A native write to a live store file on such
+a channel is refused under `cortex_live_store`, which is checked first. A web fetch, which
+only reads, is not refused there and follows the web-fetch row like any other channel's.
+This table applies to native engine tools only. Cortex private state
 is allowed on request by owner decision (2026-11-25): a task that needs something
 changed there gets it once the owner allows it, never silently and never refused
 outright. Native writes to the live store files are refused in every access mode, Auto included
@@ -295,12 +300,12 @@ ignored checkout directories. Other checkout writes are refused. The owner tool
 path, including NVM if present, is visible under the existing read-only rules.
 A setup failure does not retry on the host. See [the tool search path boundary](../../../SECURITY.md#host-effects-and-tool-search-path).
 
-Both `outside_command` and `outside_write` are available to eligible writing
-workers in the main checkout in all three modes. Guarded and Development ask
-the owner for the specific action; Auto decides eligible requests automatically.
-A missing or refused required approval blocks the effect. `outside_write`
-requires a writing worker in the main checkout. Auto's unscoped host-command
-route is not limited to those workers.
+An authenticated task channel may request `outside_command` from the main checkout
+or a linked worktree. The project directory does not determine host access.
+Auto authorizes the host command directly. Guarded and Development present the
+exact argv and working directory to the owner. Allow runs that command with the
+current user’s permissions. Deny leaves it unexecuted. The separate
+`outside_write` file operation requires a writing assignment.
 
 The broker checks the command's working directory or the write target and
 refuses symlink aliases; `outside_write` also refuses a target inside the project.
@@ -638,8 +643,8 @@ shows one of these refusals, the settled receipt carries `nested_sandbox`
 offered to the command's profile). The sandboxed receipt's outcome, exit code and evidence
 are unchanged. The receipt carries only this advisory hint: nothing is rerun automatically
 on the host because of it.
-The worker decides whether to ask for a host run, and a read-only role reports the check as
-not run with that blocker. The signatures are a nested bubblewrap's, `unshare`'s, a rootless
+A task channel can inspect the completed command’s effects and request the remaining
+host operation explicitly, including from a read-only assignment. The signatures are a nested bubblewrap's, `unshare`'s, a rootless
 container runtime's `cannot clone` and Chromium's `No usable sandbox!` messages. A nested
 Cortex reports its own `native_command_sandbox_unavailable` or
 `native_verification_sandbox_unavailable` code instead and is not matched. Signatures in the
@@ -659,14 +664,11 @@ or uncertain runs are not replayed. Read-only roles and the runtime verifier nev
 use this reroute. Both direct and rerouted host commands ask in Guarded and
 Development; Auto decides automatically.
 
-An eligible writing worker can use a separate `outside_command` when a
-verification needs the real host (for example nested Bubblewrap, namespaces,
-host services or temporary Dev package checks). Use disposable Dev state;
-do not touch the installed release, running sessions or owner accounts.
-This is not permission to bypass a refusal or protected target. Guarded and
-Development ask for that action; Auto settles it automatically. Read-only
-roles cannot use this route. If a check cannot run under the available policy,
-report it as not run.
+A coordinator or worker can use a separate `outside_command` when a task needs
+the real host, for example to use a host service or run a nested sandbox.
+Guarded and Development ask for that command, and Auto authorizes it directly.
+The request receipt records the decision and the outcome. A refused operation
+remains unexecuted. Runtime verification continues to use its verification profile.
 
 `sudo` on the host asks the owner. Each host command gets a private askpass route
 (`SUDO_ASKPASS`, a `sudo` shim first on `PATH` that adds `-A`, a per-command socket and

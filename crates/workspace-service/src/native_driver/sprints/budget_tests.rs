@@ -2411,6 +2411,13 @@ async fn verified_fixture_at(
         std::fs::write(dir.join("work.md"), work)?;
         std::fs::write(dir.join("review.md"), review)?;
         store.write(|db| {
+            // The helper publishes a synthetic terminal result. Retained fake-peer
+            // questions belong to the superseded run and must be cancelled before
+            // the runtime is marked Completed, matching the real terminal path.
+            db.execute(
+                "UPDATE pending_questions SET status='cancelled' WHERE task_id=? AND status='open'",
+                [&task],
+            )?;
             for (id, filename) in [("finish_work", "work.md"), ("finish_review", "review.md")] {
                 db.execute("INSERT INTO reports VALUES (?,?,'report',?,'now')", (id, &task, filename))?;
             }

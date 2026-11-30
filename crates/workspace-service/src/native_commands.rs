@@ -506,8 +506,7 @@ pub(super) async fn outside_capture(
     confirmed_mode: &str,
     mut cancel: watch::Receiver<bool>,
     rerouted: Option<Value>,
-    read_only: bool,
-    administrative_confirmed: bool,
+    writing_assignment: bool,
     waiting: Option<OutsideWait>,
 ) -> CoreResult<Value> {
     let wait_supported = waiting.is_some();
@@ -515,7 +514,7 @@ pub(super) async fn outside_capture(
     let c = credential.clone();
     let (task, dir, project_root, worker, goal) = recv(executor.publication(move |store| {
         let i = store.read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true))?;
-        if !read_only && confirmed_mode_auto == false {
+        if writing_assignment && !confirmed_mode_auto {
             store.write(|db| writable(db, &i, None))?;
         }
         let goal: Option<String> = store.read(|db| {
@@ -622,35 +621,9 @@ pub(super) async fn outside_capture(
     };
     let mut c = Command::new(&launched[0]);
     c.args(&launched[1..]);
-    // Auto commands run directly on the host: no namespace, overlay or seal.
-    let _ = administrative_confirmed;
-    // Reads only: the real host readable at its real paths under Landlock, writes only
-    // to a private scratch (TMPDIR) and devices, the live Cortex stores hidden.
-    let scratch = if read_only {
-        let scratch = ScratchDir::create()?;
-        let mut writes = crate::native_sandbox::devices();
-        writes.push(scratch.0.clone());
-        let mut hidden = crate::native_sandbox::live_stores(&project_root);
-        hidden.extend(crate::native_sandbox::store_backups(&hidden));
-        hidden.extend(
-            crate::native_store_policy::roots(&std::env::vars_os().collect())
-                .map_err(|_| CoreError::Refused("native_command_sandbox_unavailable"))?,
-        );
-        let rules = crate::native_sandbox::Sandbox::host(&crate::native_sandbox::HostPolicy {
-            writes,
-            hidden,
-            ..Default::default()
-        })
-        .map_err(|_| CoreError::Refused("native_command_sandbox_unavailable"))?;
-        let rules = Arc::new(rules);
-        unsafe {
-            c.pre_exec(move || rules.enter());
-        }
-        for key in ["TMPDIR", "TMP", "TEMP"] {
-            c.env(key, &scratch.0);
-        }
-        Some(scratch)
-    } else if confirmed_mode_auto {
+    // The broker has confirmed this exact host operation. The assignment's
+    // normal command sandbox is independent of this one-off execution.
+    let scratch = if confirmed_mode_auto {
         let scratch = ScratchDir::create()?;
         c.env("CORTEX_COMMAND_TMPDIR", &scratch.0);
         Some(scratch)

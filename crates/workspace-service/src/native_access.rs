@@ -57,9 +57,8 @@ fn writer_for_command(
     }
     Ok(i)
 }
-/// A writing worker, or (for reads only) any other authenticated role. Outside Auto a
-/// non-writer runs `outside_command` inside a read-only whole-host view. Auto
-/// uses the host route. A plan node declared read-only is refused at intake.
+/// Structured writes require an active writing assignment. Any authenticated task
+/// role may request the host command route under the task's current access mode.
 fn actor(db: &rusqlite::Transaction<'_>, c: &Credential, write: bool) -> CoreResult<(Identity, bool)> {
     actor_for_command(db, c, write, None)
 }
@@ -67,11 +66,10 @@ fn actor_for_command(
     db: &rusqlite::Transaction<'_>, c: &Credential, write: bool, released: Option<&str>,
 ) -> CoreResult<(Identity, bool)> {
     match writer_for_command(db, c, released) {
-        Ok(i) => Ok((i, false)),
+        Ok(i) => Ok((i, true)),
         Err(CoreError::Refused("writing_worker_required" | "writing_scope_required")) if !write => {
             let i = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
-            let ro = access::current(db, &i.task)? != "auto";
-            Ok((i, ro))
+            Ok((i, false))
         }
         Err(e) => Err(e),
     }
@@ -106,15 +104,14 @@ async fn monitor_outside_command(
     args: Value,
     mode: String,
     rerouted: Option<Value>,
-    read_only: bool,
-    administrative: bool,
+    writing_assignment: bool,
     waiting: Option<crate::native_commands::OutsideWait>,
 ) -> CoreResult<Value> {
     let mut started = waiting.as_ref().map(|wait| wait.started.subscribe());
     let (cancel, cancelled) = tokio::sync::watch::channel(false);
     let pending = crate::native_commands::outside_capture(
         executor.clone(), credential.clone(), running, path, &args, &mode, cancelled,
-        rerouted, read_only, administrative, waiting,
+        rerouted, writing_assignment, waiting,
     );
     tokio::pin!(pending);
     let authority = async {
@@ -275,19 +272,15 @@ async fn execute_as(
     let k = key.clone();
     let h = hash.clone();
     let n = name.clone();
-    let (mode,incoming,saved,who,ru,ro,worker)=recv(executor.write(move|db|{
-        let (i,ro)=actor(db,&c,write)?;
-        if i.read_only {
+    let (mode,incoming,saved,who,ru,writing_assignment,worker)=recv(executor.write(move|db|{
+        let (i,writing_assignment)=actor(db,&c,write)?;
+        if i.read_only && write {
             return Err(CoreError::Refused("read_only_outside_command_refused"));
         }
         // Assignment scope grants project-relative targets only. No mode or
         // outside consent can widen it for a managed Codex channel.
-        if scoped {
-            return Err(CoreError::Refused(if write {
-                "write_outside_assignment_scope"
-            } else {
-                "managed_codex_host_command_refused"
-            }));
+        if scoped && write {
+            return Err(CoreError::Refused("write_outside_assignment_scope"));
         }
         let who=i.profile.clone().unwrap_or_else(||i.role.clone());
         let worker = i.role == "worker" && i.assignment.is_some();
@@ -300,10 +293,10 @@ async fn execute_as(
             if saved["wait_supported"] == true && saved["settled"] == true {
                 let reply = saved.get("reply").filter(|reply| reply.is_object()).cloned()
                     .unwrap_or_else(|| crate::native_sources::reply(saved));
-                return Ok((mode,None,Some(reply),who,false,ro,worker));
+                return Ok((mode,None,Some(reply),who,false,writing_assignment,worker));
             }
             if saved["complete"]!=true {return Err(CoreError::Refused("outside_outcome_unknown"));}
-            return Ok((mode,None,Some(saved["reply"].clone()),who,false,ro,worker));
+            return Ok((mode,None,Some(saved["reply"].clone()),who,false,writing_assignment,worker));
         }
         let sessions=db.prepare("SELECT session_id FROM acp_host_sessions WHERE task_id=? AND json_extract(client_info,'$.name')='cortex-rust-acp'")?
             .query_map([&i.task],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
@@ -312,7 +305,7 @@ async fn execute_as(
             (&i.task,&k,&c.channel_id,&n,&h,json!({"complete":false,"mode":mode}).to_string()))?;
         lifecycle::event_tx(db,&i.task,"NATIVE_OUTSIDE_REQUESTED",json!({"channel_id":c.channel_id,"operation":n,"request_key":k,"mode":mode}))?;
         let ru = lifecycle::domain::task_language_tx(db, &i.task)? == "ru";
-        Ok((mode,sessions.into_iter().next(),None,who,ru,ro,worker))
+        Ok((mode,sessions.into_iter().next(),None,who,ru,writing_assignment,worker))
     })?).await?;
     if let Some(saved) = saved {
         return Ok(saved);
@@ -370,8 +363,6 @@ async fn execute_as(
             || crate::native_store_policy::in_home_store(&std::env::vars_os().collect(), &path));
     let (approved, decider) = if sealed_write {
         (false, "runtime".to_owned())
-    } else if ro {
-        (true, "read_only_sandbox".to_owned())
     } else if mode == "auto" {
         // Auto approves every outside effect itself: deletions and administrative
         // commands included.
@@ -437,7 +428,7 @@ async fn execute_as(
             let pending_reroute = rerouted.clone();
             let mut job = tokio::spawn(monitor_outside_command(
                 executor.clone(), credential.clone(), running, path, args.clone(), mode.clone(),
-                rerouted, ro, administrative && approved, Some(waiting),
+                rerouted, writing_assignment, Some(waiting),
             ));
             // Preparation and permission time never count as elapsed payload time.
             // The published reference means the exact child already launched.
@@ -463,7 +454,7 @@ async fn execute_as(
         } else {
             monitor_outside_command(
                 executor.clone(), credential.clone(), running, path, args.clone(), mode.clone(),
-                rerouted, ro, administrative && approved, None,
+                rerouted, writing_assignment, None,
             ).await
         }
     }

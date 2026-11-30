@@ -131,10 +131,10 @@ fn hint(code: &str) -> &'static str {
         "required_report_page_too_large" => "Retry read_report with a smaller limit to receive the required page inline.",
         "owner_file_lease_held" => "The owner is editing this file in Code. Leave it unchanged and report the conflict. Read it again after the lease is released before making a new request.",
         "worktree_command_cwd_refused" => "Omit cwd to use the task checkout, or choose an existing directory inside that checkout. Main and sibling checkouts are not command working directories for this task.",
-        "worktree_host_effect_unavailable" => "Privilege escalation and outside_write are unavailable for this checkout; writes stay in the task checkout. Read host paths with outside_command or read the main checkout from command_run.",
+        "worktree_host_effect_unavailable" => "For a host operation, request outside_command with the exact argv and cwd. Auto authorizes the command directly. Development and Guarded ask the owner before it runs.",
         "worktree_binding_invalid" | "worktree_unavailable" | "worktree_closed" => "The task's bound checkout is unavailable. Do not substitute the main folder. The owner must recover the bound checkout or start a new task.",
         "worktree_receipt_binding_mismatch" => "This receipt does not describe the task's bound checkout. Use only observations from the current checkout and owner epoch.",
-        "managed_codex_host_command_refused" => "Managed Codex cannot run on the host or request privilege escalation. Use project tools or a scratch-only command.",
+        "managed_codex_host_command_refused" => "Use outside_command for a host operation from this channel. Provide the exact argv and cwd. Development and Guarded ask the owner, and Auto authorizes eligible commands directly.",
         "scoped_command_cwd_refused" => "Use the current checkout or a directory in it. The command runs read-only at the real checkout, with a private scratch directory in TMPDIR.",
         "invalid_arguments" => "The arguments do not match this tool's advertised inputSchema. Read its live schema with tools_discover and send only its exact properties.",
         "request_key_conflict" | "payload_conflict" => "This request_key already identifies a different action on this channel. Use a fresh request_key for a different payload, or repeat the identical call to read its retained result.",
@@ -226,7 +226,7 @@ fn hint(code: &str) -> &'static str {
         "cortex_live_store" => "Cortex refused access to a protected store file. Changes outside the runtime can corrupt the database or its sidecars. Leave the file unchanged.",
         "protected_path_not_confirmed" => "This path is Cortex private state, a Git control file or a credential file: the owner did not allow this access, or no one could answer the card. Nothing changed. Do not repeat it; report it as not done with this blocker.",
         "rule_file_protected" => "The owner denied writes to this path (`deny-write:`). Leave it unchanged; the owner lifts the denial with `allow-write: <path>`.",
-        "outside_action_not_confirmed" => "The user did not allow this to run outside the sandbox, or no one could answer the permission card. Nothing ran. Do not repeat it; report the check as not run with this blocker.",
+        "outside_action_not_confirmed" => "The host action did not run. The owner declined, the decision was withdrawn, or no client could answer. Respect that decision and continue with other authorized work.",
         "native_verification_sandbox_unavailable" =>"The verification sandbox could not run the probe; this does not show that the program is missing.",
         "skill_link_name_invalid" => "Use the exact skill directory name under .agents/skills: 1-64 lowercase letters, digits and single hyphens.",
         "skill_source_missing" => "Write .agents/skills/<name>/SKILL.md as a regular file in a real directory first.",
@@ -374,4 +374,5 @@ mod tests {
         assert!(hint.contains("original receipt confirms it never launched"));
         assert!(!hint.contains("Correct the call"));
     }
+
 }

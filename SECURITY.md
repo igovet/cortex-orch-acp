@@ -3175,9 +3175,11 @@ a `.cortex` or `.cortex-dev` directory (`live_store_file` in
 locks on those files and commits every state transition through the database and
 its WAL, so a write from another process can corrupt the running store or drop
 its locks, and no owner answer can make such a write safe. Reads of them follow
-the private-state row. Read-only channels cannot write, delete or execute through
-native engine tools in any mode. Native reads and web fetches still follow the
-applicable access-mode rules.
+the private-state row. Read-only channels cannot write, delete or use ordinary
+native execute tools in any mode. The explicit `outside_command` route can run one host command with the current
+user’s read and write permissions, including for a coordinator. Guarded and
+Development require owner approval of that exact call. Native reads and web
+fetches still follow the applicable access-mode rules.
 Workspace Auto host commands can use a fresh private directory per invocation through `CORTEX_COMMAND_TMPDIR`. The runtime cleans that directory after the command. A shared `/var/tmp` path, even with a shell PID in its name, does not establish file ownership for an explicit deletion.
 
 The Workspace session prompt derives host-command guidance from the served channel catalogue. A linked checkout selects the working directory. The runtime evaluates access on each call.
@@ -3651,12 +3653,13 @@ request deletion consent. Refused, absent or malformed approval starts no proces
 This lexical classifier
 is not a semantic firewall: interpreters, scripts and daemon operations can hide
 effects. `project_delete` asks for consent outside Auto; private store paths are
-refused even in Auto. Both `outside_command` and `outside_write` are available to eligible writing
-workers in the main checkout in all three modes. Guarded and Development ask
-the owner for the specific action; Auto decides eligible requests automatically.
-A missing or refused required approval blocks the effect. `outside_write`
-requires a writing worker in the main checkout. Auto's unscoped host-command
-route is not limited to those workers.
+refused even in Auto. `outside_command` is available for an explicit host
+operation in every mode and working directory. Guarded and Development show the
+exact action to the owner and run it only after approval; Auto decides eligible
+requests automatically. A missing or refused required approval blocks the
+effect. `outside_write` requires a writing worker in the main checkout and its
+declared scope. Auto's unscoped host-command route is not limited to those
+workers.
 
 The outside-effect decision classifies private, credential and control-plane
 targets; eligible requests follow the mode's decision, with the live-store

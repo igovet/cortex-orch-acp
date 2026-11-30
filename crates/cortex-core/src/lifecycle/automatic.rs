@@ -1541,11 +1541,17 @@ fn interruption_question(details: &Value) -> bool {
 }
 
 fn question_attempt(db: &Connection, task: &str, key: &str) -> CoreResult<i64> {
+    let prefix = format!("runtime:loop:{key}:");
     Ok(db.query_row(
-        "SELECT count(*)+1 FROM runtime_events WHERE task_id=?1 AND type='LOOP_BROKEN'
-           AND json_extract(payload_json,'$.key')=?2 AND json_extract(payload_json,'$.action')='ask_owner'
-           AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type='TASK_REOPENED'),0)",
-        (task, key),
+        "SELECT max(
+             (SELECT count(*)+1 FROM runtime_events WHERE task_id=?1 AND type='LOOP_BROKEN'
+                AND json_extract(payload_json,'$.key')=?2 AND json_extract(payload_json,'$.action')='ask_owner'
+                AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type='TASK_REOPENED'),0)),
+             (SELECT coalesce(max(CAST(substr(dedup_key, length(?3)+1) AS INTEGER)),0)+1
+                FROM pending_questions
+                WHERE task_id=?1 AND substr(dedup_key,1,length(?3))=?3
+                  AND substr(dedup_key,length(?3)+1) GLOB '[0-9]*'))",
+        (task, key, &prefix),
         |r| r.get(0),
     )?)
 }
@@ -1747,13 +1753,32 @@ pub(crate) fn runtime_question_tx(
     let (option_ids, options) = question_options(retry_only, ru);
     let stored = recommended_question_options(retry_only, options);
     let question = format!("pq_{}", uuid::Uuid::new_v4().simple());
+    // A runtime transition can be retried after the question transaction has
+    // already committed. Reuse that still-open durable question instead of
+    // attempting the same unique (task, dedup_key) insert again. A later owner
+    // authorization gets a new attempt and therefore a new durable key.
+    let dedup_key = format!("runtime:loop:{}:{attempt}", history.key);
+    let existing_open: Option<String> = db
+        .query_row(
+            "SELECT id FROM pending_questions WHERE task_id=? AND dedup_key=? AND status='open'",
+            (task, &dedup_key),
+            |r| r.get(0),
+        )
+        .optional()?;
+    if existing_open.is_some() {
+        // The insert may have committed just before a retry observed a later
+        // transition error. Reconcile the task projection before returning so
+        // an old open card never masquerades as a Planning task.
+        domain::state_tx(db, task, TaskState::WaitingUser, Some(reason))?;
+        return Ok(TaskState::WaitingUser);
+    }
     db.execute(
         "INSERT INTO pending_questions(id,task_id,dedup_key,text,options_json,status,created_at)
          VALUES (?,?,?,?,?,'open',?)",
         (
             &question,
             task,
-            format!("runtime:loop:{}:{attempt}", history.key),
+            &dedup_key,
             &text,
             json!(stored).to_string(),
             crate::now(),
@@ -2297,6 +2322,23 @@ pub fn idle_continuations(db: &Connection, task: &str) -> CoreResult<i64> {
 #[cfg(test)]
 mod owner_reason_tests {
     use super::*;
+
+    #[test]
+    fn question_attempt_uses_literal_max_suffix_after_gaps() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY, task_id TEXT, type TEXT, payload_json TEXT);
+             CREATE TABLE pending_questions(task_id TEXT, dedup_key TEXT);",
+        )
+        .unwrap();
+        let key = "a_%literal";
+        db.execute(
+            "INSERT INTO pending_questions(task_id,dedup_key) VALUES (?,?), (?,?)",
+            ("task", format!("runtime:loop:{key}:2"), "task", format!("runtime:loop:{key}:5")),
+        )
+        .unwrap();
+        assert_eq!(question_attempt(&db, "task", key).unwrap(), 6);
+    }
 
     #[test]
     fn planning_retry_keeps_attached_direction_and_delay() {

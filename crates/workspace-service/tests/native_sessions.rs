@@ -3387,9 +3387,117 @@ async fn desktop_permission_decisions() {
     drop(s);
     close(h).await;
 }
-/// An "ask the owner" decision is a real, answerable card: it names the role,
-/// operation, path and reason, offers only Allow once / Deny, keeps the engine's
-/// request pending until the owner answers, and records the owner as decider.
+/// Exercise an explicit host command through a dispatched channel in each task mode.
+async fn host_access_requires_owner_only_when_mode_requires_it() {
+    use cortex_engine::{engine::PermissionDecision, FutureResult};
+    struct Owner {
+        cards: tokio::sync::mpsc::Sender<Value>,
+        answers: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<String>>,
+    }
+    impl workspace_service::native_sessions::ClientPermissions for Owner {
+        fn decide<'a>(&'a self, _: &'a str, request: &'a Value) -> FutureResult<'a, PermissionDecision> {
+            Box::pin(async move {
+                let _ = self.cards.send(request.clone()).await;
+                Ok(match self.answers.lock().await.recv().await {
+                    Some(option) => PermissionDecision::Selected(option),
+                    None => PermissionDecision::Cancelled,
+                })
+            })
+        }
+    }
+    // The dispatcher may request host access from an ordinary checkout or a
+    // read-oriented coordinator channel. Each operation is authorised separately.
+    for (mode, coordinator) in [
+        ("auto", false), ("development", false), ("guarded", false),
+        ("auto", true), ("development", true), ("guarded", true),
+    ] {
+        let project = Project::new();
+        let outside = Project::new();
+        let readable = outside.0.join("owner-readable-0600.txt");
+        std::fs::write(&readable, "host-secret-fixture").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&readable, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let host = project.host().await;
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        let (card_sender, mut cards) = tokio::sync::mpsc::channel(4);
+        host.bind_permissions(std::sync::Arc::new(Owner {
+            cards: card_sender,
+            answers: tokio::sync::Mutex::new(receiver),
+        }));
+        let owner = host.create("t".into(), "Host access".into(), "owner".into()).await.unwrap();
+        let store = project.store();
+        let root = project.0.to_str().unwrap().to_owned();
+        store.write(|db| {
+            if !coordinator {
+                db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'", [])?;
+                db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'n','worker-backend-dev','Work','[]','[\"src\"]','execution','running','a',NULL)", [])?;
+            }
+            db.execute("INSERT INTO acp_host_sessions VALUES ('host',?,'t','{\"name\":\"cortex-rust-acp\"}','{}','[]','2026-11-17T00:00:00Z',NULL)", [&root])?;
+            cortex_core::access::switch_tx(db, "t", mode, "fixture", "acp_set_mode")
+        }).unwrap();
+        let mut route = project.route();
+        route.launch.engine = EngineKind::Codex;
+        let role = if coordinator {
+            SessionRole::Coordinator
+        } else {
+            SessionRole::Worker { assignment: "a".into() }
+        };
+        let driver = host.dispatch("t".into(), owner, role, route).await.unwrap();
+        let outside_path = outside.0.to_str().unwrap();
+        let count = outside.0.join("command-count");
+        for (key, argv, allow) in [
+            ("read-host", vec!["/bin/cat", readable.to_str().unwrap()], true),
+            ("deny-write", vec!["/bin/sh", "-c", "printf x >> command-count"], false),
+            ("allow-write", vec!["/bin/sh", "-c", "printf x >> command-count"], true),
+        ] {
+            if mode == "auto" && !allow { continue; }
+            let request = call("outside_command", json!({"argv":argv,"cwd":outside_path,"request_key":key}));
+            // Start the actual prompt and service the card concurrently. A test
+            // that answers before the card appears cannot establish this boundary.
+            let decide = async {
+                if mode != "auto" {
+                    let card = tokio::time::timeout(Duration::from_secs(8), cards.recv())
+                        .await.expect("host permission card missing").unwrap();
+                    assert_eq!(card["toolCall"]["rawInput"]["argv"], json!(argv));
+                    assert_eq!(card["toolCall"]["rawInput"]["cwd"], outside_path);
+                    assert!(!count.exists(), "{mode}: command ran before the owner answered");
+                    let kind = if allow { "allow_once" } else { "reject_once" };
+                    let option = card["options"].as_array().unwrap().iter()
+                        .find(|option| option["kind"] == kind).expect("missing one-shot decision");
+                    sender.send(option["optionId"].as_str().unwrap().to_owned()).await.unwrap();
+                }
+            };
+            let (turn, ()) = tokio::join!(driver.prompt(&request), decide);
+            assert_eq!(turn.unwrap().stop_reason, "end_turn");
+            let receipt: Value = store.read(|db| {
+                let raw: String = db.query_row(
+                    "SELECT result_json FROM runtime_requests WHERE task_id='t' AND request_key=?",
+                    [key], |r| r.get(0),
+                )?;
+                Ok(serde_json::from_str(&raw)?)
+            }).unwrap();
+            assert_eq!(receipt["complete"], true, "{mode}/{key}: {receipt}");
+            if key == "read-host" {
+                assert_eq!(receipt["reply"]["structuredContent"]["output"], "host-secret-fixture", "{mode}/{key}: {receipt}");
+            } else if allow {
+                assert_eq!(std::fs::read_to_string(&count).unwrap(), "x");
+                let replay = tokio::time::timeout(Duration::from_secs(8), driver.prompt(&request))
+                    .await.expect("replay asked the owner again").unwrap();
+                assert_eq!(replay.stop_reason, "end_turn");
+                assert_eq!(std::fs::read_to_string(&count).unwrap(), "x");
+            } else {
+                assert!(!count.exists(), "{mode}: denied command was executed");
+            }
+            assert!(cards.try_recv().is_err(), "{mode}: unexpected card after settlement");
+        }
+        println!("host access: {mode} {} passed", if coordinator { "coordinator" } else { "worker" });
+        driver.shutdown().await.unwrap();
+        drop(store);
+        close(host).await;
+    }
+}
+
+/// An owner card keeps the request pending and records the selected one-shot decision.
 async fn owner_cards_stay_pending_and_record_the_owner() {
     use cortex_engine::{engine::PermissionDecision, FutureResult};
     struct Owner {
@@ -9470,6 +9578,16 @@ fn main() {
     )
     .then(command_acceptance::Inputs::new);
     tokio::runtime::Runtime::new().unwrap().block_on(async {
+        if mode == "host-access" {
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                host_access_requires_owner_only_when_mode_requires_it(),
+            )
+            .await
+            .expect("host access scenario exceeded deadline");
+            println!("host access: consent and single-execution receipts passed");
+            return;
+        }
         if mode == "timing" {
             tokio::time::timeout(Duration::from_secs(30), timing_records_native_launch_and_dispatched_planning_turn())
                 .await.expect("native timing scenario exceeded deadline");
@@ -9795,6 +9913,7 @@ fn main() {
             run_group!("project-basics", {
             run_case!(channel_source_project_and_commands(), 90);
             run_case!(attachments_reach_the_engine_as_readable_blocks());
+            run_case!(host_access_requires_owner_only_when_mode_requires_it());
             run_case!(claude_permission_requests_follow_runtime_policy());
             run_case!(owner_cards_stay_pending_and_record_the_owner());
             run_case!(desktop_permission_decisions());
