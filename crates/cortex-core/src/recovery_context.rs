@@ -478,7 +478,7 @@ fn environment(db: &Connection, task: &str) -> CoreResult<Value> {
     let facts: Value = serde_json::from_str(&raw)?;
     Ok(json!({"recorded":true,"event_id":id,"recorded_at":at,
         "facts":clipped_value(&facts, ENVIRONMENT_BUDGET),
-        "note":"host facts observed at task start (exit codes only, no credentials); plan around missing items instead of stopping: a sudo password comes from the owner's password prompt, a missing login is reported to the owner as a fact"}))
+        "note":"Host facts were observed at task start. The sudo probe checks only sudo -n true. For passwordless installation use the authorized package installer. For other authorized operations that allow a password, run the actual command with ordinary sudo through outside_command and keep SUDO_ASKPASS. Workspace shows a password field while sudo waits. A failed sudo -n probe cannot open that field. Report missing logins to the owner."}))
 }
 pub fn snapshot(db: &Connection, task: &str) -> CoreResult<Value> {
     snapshot_for(db, task, None)

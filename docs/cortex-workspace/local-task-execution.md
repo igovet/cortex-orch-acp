@@ -7,6 +7,8 @@ See the [protocol](protocol.md#local-desktop-slice-built) for the current local 
 For update, native/API-key connection, voice-settings and command-control behavior,
 see [desktop maintenance and controls](maintenance-and-controls.md).
 
+The pinned Workers panel shows each plan revision and its completion count once. Each step shows its status and role above the objective. Long objectives open in place with **Show full objective**.
+
 ## Registered linked Git worktrees
 
 You can register and activate an existing linked Git worktree as a Workspace
@@ -64,6 +66,12 @@ an unmatched decision card. See the [native ordering contract](../project/native
 for ordering limits on older records and peers.
 
 Sent attachment chips tolerate the whitespace normalization used by runtime history.
+
+The current plan is pinned above the composer, outside the scrolling history.
+Before a worker appears, open **Plan**. Once workers appear, open
+**All workers** to see the same plan alongside the worker list. Long plans
+scroll inside the popup without moving the conversation. On phones, the task
+controls follow the title directly when there is no status to show.
 
 ## Python-independent native service startup
 
@@ -981,7 +989,8 @@ command, edit or read shows only on that worker's page. What needs the owner sta
 in the Conversation whatever session it came from: questions, open or answered,
 are read from the task's decisions (`decisions.page`, by the runtime task), not
 from any session stream, and a worker's question carries `askedBy` (the worker
-role recorded for its assignment) and reads "Asked by <role>". The result and
+role recorded for its assignment) and reads "Asked by <Role name>" (`code-reviewer`
+reads "Asked by Code reviewer"). The result and
 review entries come from the task's results, and the coordinator's own tool calls
 that start, wait for or stop a worker stay coordinator rows.
 A command run through the broker (`command_run` or the approved `outside_command` route) is
@@ -1254,6 +1263,8 @@ never repeated automatically and is never handed to an agent; its card offers on
 for a stopped run, **I checked it, continue**. A normally completed Automatic task reaches Done without
 any owner action.
 
+For **Allow Automatic to finish…**, the named branch must be checked out in the project folder and match any saved task or sprint target. If neither target was saved, Workspace names the branch checked out in the project folder, even when it is not the repository default. If there is no matching branch, **Choose a target branch** opens the sprint so you can pick a target and check it out before allowing finish.
+
 **Unknown effects on a held task.** Before any hold is saved, the service checks the task's dispatched
 actions whose outcome is still unknown (the same receipts that refuse an agent repair, more attempts and
 an automatic close), for every hold code. While only commands are unsettled, the runtime acts next, as
@@ -1276,6 +1287,8 @@ When a tool needs permission, its decision in the conversation names the operati
 
 The sidebar keeps the task title visible during recovery. A short status appears beside the title, with the detailed reason available in the task.
 
+The current result card replaces the final coordinator reply in the conversation, including when the coordinator phrased the result differently. The recorded reply remains available when the card is held.
+
 **Close as is** lets you end a blocked review in the task itself. The confirmation shows reported outstanding checks. Closing preserves the result and pending files in the shared folder, marks unaccepted work **Not verified**, and creates no commit. The scheduler rechecks the saved pause and can start the next ready member. A policy-restricted check cannot be launched from the result card. An unrequested paid qualification recorded only as a skipped report observation stays visible after current runtime verification. It does not add an obligation to the verification plan or count as a successful check.
 
 **Continuations: the no-stop policy.** Every task, in any run mode, keeps working until it finishes: the runtime never pauses a task for you because of its own failures, and there are no attempt caps. When a process stop ends a task (a driver stop, a session that fails to start, a lost worker, a failed or unobserved check after its direct repairs, a blocking or stalled review, a degenerate model turn, an interrupted service), the runtime records a continuation with its reason and evidence and resumes planning without asking you, on the next rung of the strategy ladder ([no-stop policy](../features/task-lifecycle/index.md#no-stop-policy-and-the-strategy-ladder)):
@@ -1296,6 +1309,26 @@ A failed or not-run mandatory check is never waived. A repair plan that drops a 
 **Policy binding.** The continuation policy is a trusted runtime option. The scheduler binds it when it starts a task of an Automatic sprint. Commands, plans, model tool calls and wire fields cannot set, change or remove it, and the scheduler-only operations that finish and advance an Automatic queue are not reachable from ordinary requests.
 
 **Limits.** Fixture-based WebKitGTK checks cover the acceptance hold, its task link and the close dialog. Full live desktop qualification of Automatic remains outstanding. Real provider authentication, quota recovery and a native GUI run are not observed here. Builds that predate Hybrid do not understand the mode marker, and mixed-version or rollback use is not qualified. Keep the service and the interface at the same version.
+
+## Agent proposals for saved tasks
+
+A coordinator or execution worker in Workspace can propose a new draft or
+changes to a saved draft in the current registered project. A kept, started task also accepts a proposal to change its title.
+The task can be standalone or belong to an open sprint with created tasks.
+The permission card in the requesting conversation shows the project, task,
+version, optional sprint, and exact values to be saved. **Allow once** applies
+only that proposal, even in Auto mode; **Deny** leaves the target unchanged.
+If the target or its approval context changes while the card is open, the
+previous approval cannot be applied. After a restart, a pending request must
+be proposed and approved again; an old proposal cannot run twice.
+
+A draft edit keeps unmentioned values and sprint dependencies. An explicit attachment list replaces the saved list, and an empty list clears it. The approval card shows each file’s name, type, encoded size and digest. The approval binds the exact submitted data.
+An approved sprint addition uses the sprint checkout when set, goes to the end
+of its roster without dependencies, and may then be picked up by an already
+running queue. Adding to a completed queue leaves it paused. The proposal does
+not send Start, change other tasks, or act outside the requesting project.
+[Related report lookups](../features/markdown-reports/index.md#reports-from-related-workspace-items)
+remain informational and use their existing access rules.
 
 ## Editing saved tasks and closing sprints
 
@@ -1387,11 +1420,13 @@ A follow-up can correct a running or completed card. The new card depends on the
 
 Each declared output must have a current, accepted immutable worker report before producer review and verification. The runtime checks the independent review and verification proof again before completing the producer. A missing output returns the producer to its coordinator with the artifact name, version and evidence issue. Prior reports remain available for planning the repair. The queue starts a dependent when it confirms the repaired producer’s reviewed, verified output. An administrative close of an already verified producer preserves that exact output for downstream handoff. Closing without verification, force-finishing or returning the producer for rework requires fresh evidence before the output can be used.
 
-A recorded revision gets a mandatory independent review (a fresh read-only reviewer, `_sprint_revision_review_N`), which never binds the task's own review or completion and neither waits for nor blocks writers. Findings return the task to the coordinator for a new revision; after three reviewed revisions for one trigger the last one goes to the owner with its findings. While a revision waits for its review or the owner's decision, the drafts it changes are not started: the queue shows them with the reason `sprint_revision_pending` and records no hold, and independent drafts continue. An approved revision of an **Automatic** sprint applies after review when the runtime can proceed without an owner decision: every draft change, every new draft (appended to the roster, last in priority), the saved product record and `SPRINT_REVISION_APPLIED` (with digests of the graph before and after and the replaced titles, links and descriptions) commit together or not at all, after the versions and the whole graph are checked again. An owner-chosen title is kept. In a **Hybrid** or **Manual** sprint the owner sees the card **Sprint changes from task X** (Russian interface: «Изменения спринта от задачи X») on the Live sprint page and chooses **Apply** (`product.sprint` action `apply_revision {sprintId, revisionId, expectedGraphRevision}`) or **Reject** (`reject_revision {sprintId, revisionId}`); both are local desktop actions refused to paired devices. Proposed cancellations are only shown on that card, also in Automatic (after the other changes are applied the card offers **Dismiss**); the service never cancels a task for them. Before an owner decision the service checks the drafts and the graph again, and **Apply** also names the `graphRevision` the owner saw. A revision that cannot be applied any more is recorded as refused and the coordinator submits a new one. The staged product record carries the affected overlays and roster as they were before settlement. An exact receipt commits in SQLite with the draft versions, artifact input bindings, new cards and revision event. After interruption, readers use this receipt to select the old or committed graph. An interrupted retry reuses the same corrective card identities.
+A recorded revision gets a mandatory independent review (a fresh read-only reviewer, `_sprint_revision_review_N`), which never binds the task's own review or completion and neither waits for nor blocks writers. Findings return the task to the coordinator for a new revision; after three reviewed revisions for one trigger the last one goes to the owner with its findings. While a revision waits for its review or the owner's decision, the drafts it changes are not started: the queue shows them with the reason `sprint_revision_pending` and records no hold, and independent drafts continue. An approved revision of an **Automatic** sprint applies after review when the runtime can proceed without an owner decision: every draft change, every new draft (appended to the roster, last in priority), the saved product record and `SPRINT_REVISION_APPLIED` (with digests of the graph before and after and the replaced titles, links and descriptions) commit together or not at all, after the versions and the whole graph are checked again. An owner-chosen title is kept. In a **Hybrid** or **Manual** sprint the owner sees the card **Sprint changes from task X** (English in every reply language, like all Workspace chrome) on the Live sprint page and chooses **Apply** (`product.sprint` action `apply_revision {sprintId, revisionId, expectedGraphRevision}`) or **Reject** (`reject_revision {sprintId, revisionId}`); both are local desktop actions refused to paired devices. Proposed cancellations are only shown on that card, also in Automatic (after the other changes are applied the card offers **Dismiss**); the service never cancels a task for them. Before an owner decision the service checks the drafts and the graph again, and **Apply** also names the `graphRevision` the owner saw. A revision that cannot be applied any more is recorded as refused and the coordinator submits a new one. The staged product record carries the affected overlays and roster as they were before settlement. An exact receipt commits in SQLite with the draft versions, artifact input bindings, new cards and revision event. After interruption, readers use this receipt to select the old or committed graph. An interrupted retry reuses the same corrective card identities.
 
 To request a change from the sprint Summary, open **Request a sprint revision**, choose the affected running task and send the change in its conversation. The shortcut appears in an open sprint while it has both a live working member and an unstarted draft.
 
-The trigger task's conversation shows one runtime line in the task's language when the check resolves: "Проверены оставшиеся задачи спринта: без изменений", "…: изменено N, добавлено M" or that the changes wait for the owner (English: "Checked the sprint's remaining tasks: no changes" and so on). A changed task's Details on Live sprint say "changed by task X" (Russian «изменено задачей X»), held drafts show "Waits for a sprint revision" in the order, and the sprint Summary lists the revision history. The live read (`live_graph`) carries the newest 20 revisions as `revisions` (`revisionId`, proposing `taskId`, `status`, `applied`, `reason`, `changes`, `held`, `updated`, `added`, `previous`, `findings`, `startedAffected`). Previous titles, links and descriptions are kept in the revision record; there is no separate draft-version table. Nothing here writes the approved plan, its history or `materializedVersion`, lifts Pause or deletes anything.
+The trigger task's conversation shows one runtime line in the task's language when the check resolves: "Проверены оставшиеся задачи спринта: без изменений", "…: изменено N, добавлено M" or that the changes wait for the owner (English: "Checked the sprint's remaining tasks: no changes" and so on). A changed task's Details on Live sprint say "changed by task X" (Workspace chrome, always English), held drafts show "Waits for a sprint revision" in the order, and the sprint Summary lists the revision history. The live read (`live_graph`) carries the newest 20 revisions as `revisions` (`revisionId`, proposing `taskId`, `status`, `applied`, `reason`, `changes`, `held`, `updated`, `added`, `previous`, `findings`, `startedAffected`). Previous titles, links and descriptions are kept in the revision record; there is no separate draft-version table. Nothing here writes the approved plan, its history or `materializedVersion`, lifts Pause or deletes anything.
+
+If a draft edit or a later revision changes a draft version named in an unapplied owner proposal, the whole older proposal can no longer be applied. Live sprint shows it as **Could not be applied** in history and stops holding its drafts. Otherwise eligible tasks can start on the next queue check. Valid owner decisions (including cancellation decisions still pending after application), dependencies and an owner-paused queue are unchanged.
 
 ## Choices and checkout
 
@@ -1476,14 +1511,29 @@ not the Push dialog's remote field. When a remote exists, Pull is disabled with 
 remote state. Local-only repositories omit Fetch, Pull, Push, PR creation and push-status wording rather than showing dead network controls. Local commits, review, squash merge and confirmed
 closure still work.
 
+### Git authentication
+
+Fetch, Pull and Push use the Git configuration and credential helpers available
+to the Workspace service’s user, including an existing `gh auth git-credential`
+helper if configured. Workspace does not configure helpers, log in for you or
+copy credentials. An SSH remote can use the service’s inherited SSH agent socket
+or a standard same-user socket in the session runtime directory. Workspace skips abandoned sockets that refuse a connection before starting Git; it does not retry the Git operation. Git still uses
+your SSH configuration, including known hosts and any configured connection
+sharing. Terminal prompts are disabled.
+
+A systemd user service does not inherit variables you set only in a terminal.
+If authentication still fails, check the remote’s read/write access in the
+terminal, and make the configured helper or SSH agent available to your desktop
+session. A locked keyring or a key not loaded in the session agent may still
+need your action. A Pull that works does not establish permission to Push.
+
 ## Questions about results
 
-When Conversation shows an eligible current result, its text question uses a
-read-only answer path. The question and answer appear in Conversation and stay
-bound to the task and the result’s version and digest. Asking leaves the
-implementation, acceptance and execution state unchanged. To resume work,
-choose **Request changes…**. Attached files stay in the draft until they
-accompany an explicit request for changes.
+During review, send text and attachments in the ordinary task composer to continue
+work with the coordinator. A change to the worktree can block acceptance while
+follow-up instructions remain available. For a read-only answer, choose
+**Ask about result…** on an eligible result card. The question and answer
+appear in Conversation and stay bound to the task, result version and digest.
 
 ## Result links
 
@@ -2138,7 +2188,7 @@ reads a sprint job with `sprintId`. When the job ends the app rereads the projec
 
 ## Short model texts
 
-Task titles and Commit, squash and Push drafts use one short text mechanism
+Task and sprint titles and Commit, squash and Push drafts use one short text mechanism
 (`crates/workspace-service/src/machine/short_text.rs`; route choice in
 `crates/workspace-service/src/native_routes/short_text.rs`). Commit and squash
 return an English subject and detailed body from a file list and up to 12,000
@@ -2155,16 +2205,15 @@ The confirmed summary is saved whole: the Push dialog shows the limit, names
 an over-limit byte count and disables Push, and the service refuses a longer
 summary with `push_summary_too_long` before running Git, never shortening it.
 
-- Route: among the routes the owner allows for automatic choice (enabled, not
-  denied, listed in `auto`, placed in a tier) on Claude or Codex native
-  connections, each connection offers its cheapest model by tier placement
-  (`light`, then `standard`, `deep`, `flagship`; equal tiers by model id). The
-  connection is the one whose plan limit is least used, read the same way route
-  ranking reads it: the highest used percentage of its live windows. Connections
-  with a reading below 95 % come first, lowest first; then connections without a
-  reading (unknown, never zero); then those at or above 95 %. Equal keys keep the
-  fixed order Claude, then Codex, then connection id. With the shipped tiers the
-  Claude choice is `haiku` and the Codex choice is the `light` Codex model.
+- Route: machine-wide [Auxiliary models](../configuration.md#auxiliary-models)
+  settings choose the native engine, model and effort separately for each job.
+  Automatic prefers an eligible light Codex Luna route (`gpt-6-luna`), otherwise
+  another eligible light route, at its lowest advertised effort. It never
+  chooses a heavier tier. A disabled, denied, no-longer-observed or unsupported
+  saved route does not run. When a route or answer is unavailable, titles and
+  drafts retain their existing local fallback. Worker-question translation uses
+  its own auxiliary choice and keeps the existing refusal if a translation
+  cannot be produced and validated; it never substitutes the coordinator route.
 - Execution: one minimal ACP engine session on that route
   (`crates/workspace-service/src/short_text_engine.rs`). It is launched with the
   route's ordinary engine-session launch, so it carries the same hardening as
@@ -2176,8 +2225,8 @@ summary with `push_summary_too_long` before running Git, never shortening it.
   Server starts, and trusts only the session's own folder, without writing the
   owner's `config.toml`. A Codex connection without that launcher is not used
   for short texts. The session runs in an empty private scratch directory that is removed
-  afterwards, is given no ACP MCP servers, and is set to the chosen model, `low`
-  effort when the catalogue offers it, and the engine's read-only mode
+  afterwards, is given no ACP MCP servers, and is set to the chosen model and
+  advertised effort (or the engine default when no effort is advertised), and the engine's read-only mode
   (`read-only` for Codex, `plan` for Claude; an engine offering neither is not
   used). It receives one text prompt. Every permission request is answered with
   the reject option (or cancelled when none is offered), and a permission
@@ -2235,6 +2284,16 @@ adds a hidden content block, flag or instruction.
   prompt, not at its start, so an engine would not run `/name` typed there as a
   command.
 
+## Editing a description or message
+
+The focused composer draws text, the caret and selection in the same native
+text field; Markdown formatting is shown when the draft loses focus. Use
+Ctrl+Z to undo and Ctrl+Shift+Z or Ctrl+Y to redo on the desktop. Typing three
+backticks on a new line inserts the closing fence and places the caret on a
+blank line between them. Enter writes a newline inside the fence and on its
+closing line. Move to the end of the closing fence and press Enter to continue
+outside the block. The Send button remains available.
+
 ## Attachments
 
 Every form where the owner writes a message or creates work accepts a file picker,
@@ -2245,8 +2304,8 @@ changes, diff comments and conflict-resolution guidance. A message to one worker
 names, branches, searches and commit messages take no attachments. Files appear as
 removable chips with their name and, for images, a small thumbnail. A queued
 message is the exception: its row in the queue shows no chips. The message keeps
-its files; Edit returns them to the composer as chips, and once sent they open
-from the conversation. A rejected file
+its files; Edit returns them to the composer as openable chips. Once sent they
+can also be opened from the conversation. A rejected file
 (too large, too many, unreadable, an unusable name or type, or a machine without
 attachments) shows its reason beside the form until the next successful action;
 no part of that selection is silently sent.
@@ -2255,9 +2314,13 @@ Saved files stay available where they were sent. A task page reads its creation
 files on demand, sprint descriptions and planning conversations show theirs, and a
 sent conversation message keeps a reference to its files in the service's private
 product state. A chip is drawn from the reference alone (name, type, size); its bytes
-are read when the owner opens it. A chip that can be opened opens a preview of an image or, for any
-file, offers **Save a copy** through the system's save dialog; the owner picks the
-destination. A chip with only a name cannot be opened: worker-guidance records carry
+are read when the owner opens it. Click an available chip in a composer, edit
+form, or conversation to open the full-screen viewer. An image starts fitted
+to the viewport, without enlargement or distortion. Use the wheel or zoom
+buttons to zoom, drag or use the arrow keys to pan, and press Esc or the corner
+X to close and return to the chip. An edit stays open underneath. **Save a copy**
+is available where the client offers the system's save dialog; the owner picks
+the destination. A chip with only a name cannot be opened: worker-guidance records carry
 names, and an older recorded copy may have kept only the name. A file whose saved
 body is gone says so when opened. Answers to questions (single, batch and
 sprint planning) keep their files with the delivered answer, and the answered card

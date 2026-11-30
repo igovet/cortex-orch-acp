@@ -4,6 +4,37 @@
 
 This reference describes configuration the current ACP runtime actually reads. The source of truth is the loaders named in each section. Private files are local operator state; do not commit credentials or real connection registries.
 
+## Auxiliary models
+
+In Workspace, open **Settings → Orchestration → Auxiliary models** to choose a
+native engine (Claude or Codex), its model and the advertised effort for each
+job: task titles, sprint titles, commit messages (including checkout-level
+commits), squash messages, Push summaries, and translation of worker questions
+for Russian-language tasks. No model generates a separate PR draft: it reuses
+a matching confirmed Push summary or a local template. Interactive side chat
+and questions about a result keep their own routing; local voice transcription
+is configured separately.
+
+**Automatic** is the default for every job. It prefers an eligible light
+`codex-acp` route for `gpt-6-luna`. Otherwise it considers only light models
+allowed for automatic use, choosing the lowest advertised effort first and
+using observed plan usage and stable route identifiers to break ties. If a
+model advertises no effort control, it runs at the engine's default. No
+eligible light route means no generation, not a promotion to a heavier model.
+
+Explicit choices are checked when saved and again when used. Only enabled,
+non-denied models with a tier and a qualified native catalogue route are
+offered; project routing can further restrict what will run. If a saved
+choice is no longer available, Cortex does not substitute another model. Use
+Automatic or choose another route to restore generation.
+
+The private JSON object stores only overrides, by key: `title`,
+`sprint_title`, `commit`, `squash`, `push`, and `question_translation`.
+Each override has `engine`, `model`, and `effort` (null only for routes with
+no effort control). Removing a key restores Automatic for that job. Applying,
+resetting, or switching a routing preset or profile does not replace these
+settings.
+
 ## Where configuration lives
 
 The paths below are the default/release layout. For a Rust Paseo launch, build
@@ -24,6 +55,7 @@ release path. Existing configuration is not copied or migrated across channels.
 |---|---|---|
 | Connection registry | `$XDG_CONFIG_HOME/cortex/connections.json` or `~/.config/cortex/connections.json` | User-wide. Managed by `scripts/cortex-paseo-tools.sh` setup commands (`add-connection`, `add-opencode-connection`, `install-engine`), by Settings > Connections (native-account connections only) and by the startup sync for an engine that has no connection; it has no project override. |
 | Connection secrets | `$XDG_CONFIG_HOME/cortex/secrets/<connection-id>` | User-wide private files, written by setup. Native-account credentials can instead be referenced from the existing user engine directory. |
+| Auxiliary models | `$XDG_CONFIG_HOME/cortex/auxiliary-models.json` | Machine-wide native engine, model and effort by job; separate from presets and profiles. |
 | User defaults and policy ceiling | `$XDG_CONFIG_HOME/cortex/defaults.json` | User-wide base configuration. |
 | Routing rules | `<project>/.cortex/routing.json`, then `$CORTEX_ROUTING`, then `$XDG_CONFIG_HOME/cortex/routing.json` (or `~/.config/cortex/routing.json`) | First existing file wins; files are not merged. The bundled default preset is written only when the file is absent: by setup, at each agent start and by Settings' Apply action. Existing owner files are never overwritten. See [Default preset](#default-preset). |
 | User routing profiles | `$XDG_CONFIG_HOME/cortex/routing-profiles.json` | Saved owner settings: routing, defaults/ceiling, MCP usage policy and connection limits. Activation materializes these user files; project settings are not captured. |
@@ -819,7 +851,7 @@ Accepted adapter versions: Codex exactly `1.12.0`, `1.13.0`, `2.0.1`, `2.1.1`, `
 
 ## Default preset
 
-`policy/model-settings-default.json` is the bundled preset. It supplies the starting `routing.json` (engines, enabled models, tiers, per-model policy and quota windows), `defaults.json` (coordinator default and language), and `mcp-servers.json` (disabled examples). A fresh install creates exactly one named profile, `default`, in `routing-profiles.json`, with `active: "default"` and an applied snapshot of all four user sections. Settings selects **Current profile: default** and shows **Applied** (`in_sync`). Cortex writes each file only when it is absent:
+`policy/model-settings-default.json` is the bundled preset. It supplies the starting `routing.json` (engines, enabled models, tiers, per-model policy and quota windows), `defaults.json` (coordinator default and Automatic reply language, stored as `null`), and `mcp-servers.json` (disabled examples). A fresh install creates exactly one named profile, `default`, in `routing-profiles.json`, with `active: "default"` and an applied snapshot of all four user sections. Settings selects **Current profile: default** and shows **Applied** (`in_sync`). Cortex writes each file only when it is absent:
 
 - `init-storage` seeds the preset files. `install-paseo-plugin` runs it, and so does the Git-install bootstrap (`bootstrap-paseo-git-install`).
 - Every Cortex agent process start repeats the absent-only seeding, so a file that goes missing is restored by the next session. A seeding failure never blocks startup.
@@ -827,10 +859,32 @@ Accepted adapter versions: Codex exactly `1.12.0`, `1.13.0`, `2.0.1`, `2.1.1`, `
 
 An existing file is left unchanged even when it is malformed or from an older schema; Cortex does not repair it, merge MCP entries into it, or rename/overwrite saved profiles. If the profile registry is absent, `default` is captured only when routing, defaults and MCP usage policy still match the bundled preset; customized settings are never relabeled as an applied default. This also lets an interrupted first install finish on retry. Preset seeding never adds an engine connection.
 
+### Reviewing a changed preset after an update
+
+A package update can ship a different bundled preset, but existing `routing.json` and `defaults.json` are never overwritten for that reason. Workspace compares the two files with the shipped preset field by field and lets the owner take differences one at a time:
+
+- `config.read` carries `config.presetReview`: `state` (`none` for no comparison, `review` for differences with a known change of shipped revision, `comparison` for differences without a known update, or `reviewed` after dismissal), the exact differences (`id`, file, path, `changed` or `added`, your value and the preset value as text), `shippedRevision` and the two owner-file revisions.
+- Values are shown in full. If the complete comparison exceeds the settings reply budget, Defaults explains why it cannot show the differences and offers no selective apply. Nothing is changed.
+- A difference is a field of the shipped preset that the owner's file lacks or sets differently. Arrays count as one field. Fields only the owner has are never listed. The shipped `language: null` (Automatic) therefore appears as an ordinary difference for an owner who stored another language.
+- Settings → Defaults → **Default preset** shows a banner while the state is `review`, and a quieter row afterwards. **Review changes** lists each difference with its two values; nothing is pre-selected. Changing machines or refreshing either side of the comparison closes it and clears selections. **Take selected** sends `config.action` `apply_preset_differences` with the chosen ids; **Dismiss the rest** sends `dismiss_preset_review` and changes no setting. Both carry the exact shipped and file revisions that were shown.
+- Both actions recheck the shipped and owner-file revisions under the owner lock (`revision_conflict` if any changed). A take recomputes the differences, skips ids that no longer differ, keeps the owner's key order and unrelated fields, keeps a private `<name>.json.cortex-backup-<time>` copy of every changed file and rolls back if the second file cannot be written. It refuses (`preset_difference_invalid`, nothing written) when the result would be a file the loaders reject and the original was not already in that state.
+- Cortex records the shipped baseline in `preset-review.json` beside the settings files when automatic startup creates both files, or when Settings applies a fresh pair or resets. Startup never replaces an existing record or infers a baseline while filling in just one missing file. It also records a reviewed baseline when the owner dismisses or takes every difference. Same-release customization and existing settings without a recorded baseline are shown as comparisons, not package updates.
+
 The portable profile enables `sonnet` for deep and standard work and defines a
 separate, disabled `claude-sonnet-5` entry. See the [routing details](#fresh-install-owner-default-snapshot).
 
-The MCP examples are `codebase-memory-mcp`, `playwright` (workers, no engine restriction), and `vivaldi` (workers). All start with `enabled: false`; the runtime loader excludes them before launch. Settings lists them as disabled, editable and toggleable. Commands, arguments and filesystem grants contain only `/path/to/...` examples; environment maps are empty. Registering these definitions does not install binaries or browser extensions. Install the corresponding tools, replace example paths and review grants before enabling. The named profile captures only MCP usage policy, never commands, arguments or environment values.
+The preset includes disabled examples named `codebase-memory-mcp`, `playwright`
+and `vivaldi`. In a source or standalone ACP launch, replace the placeholder
+paths, install the tools separately and review their grants before enabling.
+
+The Dev and release Workspace packages [bundle codebase-memory-mcp and Playwright](project/packaging.md#built-in-workspace-mcp-servers).
+In those packages both names are reserved: Settings lists them as built in, and
+machine or project registry entries and overrides with these names are ignored.
+Eligible workers receive contained tools automatically. Read-only workers receive
+only codebase lookup tools; Playwright is available to writing workers and
+starts fresh isolated Chromium sessions. The preset does not install Vivaldi,
+which remains a disabled, editable example. The named profile captures only MCP
+usage policy, never commands, arguments or environment values.
 
 **Reset to default preset** in Settings replaces `routing.json` and `defaults.json` together. It requires a confirmation that names the overwrite, and the machine action re-reads the combined revision of both files before confirmation and checks it again under the owner lock, so a concurrent change after that observation is refused. The machine wrapper ignores a caller-supplied revision; it does not enforce the age of the Settings card's earlier read. Before writing, it keeps a private owner-only backup of each existing file, named `<name>.json.cortex-backup-<time_ns>` in the same configuration directory. Reset overwrites all routing rules, the coordinator default, the language and the owner ceiling. Project and `$CORTEX_ROUTING` overrides are not changed. If an ordinary pre-replacement write fails, completed replacements are rolled back; uncertain durability is reported without replay. A hard process kill between the two replacements can leave the pair mixed; the backups allow manual restoration.
 

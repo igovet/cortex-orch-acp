@@ -11,6 +11,7 @@ pub fn save(config: &crate::Config, params: &Value) -> Result<Value> {
             let environment = super::config_read::environment(config)?;
             project_config_save::user_routing::save(config, &environment, params)
         }
+        Some("auxiliary_models") => project_config_save::auxiliary_models::save(config, params),
         Some("user_defaults") => project_config_save::user_defaults::save(config, params),
         Some("mcp_servers") => project_config_save::user_mcp::save(config, params),
         _ => Err(refuse(

@@ -246,8 +246,9 @@ fn connection(r: &Value) -> Value {
         .filter_map(Value::as_str)
         .collect::<Vec<_>>()
         .join(" ");
+    let checked_at = r["auth_observed_at_ms"].as_i64();
     json!({"id":r["id"],"engine":engine,"label":r["name"],"note":or(&r["auth_mode"],json!("")),
-        "sessions":or(&r["max_concurrent_sessions"],json!(1)),"state":state,"checkedAt":null,
+        "sessions":or(&r["max_concurrent_sessions"],json!(1)),"state":state,"checkedAt":checked_at,
         "detail":{"connectionId":r["id"],"provider":or(&r["provider"],json!("")),"authMode":or(&r["auth_mode"],json!("")),
             "keyKind":r["key_kind"],"endpoint":r["endpoint"],"launchCommand":command,
             "credential":r["credential"].get("kind").unwrap_or(&json!("")),"qualified":truth(&r["qualified"]),

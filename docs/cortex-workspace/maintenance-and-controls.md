@@ -219,6 +219,8 @@ Diagnostics lists the individual checks, their observed availability, a readable
 
 For a designated desktop package, the task’s **Release verification** card shows the exit code, failed test names and failed harnesses that the check recorded. Select **View private diagnostic log** on the local desktop to read the retained diagnostic for that failure. Older runs show the evidence they recorded. See [desktop package qualification](../project/verification.md#in-app-desktop-package-qualification).
 
+The task form has no release-verification choice. The coordinator decides from the task content whether the work changes the desktop package and records the Dev or release level once while planning with its `release_verification_set` tool; ordinary work records none. When it cannot tell, it asks you a plain-language question with selectable options. A level that is already recorded, including one on an existing task, is never changed by the coordinator.
+
 ### Tool search path
 
 The local service is started by your session manager, not your terminal, so its own `PATH` lacks what your shell startup files add (nvm, `~/.local/bin`, `~/.cargo/bin` and so on). The Diagnostics page's **Tool search path** section (local desktop only) shows the folders commands search:
@@ -246,3 +248,15 @@ installer/rollback argv through recorder stubs, bundled native login help, and
 DOM control flows. They do not establish privileged Ubuntu installation,
 successful real-account login, microphone recognition, a rendered native
 maintenance journey, or release readiness.
+
+## Interface language
+
+All Workspace chrome is English: buttons, hints, errors, accessible names, access notifications and permission details. The coordinator's reply language, the browser locale and a question's language never change it. Only conversation content keeps its own language: user text, model and coordinator messages, question and option text, and paths.
+
+- `workspaceCopy` and `questionCopy` (`packages/workspace-ui/src/copy.ts`) are English-only; their locale/language arguments are accepted and ignored.
+- Owner-action (access) cards and permission-decision details are built in English by the service (`native_owner_actions.rs`, `native_owner_decisions::details`) and always report `language: "en"`. Details stored in Russian by earlier builds are shown in their English form. The headline of a withdrawn permission decision ("The task was paused before you answered.") is built on read in English whatever the task language, so decisions withdrawn by earlier builds read in English too.
+- A permission card names the asking worker by its display name: the role identifier `code-reviewer` reads "Code reviewer" in the heading, accessible name and summary line. The wire identity (`askedBy`) and the decision binding keep the identifier.
+- Access-card actions wrap onto more rows. At narrow effective widths, long labels wrap inside their buttons so the full text and the action remain visible; other bars keep their fixed-height controls.
+- `interface-rules.test.ts` fails on any Cyrillic in UI sources except the result-question verb recogniser.
+
+Remaining gaps: ACP-client (Zed) permission cards and slash-command replies, and coordinator chat text, still follow the task's reply language by design; they are not Workspace chrome.

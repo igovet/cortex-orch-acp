@@ -4,9 +4,21 @@ Use the [current ACP boundary](#current-acp-boundary-106) and [Workspace service
 
 Reading automatic adapter setup status observes the engine’s setup lock and saved phase in the current channel. Opening the desktop or its Connections screen to inspect an interruption grants no installation or login authority.
 
+An expired native login can make its connection unavailable for automatic routing. Replacement workers remain subject to owner permissions, model restrictions and review requirements. The native engine owns its credentials and token renewal.
+
 Quota ranking reads the connection’s existing usage evidence. Editing quota mappings grants no model or account access.
 
 The Workspace title bar reads the machine name from the connected service’s channel-local state.
+
+Workspace coordinators can look up relevant registered project, sprint, task, and published report IDs without confirmation. Workers can read only the scope linked by exact IDs in owner input; model plans, worker instructions, and reports grant no access. The service resolves IDs in the current owner's private registry for the running channel and reads committed reports without publication recovery or access to drafts, source bodies, logs, or arbitrary paths. These informational reads create no report-input receipt and grant no mutation authority.
+
+A Workspace coordinator or execution worker can propose creating or editing a saved draft, including its attachments, or renaming a kept started task in its current registered project. The service presents the exact target, revision and proposed values in a one-time owner decision, even in Auto mode. Neither a model's assertion of consent nor another permission is accepted. The service rechecks the live attempt, owner epoch, project registration and draft or sprint state before saving. The applied receipt commits with the draft; denial, stale state, restart of an unfinished request and replay never apply it. This grants no Start, lifecycle, file, Git or dependency-edit authority.
+
+Defect investigation follows the existing scope and permission decisions. Workers can use retained observations to establish a failure when reproducing it would require an unauthorized action.
+
+Routine documentation synchronization does not grant file access or permit a harvest. Documentation edits still follow the existing assignment scope, file permissions, and independent review.
+
+English access-card labels and wrapped actions do not change permission checks or grant access. An access recheck never prompts for a sudo password.
 
 Workspace link selection does not open the destination or invoke the file or URL opener. Copying selected link text writes only the visible selection as plain text; the destination is not fetched or added as clipboard markup.
 
@@ -73,6 +85,8 @@ are not requeued, and a recorded removal is reported without deleting again.
 Ordinary Workspace Git Commit does not rerun or replace verification. For an accepted native result in the project folder, the service can retain the original result identity only when the commit is a direct child on the accepted branch, its full Git tree matches the accepted deliverable paths, bytes and Git file modes, and the resulting index and checkout are still current. The proof compares raw file bytes rather than relying on Git status or running filters. Incomplete observations, changed files and every unproven checkout keep the existing stale-result checks. Creating a pull request still needs owner confirmation and a separate push. Commit and squash generation sends bounded Git diffs and file lists, and Push generation sends bounded outgoing commit prose and aggregate change counts, to the configured provider. Git drafts do not send task prose. Owner-entered text is not translated, and the confirmation boundary is unchanged. Automatic applies the same witness to a commit made outside Workspace after acceptance,
 rechecks the target commit and accepted result, and records completion without staging or committing.
 
+Automatic finish consent names the exact sprint, result and branch. Without a saved target, consent binds to the branch checked out in the project folder, not the repository default. A different target or checkout is not covered. The approval allows no push or merge.
+
 Workspace acceptance requires a complete source witness and revalidates native result evidence after collecting it. A bounded retry uses the same observation rules. The read-only Landlock Git listing can read the active repository metadata without hashing it as source. Its private scratch directory is created under the service's temporary root (`TMPDIR` when set), never inside the checkout or resolved Git metadata. A failed listing can use the bounded filesystem scan, which does not infer Git ignores. If that scan fails, only the reason codes are retained and the queue waits for a successful observation.
 
 A proven stale Cargo test artifact can trigger one rebuild of the exact selected target under the existing verifier sandbox. Cortex observes the build and harness, binds the checked source and executable digests, and rechecks owner authority and source before dispatch. The rebuild writes to fresh private scratch and keeps the normal review, verification and receipt requirements.
@@ -86,6 +100,10 @@ earlier**. The task, session and page-size cursor bindings, service display filt
 operation allowlist are unchanged. Paging does not send messages or start an engine.
 The conversation's decision revision links two authorized display projections;
 neither it nor a card's ordering keys can answer a question or grant permission.
+
+The default Automatic reply language does not change the decision or publication authority. Filtering disabled models in Workspace's Routing settings does not change the runtime's route eligibility or consent checks.
+
+Selective preset updates leave settings unchanged if the comparison would exceed its reply budget. The owner sees complete values before selecting any difference, and taking or dismissing differences is bound to the displayed machine, shipped preset revision and both owner-file revisions. The owner-file and shipped revisions are rechecked under the owner lock before writing a setting, backup or review record.
 
 Coordinator language reminders are prompt guidance. Separate display and publication checks handle clear mismatches without changing who may ask or answer a decision or how the runtime validates an answer.
 
@@ -128,7 +146,11 @@ Native project-file writes distinguish hash conflicts, missing/partial read
 coverage and stale read coverage before replacement. Their structured errors
 report rejected writes and correction guidance, not authorization refusals.
 Existing-file replacement requires complete non-truncated same-channel coverage;
-a supplied digest alone grants nothing. Deferred batch reads do not add coverage
+a supplied digest alone grants nothing. A batch member's advertised schema is
+derived from its direct tool on the current channel. Invalid member arguments
+refuse the whole batch before any member runs; the refusal names the tool and
+field, not the submitted value. Page and deferred-result labels do not grant
+coverage or turn another member's refusal into success. Deferred batch reads do not add coverage
 for writes or independent review, even if their retained output is fetched, and
 their page no longer reports the coverage it would have added. A binary read
 (single or batched) is hash-bound coverage of its bytes; a batched image read,
@@ -653,7 +675,9 @@ read tools and the two scoped steering tools; steering text never grants an
 assignment, route, approval or write reservation, `steer_plan` is validated against
 the retained plan digest, full dependency graph, role/scope policy and `deny-write`
 rules, while previously claimed nodes, results and review and verification
-obligations stay binding. Targeted guidance reaches only an exact live attempt. A live delivery is confirmed only for the
+obligations stay binding. A targeted amendment is merged with the retained plan
+inside that transaction; omission is not removal. It does not replay a permission
+decision or grant new consent. Targeted guidance reaches only an exact live attempt. A live delivery is confirmed only for the
 exact handoff's normal turn end and a committed nonblank owner transcript row.
 On reply expiry the service revokes that channel before waiting for shutdown;
 capacity is released only after process exit is observed.
@@ -1396,7 +1420,7 @@ this requirement. Page receipts establish material delivery to the channel.
 
 Sprint links and priority are changed only by the local Workspace owner. The `product.sprint` actions `live_graph`, `set_dependency` and `move_priority` are desktop-only: paired remote devices are refused all three, the generic sprint patch accepts no dependency, revision or priority field, and no model tool or ACP wire field reaches them. An edit names the graph revision it was made from, is validated as a whole graph under the machine lock, changes only a saved not-started draft's incoming links or the priority sequence, and never writes the approved plan, history or the materialization marker. A queued start rechecks its choice under the lock, so a stale scheduler pick cannot start a task after an edit. The model-facing `sprint_graph` contract and read scope are unchanged.
 
-The dispatched, channel-verified `sprint_revision_submit` tool accepts proposals from the serving coordinator of an authenticated sprint member at a planning or reconciliation boundary with no active workers. A proposal may originate with the coordinator or answer the newest open owner impact check. Only unstarted drafts at their expected versions can change. The service validates the candidate against the same sprint graph under the machine lock. Follow-up cards preserve the existing executions they correct. Independent review receives the bounded, runtime-derived artifact contracts for the proposed state. Application recomputes those contracts and refuses a mismatch or an older typed proposal whose review did not receive them. Approved Automatic revisions apply transactionally when no owner decision is required. Hybrid and Manual revisions and corrections involving existing downstream executions go to the local owner. A cancellation proposal only records the request. The `sprint_graph` read pages through the same sprint's draft descriptions.
+The dispatched, channel-verified `sprint_revision_submit` tool accepts proposals from the serving coordinator of an authenticated sprint member at a planning or reconciliation boundary with no active workers. A proposal may originate with the coordinator or answer the newest open owner impact check. Only unstarted drafts at their expected versions can change. The service validates the candidate against the same sprint graph under the machine lock. Follow-up cards preserve the existing executions they correct. Independent review receives the bounded, runtime-derived artifact contracts for the proposed state. Application recomputes those contracts and refuses a mismatch or an older typed proposal whose review did not receive them. Approved Automatic revisions apply transactionally when no owner decision is required. Hybrid and Manual revisions and corrections involving existing downstream executions go to the local owner. A cancellation proposal only records the request. A confirmed draft-version mismatch makes an unapplied owner proposal inapplicable and releases its queue holds without applying any of its changes. Valid owner decisions and pending cancellation decisions after application keep their existing holds. The `sprint_graph` read pages through the same sprint's draft descriptions.
 
 The service may restore the exact durable, settled COMPLETED session for owner actions. It does not adopt a database owner for a live task or alter generic ACP ownership checks. Retained technical blockers remain unpassed evidence, not fabricated passes; acknowledging them still requires explicit owner consent and current result binding. A real failed executable check is not an acknowledgement waiver.
 Manual Accept waits on a single bounded service lane. The machine lock and final
@@ -1477,7 +1501,9 @@ for exact paths, artifact-test limits and the next upstream-fix decision.
 
 ## Current ACP boundary (1.0.6)
 
-The desktop package release gate requires an explicit owner designation.
+The serving coordinator can make the first desktop package qualification
+designation during planning, but cannot override an existing designation.
+Recording a level is not consent to run qualification, install, or spend credits.
 Only the trusted host can record qualification for the current execution,
 source digest and archive. Model output cannot supply or waive this evidence.
 Missing or mismatched provenance blocks qualification. See
@@ -1601,7 +1627,7 @@ keyring or credential read; MCP env values are returned as names only, as in Pyt
 Every change (defaults, routing, profiles, MCP servers, connections, project ceiling,
 default preset) takes the same owner-configuration lock as Python, checks the caller's
 revision under it and replaces files atomically with owner-only modes; a write whose
-outcome is uncertain reports `machine_outcome_unknown` and is never replayed. Requests
+outcome is uncertain reports `machine_outcome_unknown` and is never replayed. Automatic setup records the shipped preset baseline under the owner lock only after creating both routing and defaults, without replacing existing history or owner settings. Requests
 never name a path, binary or command: catalogue refresh and onboarding start only a
 verified adapter install the native verifier admits, never a prompt; engine download
 installs only Cortex's manifest pin through npm; connection removal never reads a
@@ -1714,6 +1740,14 @@ route: forwarded to the client outside Auto, or cancelled without one. Every
 request and decision is journaled with its tool name, kind and decision rule.
 External MCP sign-in. A server waiting for an OAuth sign-in raises one machine-wide owner card (`projectId` `machine`, kind `mcp_signin`) found by a no-model probe: the service starts the enabled entry with its configured containment but no channel and no tool grant, sends one `initialize` and reads stderr. The sign-in address (a plain `https` URL of at most 2048 bytes taken from the server's own stderr) lives only in service memory: `owner_actions.list` carries only `signIn.available`, the window's policy refuses `owner_actions.act open`, and only the desktop client asks the service for it (`native.open_mcp_signin`, which names the card id alone), checks it again as a plain `https` address and hands it to the fixed system opener with no shell; phones never receive it. The card cannot be dismissed (it closes when the server answers or is switched off in Settings), and nothing is logged, stored or reported from the probe's output. Tokens stay in the server's own directory and are never read.
 
+The Dev and release Workspace packages reserve the names `codebase-memory-mcp` and
+`playwright` for their built-in MCP servers. Their executable paths, containment
+and explicit tool grants are not taken from owner or project registry entries.
+They use the existing relay and Landlock restrictions. Playwright starts an
+isolated headless Chromium profile, not the owner's browser, and is withheld
+from read-only roles. Before a read-only channel receives code searches, the runtime indexes the exact checkout in the same containment as the server, using only launch-local writable state and no persisted project artifact. The worker itself cannot invoke the indexing tool. A failed or timed-out bootstrap withholds the server for that session.
+Neither server grants network isolation.
+
 Native external MCP attachment reads the owner-global registry plus the owner's
 private per-project registry (`cortex/projects/<digest>/mcp-servers.json` under the
 owner's Cortex configuration, never inside the project), never a project-local
@@ -1796,6 +1830,8 @@ hours). Queued messages keep references in owner-private service state; so do re
 answers, whose file references come from Core's exact record and are released with
 the task's deletion or purge;
 task creation retains bytes in private SQLite options until Start; prompt, answer and direct-worker resources use the existing private source-block store.
+
+The hourly diagnostic retention pass recognizes only the known `eirt_<12-hex>` engine directories and timestamp/PID crash files, requires a closed engine `process_exited` observation, applies private ownership and newest-file age checks, refuses symlinks and open descriptors, and deletes only bounded old entries. It samples `/proc` once per pass and is fail-closed when ownership, shape, closure or liveness cannot be verified.
 Sprint creation and planning notes retain references in atomically replaced private product state; their bodies are read when the planning task is created and become that task's own draft attachments, never base64 inside prompt text. A sprint's cumulative planning resources share the eight-file/4-MiB budget. Product-state writes refuse before exceeding the bounded response budget; local frames are capped at 8 MiB. This is a bounded transport, not an unbounded upload service.
 Only the sprint driver can set the draft's `planningSprintId`. The service commits it with the draft before publishing the task. The read-only board field does not grant execution authority, substitute for the sprint's planning-task link, or select the runtime policy at Start.
 Sprint planning diagnostics are written by the service to private product state; owner-facing sprint patches cannot set them. The Workspace displays their text from live data and does not copy it into the offline board cache.
@@ -1818,6 +1854,9 @@ files in the same private product state. `native.save_attachment` accepts only a
 bounded bytes from the webview and writes them to the path the owner chooses in the
 system's save dialog; the webview never names a path. Files are never
 executed or fetched by their resource URI; unavailable capture refuses delivery.
+The full-screen attachment viewer on drafts and sent content uses only the same
+allowlisted raster types and already authorized bytes. It does not render SVG or
+HTML, open another program, or add a fetch or write path.
 See [Workspace attachments](docs/cortex-workspace/local-task-execution.md#attachments).
 
 Workspace task pause/resume is an authenticated owner control, not a model tool.
@@ -1838,6 +1877,8 @@ worker report reads require a retained result reference
 in the selected project, verify the published digest and use identity-bound cursors
 with at most 4,000 characters per page. The webview receives neither private paths
 nor arbitrary runtime files; report text is displayed without executing HTML.
+
+On authenticated model channels, coordinators and workers can select published reports as background context across tasks. Related Workspace reads stay within the registered owner and channel. Reading background material confers no write access and does not satisfy a required input binding.
 
 Workspace check reruns resolve only retained commands on the bound task checkout;
 clients cannot supply replacement argv or cwd. The native bridge accepts only the displayed check's bounded result identity and version before the runtime revalidates them. They use the same read-only runtime
@@ -2368,6 +2409,8 @@ reservation. Missing, stale, unmatched or ambiguous automatic identities fail
 closed; the coordinator route is not an authorization proxy. This does not
 establish paid-live or rendered-host qualification.
 
+Workspace binds coordinator resumption to the recorded answer. The resumed turn uses the task’s existing owner and configured coordinator route.
+
 After a coordinator question commits `WAITING_USER`, further coordinator text
 received in that turn is suppressed, not released by delayed tool callbacks.
 This is a display boundary only: it does not cancel engine actions, rewrite
@@ -2749,6 +2792,7 @@ The Cortex Workspace desktop slice has a user-level machine service that owns th
 - Local desktop Code saves through the machine service. Each save requires a valid write lease for that file in the selected checkout and a matching disk revision; it does not require every writer in the checkout to stop. The service checks the revision again before replacing the file through a temporary file and rename. It does not follow links, refuses `.git`, `.cortex` and `.cortex-dev` at any depth, and limits saves to 512 KiB of UTF-8 text.
   The lease excludes overlapping Code saves and structured worker file mutations in the same logical project and Workspace channel. It is not a filesystem lock: host commands, outside writes from other projects, native engine writes, Git, external editors and terminals are outside the guarantee. Revision checks reject observed disk changes but cannot prevent races with those writers. See [editing files](docs/cortex-workspace/local-task-execution.md#editing-files).
 - Git, file reads, Cortex settings and the owner's task records run through a fixed helper the service starts with a cleared environment. The desktop shell names an operation from a closed set, a registered project and parameters; the service supplies every root and directory. Paths stay inside the checkout and outside `.git`, `.cortex` and `.cortex-dev`, links cannot leave it, a push never forces, and the helper has no arbitrary-command operation. See [security design](docs/cortex-workspace/security.md).
+- Native Git uses the service account’s normal Git config, consistently for reads and writes, even in Workspace Dev. Only explicit native Fetch, Pull and Push receive the service’s allowlisted credential-helper paths, session bus address and a same-user SSH agent socket that accepts a local connection. The bounded preflight sends no agent requests and never retries Git. The service does not forward token variables or shell askpass/SSH overrides, extract credentials or change SSH host verification. It keeps terminal prompts disabled and does not expose raw network stderr. This does not change worker command grants or Cortex’s private Dev stores.
 - Code's file tree shows the owner every file and folder in the project folder, including dot-files, secret-named files such as `.env` and everything Git ignores (marked as ignored), and opens and saves them under the same rules as any other file. This is the owner's own window, not a disclosure to a model: it sends nothing to an engine or provider, and the commit message and pull request texts still leave out secret-named files and read only what Git reports, which never includes ignored files. Still never listed or opened: `.git` at any depth, `.cortex`, `.cortex-dev` and the other Cortex private names (`.cortex-dev-owner.json`, `.cortex-workspace-dev.json`, `.cortex-workspace.json`), anything outside the checkout, and any folder reached through a link (a link is listed, never followed). Folders are read one level at a time on demand (`repo.list`), at most 500 entries each, by descriptor and without following links.
 - A composer's `/` list reads the project's own skills with `repo.skills`: the same read-only index the coordinator's instructions list and `read_skill` reads (`.agents/skills`, `.claude/skills`, `.codex/skills`, one level each, at most 64 skills, by descriptor and without following links, each SKILL.md a regular single-link file of at most 64 KiB, outside `.git` and the Cortex private names). It returns only each skill's folder name, project-relative path and front-matter description cut to 300 characters, never a skill body, and activates nothing. The composer's `@` list filters the file names the repository snapshot already returned (`git ls-files --cached` and `--others --exclude-standard`, at most 20,000), in the window; it adds no file read. Picking a file or a skill writes plain text into the owner's message; nothing is sent until the owner sends it.
 - Folder search for adding a project takes only the text the owner typed, through closed Rust request types in both bridge and service. The service chooses the roots and limits and runs a fixed helper with a cleared environment. It reveals folder names and whether `.git` exists, never file contents, and it never offers `.cortex`, `.cortex-dev` or the service's private directories.
@@ -2778,6 +2822,8 @@ The Cortex Workspace desktop slice has a user-level machine service that owns th
   the main window may minimize, maximize, close and drag itself and read its maximized state, and nothing
   else.
 - Release and Workspace Dev open their own home stores. Release and Dev use `.cortex` and `.cortex-dev` respectively for checkout markers. The `.cortex-dev/owner.json` reservation binds the Dev marker directory by device and inode. Unowned, linked or replaced Dev directories are refused. Dev validates older reservation files before moving them into that directory. Private-path, Git and snapshot rules exclude the project-side marker directories. Same-user host commands have the owner's filesystem authority. See [channel ownership](docs/cortex-workspace/backlog/CW-S12.md).
+- On Linux, stopping an outside command also signals descendants observed in its process tree after checking their process identities. This observation has a sampling window. A short-lived parent can exit before the service observes its child.
+- An open outside-command record is a durable wait for a result, not proof that its child process is alive. Desktop status may say that process liveness is unconfirmed, while command completion, failure and recovery records remain authoritative.
 - Desktop notifications come from the machine service, which opens the owner's own session bus (the
   per-user `DBUS_SESSION_BUS_ADDRESS` `unix:path=` socket, else `$XDG_RUNTIME_DIR/bus`) with EXTERNAL
   authentication and makes only `Hello`, one `AddMatch` for the notification server's signals, `Notify`
@@ -2864,8 +2910,8 @@ The Cortex Workspace desktop slice has a user-level machine service that owns th
   only against the same saved hold under the existing Git and machine
   admission checks; no dispatched or unknown effect is replayed. Cancellation and archival never certify unfinished prerequisites or authorize discarding existing changes. A continuation resumes only once every owned session is confirmed gone; an effect with an unknown outcome is then settled as `unknown` (`settled_by: runtime_reverify`, `RUNTIME_UNCERTAINTY_RECORDED`) for the coordinator to re-verify from files, Git state and receipts, never replayed and never certified, and a command that may still run is waited for until the host settles it with process evidence. Neither the policy nor a continuation grants permission or changes review, verification or access rules. See [sprint run modes](docs/cortex-workspace/local-task-execution.md#sprint-run-modes).
 - Post-merge cleanup uses Git without force only after the integration is recorded. A retained dirty/failed cleanup never masquerades as a failed merge. Source updates retain the previous result identity/version and require different, passing runtime evidence before renewed acceptance. Large and non-text conflicts retain bounded metadata and explicit manual Git instructions rather than writing placeholder text into a file.
-- Task titles and Commit, squash and Push drafts may be written by a model. The task description
-  (title only) or bounded Git draft context leaves the machine for the chosen connection's provider
+- Task and sprint titles and Commit, squash and Push drafts may be written by a model. The task or
+  sprint description (titles only) or bounded Git draft context leaves the machine for the chosen connection's provider
   (Anthropic for Claude, OpenAI for Codex) under the owner's native account. The draft is written in a minimal ACP
   engine session started with the route's ordinary engine-session launch (cleared environment, real `HOME`
   and the connection's native directory; for Codex the native launcher that turns the owner's Codex MCP
@@ -2892,12 +2938,17 @@ The Cortex Workspace desktop slice has a user-level machine service that owns th
   creation or bypasses the push witness. Checkout-level drafts are not exposed to paired phones.
   `short-text.log` (file
   0600 in the private log folder) records route identity, reason and outcome codes only, never prompts,
-  descriptions, diffs or answers. See
-  [short model texts](docs/cortex-workspace/local-task-execution.md#short-model-texts).
+  descriptions, diffs or answers. The native engine, model and effort are configurable per job.
+  The same machine settings cover Russian worker-question translation: question text, topics and
+  answer options may go to the selected provider, which need not be the task's coordinator provider.
+  Translation still uses the hardened read-only session and must preserve the question and answer
+  identities before publication. An unavailable choice does not fall back to the coordinator.
+  See [short model texts](docs/cortex-workspace/local-task-execution.md#short-model-texts).
 - A result question in Workspace Conversation is bound to the exact current
   result. The answer uses a separate read-only session and carries no authority
-  to mutate project files, reopen the work or change acceptance. Only the
-  explicit **Request changes…** action reaches the owning execution. See
+  to mutate project files, reopen the work or change acceptance. The ordinary
+  task composer sends follow-up instructions to the owning execution. Acceptance
+  still requires current verification. See
   [questions about results](docs/cortex-workspace/local-task-execution.md#questions-about-results).
 - The task side chat (`product.task` `side_question`, see [task side chat](docs/features/side-chat/index.md))
   sends the owner's question with a bounded task context (title and description, runtime state and open
@@ -3758,9 +3809,10 @@ only by recording `OWNER_ACTION_RESOLVED` (`how`: `terminal_login`, `token`,
 resolves on evidence only: the service reruns the one preflight probe for that
 service (`gh auth status`, `codex login status`, `claude auth status`, `sudo -n
 true`; exit codes only, output discarded, never creating a native engine home) when
-the owner asks and every 60 seconds while the action is open, and a `sudo` action
-also resolves when a "Password for sudo" prompt of the same task is answered. The
-owner can always dismiss a card; the runtime then retries anyway. The next
+the owner asks and on the scheduled recheck while the action is open. Answering
+a password prompt delivers the secret to that invocation of sudo. Only the
+command receipt can report how that command finished. The
+owner can explicitly retry the work through the existing dismiss operation. Collapsing the card only changes the local display. A sudo access failure does not create a password prompt. The next
 recheck time is stored in the task's event log, so a restart does not reset it,
 and a card is closed (`by: task_terminal`) when its task is cancelled or
 finishes. That closure grants no access and counts as no successful probe. For a

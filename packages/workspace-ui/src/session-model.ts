@@ -123,7 +123,12 @@ export const workingNow = (m: SessionModel) => m.running.length > 0 || m.view.ta
 /** The Conversation's live line, which speaks for the coordinator alone: while workers run it waits for them, and a worker's own
  *  step (its command, edit or read) is read on that worker's page, never here. */
 // Legacy servers and retained roles may not send a label.
-export const workerLabel = (w: Pick<Worker, "role" | "roleLabel">) => w.roleLabel || w.role;
+/** A role id as the owner reads it: hyphens and underscores become spaces, first letter capitalised (code-reviewer -> Code reviewer). */
+export const humanRole = (role: string) => {
+  const text = role.replace(/[-_]+/g, " ").replace(/\s+/g, " ").trim();
+  return text ? text.charAt(0).toUpperCase() + text.slice(1) : role;
+};
+export const workerLabel = (w: Pick<Worker, "role" | "roleLabel">) => w.roleLabel && w.roleLabel !== w.role ? w.roleLabel : humanRole(w.role);
 export const coordinatorLine = (m: SessionModel) => m.running.length === 0 ? "Working…" : m.running.length === 1 ? `Waiting for ${workerLabel(m.running[0])}…` : `Waiting for ${m.running.length} workers…`;
 
 /** Only waits belonging to the displayed live execution can replace its current activity. */

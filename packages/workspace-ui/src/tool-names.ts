@@ -46,7 +46,7 @@ export function isPlumbingStep(text: string): boolean {
  * Edit a.ts"). The row is the call's, so its name and kind come from the title after it. */
 const ROLE = /^(?:orchestrator|worker-[a-z0-9]+(?:-[a-z0-9]+)*):\s+(?=\S)/;
 export const bareTitle = (title: string) => title.replace(ROLE, "");
-export type DisplayStep = { title?: string; callId?: string; kind?: string; status?: string; path?: string; command?: string; query?: string; ref?: string; input?: string; oldText?: string; newText?: string; output?: string; notice?: string; failure?: string; commandOutputRef?: CommandOutputRef };
+export type DisplayStep = { title?: string; callId?: string; kind?: string; status?: string; path?: string; command?: string; query?: string; ref?: string; input?: string; oldText?: string; newText?: string; output?: string; notice?: string; batchNotice?: string; failure?: string; commandOutputRef?: CommandOutputRef };
 export const STEP_PREFIX = "Workspace step: ";
 /** Only the helper's selected presentation fields, never raw protocol JSON. */
 export function displayStep(text?: string): DisplayStep | null {
@@ -59,7 +59,7 @@ export function displayStep(text?: string): DisplayStep | null {
     const value = JSON.parse(body);
     if (!value || typeof value !== "object" || Array.isArray(value)) return null;
     const out: DisplayStep = {};
-    for (const key of ["title","callId","kind","status","path","command","query","ref","input","oldText","newText","output","notice","failure"] as const)
+    for (const key of ["title","callId","kind","status","path","command","query","ref","input","oldText","newText","output","notice","batchNotice","failure"] as const)
       if (typeof value[key] === "string") out[key] = key === "title" ? bareTitle(value[key]) : value[key];
     const ref = value.commandOutputRef;
     if (ref && typeof ref.attemptId === "string" && typeof ref.toolCallRef === "string" && ref.toolCallRef.startsWith("native-command:") &&
@@ -72,7 +72,7 @@ export function displayStep(text?: string): DisplayStep | null {
 }
 /** Whether opening a step shows something its row does not: what was sent, what came back, a diff or why it was refused. A
  *  path or a query alone is already on the row. */
-export const stepHasContent = (d: DisplayStep) => !!(d.command || d.output || editDiff(d) || d.failure?.trim());
+export const stepHasContent = (d: DisplayStep) => !!(d.command || d.output || editDiff(d) || d.batchNotice || d.failure?.trim());
 
 export type EditDiff = { add: number; del: number; lines: string[] };
 const textLines = (text?: string) => text ? text.replace(/\r?\n$/, "").split(/\r?\n/) : [];

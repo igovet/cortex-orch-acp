@@ -1626,6 +1626,37 @@ fn loop_question_tx(
     )
 }
 
+/// Break a coordinator replan loop through the same runtime-owned question path
+/// used by automatic loop guards. This preserves the supported Continue/close
+/// semantics; an ordinary coordinator question must not masquerade as a stop.
+pub(crate) fn replan_limit_question_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    revision: i64,
+    observed: i64,
+) -> CoreResult<Value> {
+    let key = super::loop_guard::key("replan_no_forward_progress", "", "handoff");
+    let history = super::loop_guard::history(db, task, &key, false)?;
+    let ru = domain::task_language_tx(db, task)? == "ru";
+    let text = if ru {
+        format!("Наблюдалось {observed} подтверждённых failed handoff в текущей цепочке без принятого результата или проверки заблокированного узла. Runtime не подтверждает, что все стратегии были испробованы. Предоставьте новые факты или выберите дальнейшее действие.")
+    } else {
+        format!("Observed {observed} confirmed failed handoffs in the current chain without an accepted result or check for the blocked node. The runtime has not established that every strategy was tried. Provide new facts or choose how to continue.")
+    };
+    let state = runtime_question_tx(
+        db, task, revision, "replan_limit_requires_user_input", &history, &[],
+        json!({"stop":"replan_limit_requires_user_input","loop":{"kind":"stop","observed":observed}}),
+        &text, observed, ru,
+    )?;
+    let question_id: String = db.query_row(
+        "SELECT id FROM pending_questions WHERE task_id=? AND status='open' ORDER BY rowid DESC LIMIT 1",
+        [task],
+        |r| r.get(0),
+    )?;
+    Ok(json!({"accepted":false,"state":state.as_str(),
+        "decision":"owner_input_required","question_id":question_id}))
+}
+
 /// Records the runtime's own loop question (`text`, already in the task's language)
 /// with its fixed answer options, the continuation that waits on it and
 /// the task's move to WAITING_USER; the answer is applied like a loop question's.

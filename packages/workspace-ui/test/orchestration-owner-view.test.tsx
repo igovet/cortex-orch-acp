@@ -87,7 +87,7 @@ describe("refused worker results", () => {
     expect(card.textContent).toContain(earlier ? "Earlier attempt · Partially delivered" : "Partially delivered");
     expect(card.textContent).toContain("Run the integration check");
     expect(card.textContent).toContain("Checks · 1 passed · 1 not run");
-    expect(card.textContent).toContain("Working on this execution: implementer");
+    expect(card.textContent).toContain("Working on this execution: Implementer");
     const history = card.querySelector("details")!;
     expect(history.open).toBe(false);
     expect(history.querySelector("summary")?.textContent).toContain("3 refusals");

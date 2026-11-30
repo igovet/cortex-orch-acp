@@ -774,12 +774,31 @@ describe("task session on real data", () => {
     const workers = [worker({}), worker({ id: "w2", role: "code-reviewer", status: "completed", lane: "review", result: { summary: "No findings", checks: [] } })];
     await open(machine(undefined, workers), TASK);
     await openTeam();
-    expect(all(".wrow").map(r => r.textContent)).toEqual([expect.stringContaining("code-reviewer"), expect.stringContaining("frontend-dev")]);
+    expect(all(".wrow").map(r => r.textContent)).toEqual([expect.stringContaining("Code reviewer"), expect.stringContaining("Frontend dev")]);
     expect($(".inspector")?.textContent).toContain("1 active, 1 finished");
     dispose?.(); document.body.innerHTML = "";
     await open(machine(undefined, workers), `${TASK}/workers/w2`);
-    expect($(".livepane .d-title")?.textContent).toContain("code-reviewer");
+    expect($(".livepane .d-title")?.textContent).toContain("Code reviewer");
     expect($(".livepane")?.textContent).toContain("No findings");
+  });
+
+  it("keeps sign-in for the failed account visible while a different worker continues", async () => {
+    const s = machine(undefined, [worker({ route: { model: "gpt", effort: "high" } })], {
+      taskFacts: { "task-1": { spend: {
+        workingMs: 1000, workingSince: null, lastProgressAt: null, stalledSince: null,
+        sessions: 2, turns: 1, reportedTurns: 0, tokens: null, engines: [], lastFailures: [],
+        authIncident: { engine: "claude-agent-acp", connectionId: "cn_claude", model: "sonnet", at: 1000 },
+      } } },
+    });
+    s.answers["native.engine_login"] = () => ({ message: "Login opened" });
+    await open(s, TASK);
+    expect(button("Sign in to Claude")).toBeDefined();
+    button("Sign in to Claude")!.click();
+    await settled();
+    expect(s.calls.filter(call => call.operation === "native.engine_login").map(call => call.message))
+      .toEqual([{ engine: "claude-agent-acp" }]);
+    expect(button("Check again")).toBeDefined();
+    expect(button("Sign in to Codex")).toBeUndefined();
   });
 
   it("ticks coordinator and task Spend clocks between snapshots, then freezes and resumes from confirmed facts", async () => {
@@ -1184,11 +1203,11 @@ describe("messages on real data", () => {
   it("targets a worker safe point, never generic coordinator steering", async () => {
     const s = machine(undefined, [worker({})]);
     await open(s, `${TASK}/workers/w1`);
-    const field = $<HTMLTextAreaElement>('[aria-label="Message frontend-dev"]')!;
+    const field = $<HTMLTextAreaElement>('[aria-label="Message Frontend dev"]')!;
     expect(field.placeholder).toContain("directly");
     expect($(".livepane .c-bar")?.textContent).toContain("Next step");
-    type("Message frontend-dev", "Keep the old colors");
-    $<HTMLElement>('[aria-label="Send to frontend-dev"]')!.click();
+    type("Message Frontend dev", "Keep the old colors");
+    $<HTMLElement>('[aria-label="Send to Frontend dev"]')!.click();
     await settled();
     expect(prompts(s)).toEqual([]);
     expect(s.calls.find(c => c.operation === "executions.control")?.message).toMatchObject({action:"worker_message",workerId:"w1",text:"Keep the old colors"});
@@ -1206,8 +1225,8 @@ describe("messages on real data", () => {
     expect($("dialog[open]")).not.toBeNull();
     // Its accessible name is its visible title, which names the worker; it once said "Stop this worker?" instead.
     const named = $("dialog[open]")!.getAttribute("aria-labelledby");
-    expect($("dialog[open] h2")?.textContent).toBe("Stop frontend-dev?");
-    expect(named && document.getElementById(named)?.textContent).toBe("Stop frontend-dev?");
+    expect($("dialog[open] h2")?.textContent).toBe("Stop Frontend dev?");
+    expect(named && document.getElementById(named)?.textContent).toBe("Stop Frontend dev?");
     expect($("dialog[open]")!.hasAttribute("aria-label")).toBe(false);
     // No words sit beside a composer's paper plane: the text-only Attach keeps its reason in its own box.
     const attach = $<HTMLElement>('dialog[open] [aria-label="Attach files"]')!;

@@ -188,19 +188,25 @@ pub fn find_root(cli: &Cli) -> Res<PathBuf> {
 pub fn run(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<i32> {
     let result = run_inner(cli, channel, close_cycles);
     match &result {
+        Ok(_) if cli.flag("upgrade") == Some("skip") => println!("PASS: exact Dev archive; clean install only on X11 and Wayland. Upgrade not run."),
         Ok(_) => println!("PASS: exact installed archive; X11 and Wayland, clean and plain apt upgrade; all windows closed."),
         Err(_) => println!("FAIL: installed-package acceptance is incomplete; do not hand over this archive."),
     }
     result.map(|_| 0)
 }
 
+fn upgrade_archive(cli: &Cli, channel: &Channel) -> Res<Option<PathBuf>> {
+    match (cli.flag("upgrade"), cli.path("prior-archive")) {
+        (None, Some(prior)) => Ok(Some(prior)),
+        (Some("skip"), None) if channel.name == "dev" => Ok(None),
+        _ => Err("provide --prior-archive, or use --upgrade skip for an explicitly authorized Dev clean-only check".into()),
+    }
+}
+
 fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
-    let (Some(archive), Some(prior), Some(evidence)) = (
-        cli.path("archive"),
-        cli.path("prior-archive"),
-        cli.path("evidence"),
-    ) else {
-        return Err("--archive, --prior-archive and --evidence are required".into());
+    let prior = upgrade_archive(cli, channel)?;
+    let (Some(archive), Some(evidence)) = (cli.path("archive"), cli.path("evidence")) else {
+        return Err("--archive and --evidence are required".into());
     };
     // A diagnostic single-phase run; never acceptance evidence.
     let only = cli.flag("only-phase").filter(|p| !p.is_empty());
@@ -211,8 +217,7 @@ fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
     let archive = archive
         .canonicalize()
         .map_err(|e| format!("archive: {e}"))?;
-    let prior = prior
-        .canonicalize()
+    let prior = prior.map(|p| p.canonicalize()).transpose()
         .map_err(|e| format!("prior archive: {e}"))?;
     find_root(cli)?;
     let evidence = if evidence.is_absolute() {
@@ -226,7 +231,7 @@ fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
         .map_err(|e| e.to_string())?;
     std::fs::create_dir(&evidence).map_err(|e| format!("evidence directory must be new: {e}"))?;
     let archive_hash = sha_file(&archive)?;
-    let prior_hash = sha_file(&prior)?;
+    let prior_hash = prior.as_deref().map(sha_file).transpose()?;
     let native_engine = match cli.path("native-engine") {
         Some(p) => p,
         None => archive
@@ -239,9 +244,12 @@ fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
         format!("native fake engine peer is required beside the archive (or --native-engine): {e}")
     })?;
     let engine_hash = sha_file(&native_engine)?;
-    require_archives(channel, &[&archive, &prior])?;
+    let archives: Vec<&Path> = std::iter::once(archive.as_path()).chain(prior.as_deref()).collect();
+    require_archives(channel, &archives)?;
     let mut depends = depends_of(&archive)?;
-    depends.extend(depends_of(&prior)?);
+    if let Some(prior) = prior.as_deref() {
+        depends.extend(depends_of(prior)?);
+    }
     let python_allowed = depends.iter().any(|d| d.starts_with("python3"));
     let image = format!("cortex-installed-check:{}", &archive_hash[..16]);
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -313,7 +321,8 @@ fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
         ("channel", s(&channel.name)),
         ("package", s(&channel.package)),
         ("archive_sha256", s(&archive_hash)),
-        ("prior_sha256", s(&prior_hash)),
+        ("prior_sha256", prior_hash.as_deref().map(s).unwrap_or(Value::Null)),
+        ("upgrade_requested", b(prior.is_some())),
         ("image", s(image_id)),
         ("harness_sha256", harness),
         ("native_engine_sha256", s(&engine_hash)),
@@ -328,8 +337,9 @@ fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
         } else {
             vec![display]
         };
+        let modes: &[&str] = if prior.is_some() { &["clean", "upgrade"] } else { &["clean"] };
         for backend in backends {
-            for mode in ["clean", "upgrade"] {
+            for &mode in modes {
                 let folder = evidence.join(format!("{backend}-{mode}"));
                 std::fs::create_dir(&folder).map_err(|e| e.to_string())?;
                 chmod(&folder, 0o777)?; // Disposable container user writes only this evidence directory.
@@ -340,7 +350,10 @@ fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
                         if ro { ",readonly" } else { "" }
                     )
                 };
-                let id = run_ok(&[
+                let candidate_mount = mount(&archive, "/archives/candidate.deb", true);
+                let evidence_mount = mount(&folder, "/evidence", false);
+                let prior_mount = prior.as_deref().map(|p| mount(p, "/archives/prior.deb", true));
+                let mut argv = vec![
                     "docker",
                     "run",
                     "--detach",
@@ -354,13 +367,15 @@ fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
                     "--tmpfs",
                     "/tmp",
                     "--mount",
-                    &mount(&archive, "/archives/candidate.deb", true),
+                    &candidate_mount,
                     "--mount",
-                    &mount(&prior, "/archives/prior.deb", true),
-                    "--mount",
-                    &mount(&folder, "/evidence", false),
-                    &image,
-                ])?
+                    &evidence_mount,
+                ];
+                if let Some(prior_mount) = prior_mount.as_deref() {
+                    argv.extend(["--mount", prior_mount]);
+                }
+                argv.push(&image);
+                let id = run_ok(&argv)?
                 .stdout
                 .trim()
                 .to_string();
@@ -414,7 +429,7 @@ fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
             }
         }
         require(
-            sha_file(&archive)? == archive_hash && sha_file(&prior)? == prior_hash,
+            sha_file(&archive)? == archive_hash && prior.as_deref().map(sha_file).transpose()? == prior_hash,
             "archive changed during check",
         )?;
         require(
@@ -432,9 +447,11 @@ fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
         )?;
         Ok(())
     })();
-    let complete = outcome.is_ok() && only.is_none() && display == "both" && scenarios.len() == 4;
+    let complete = outcome.is_ok() && only.is_none() && display == "both"
+        && scenarios.len() == if prior.is_some() { 4 } else { 2 };
     result.set("scenarios", arr(scenarios));
-    result.set("accepted", b(complete));
+    result.set("accepted", b(complete && prior.is_some()));
+    result.set("clean_only_accepted", b(complete && prior.is_none()));
     write(&evidence.join("result.json"), &pretty_ascii(&result)?)?;
     outcome?;
     require(
@@ -446,6 +463,24 @@ fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_only_requires_an_explicit_dev_choice_and_no_prior() {
+        let dev = Channel::new("dev").unwrap();
+        let release = Channel::new("release").unwrap();
+        let parse = |args: &[&str]| Cli::parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        assert!(upgrade_archive(&parse(&[]), &dev).is_err());
+        assert_eq!(upgrade_archive(&parse(&["--upgrade", "skip"]), &dev).unwrap(), None);
+        assert!(upgrade_archive(&parse(&["--upgrade", "skip"]), &release).is_err());
+        assert!(upgrade_archive(&parse(&["--upgrade", "maybe"]), &dev).is_err());
+        assert!(upgrade_archive(&parse(&["--upgrade", "skip", "--prior-archive", "previous.deb"]), &dev).is_err());
+        for channel in [dev, release] {
+            assert_eq!(
+                upgrade_archive(&parse(&["--prior-archive", "previous.deb"]), &channel).unwrap(),
+                Some(PathBuf::from("previous.deb"))
+            );
+        }
+    }
 
     #[test]
     fn removal_error_requires_exact_docker_confirmation_of_absence() {

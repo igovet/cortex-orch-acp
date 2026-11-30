@@ -244,6 +244,8 @@ pub fn worker_ending_class(cause: &str, facts: &Value) -> &'static str {
 mod external_probe;
 pub(crate) use external_probe::probe_external;
 
+pub use crate::machine::config_action::bundled_preset_baseline;
+
 /// Generate the absent first-run profile from routing/defaults/MCP/connections
 /// bytes. The caller owns the configuration lock and no-replacement publication;
 /// this function has no filesystem or engine effects. Custom settings return None.
@@ -340,6 +342,18 @@ pub(crate) struct Runtime {
     /// Whether a driver's end starts a continuation follower (the no-stop policy).
     /// Only scheduler fixtures that drive every pass themselves turn it off.
     pub(super) followers: std::sync::atomic::AtomicBool,
+}
+
+/// Prompt for the coordinator continuation boundary. Planning is a fresh plan
+/// boundary (including after an accepted replan); `replan_request` is only a
+/// recovery/escalation action and must not be suggested again from PLANNING.
+pub(crate) fn coordinator_continuation_prompt(state: &str) -> String {
+    let action = if state == "PLANNING" {
+        "You are at a planning boundary. Read the relevant retained reports and page sources on demand until the evidence needed for the next plan is complete, then submit plan_submit for the remaining outcomes. Do not send replan_request: this turn already follows an accepted planning/replan transition. A plan may preserve completed outcomes by id and must include every unresolved verification command."
+    } else {
+        "When any outcome is not done, do not synthesize: continue with replan_request and a plan that delivers the remaining outcomes (the capsule's plan_summary.outcomes lists every outcome verbatim; a new plan keeps each by its id)."
+    };
+    format!("Continue from the retained-state capsule. First compare the verified work with the original goal, the owner's messages and every plan outcome. Reconcile with synthesis_submit only when every outcome is done; {action} Ask a structured user question only for a decision about the work itself (never about runtime failures, retries or limits) and keep working on everything it does not block, propose a scoped repair plan for failing project code and keep each unresolved verification command in it (plan_summary.required_verification lists their argv verbatim; the runtime appends any you leave out). Use verification_submit only to correct the verification procedure or rerun the reviewed work. Never certify missing evidence.")
 }
 struct Pump {
     cancel: watch::Sender<bool>,
@@ -1090,11 +1104,14 @@ impl Runtime {
                         ('PLAN_ACCEPTED','VERIFICATION_PASSED','VERIFICATION_FAILED','REPLAN_REQUEST_ACCEPTED','USER_ANSWER_RECEIVED','USER_STEERING','AUTOMATIC_RESUMED','OWNER_TASK_RESUMED')),0)",(&t,&t),|r|r.get(0))?;
                     if count>=3 { return Err(CoreError::Refused("coordinator_no_progress_limit")); }
                     let messages=cortex_core::lifecycle::steering::deliver_tx(db,&t)?;
-                    cortex_core::lifecycle::event_tx(db,&t,"NATIVE_COORDINATOR_CONTINUED",json!({"state":cortex_core::lifecycle::domain::task_tx(db,&t)?.0}))?;
-                    Ok(messages)
+                    let state = cortex_core::lifecycle::domain::task_tx(db,&t)?.0;
+                    cortex_core::lifecycle::event_tx(db,&t,"NATIVE_COORDINATOR_CONTINUED",json!({"state":state}))?;
+                    Ok((messages, state))
                 })?.await.map_err(|_|CoreError::Refused("native_host_closed"))??;
-                let mut prompt = String::from("Continue from the retained-state capsule. First compare the verified work with the original goal, the owner's messages and every plan outcome. Reconcile with synthesis_submit only when every outcome is done; when any is not done, do not synthesize: continue with replan_request and a plan that delivers the remaining outcomes (the capsule's plan_summary.outcomes lists every outcome verbatim; a new plan keeps each by its id). Ask a structured user question only for a decision about the work itself (never about runtime failures, retries or limits) and keep working on everything it does not block, propose a scoped repair plan for failing project code and keep each unresolved verification command in it (plan_summary.required_verification lists their argv verbatim; the runtime appends any you leave out). Use verification_submit only to correct the verification procedure or rerun the reviewed work. Never certify missing evidence.");
-                if step["state"] != "RECONCILING" {
+                let (messages, continuation_state) = messages;
+                let continuation_state = continuation_state.as_str();
+                let mut prompt = coordinator_continuation_prompt(continuation_state);
+                if continuation_state != "RECONCILING" {
                     prompt.push_str(&self.recovery_failure_guidance(task).await?);
                 }
                 if !messages.is_empty() {

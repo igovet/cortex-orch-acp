@@ -39,25 +39,28 @@ fn depth(v: &Value) -> usize {
 
 /// Reject the whole batch, naming the first offending location, before anything runs.
 /// `offered` is the channel's effective tool list (what tools/list returns).
-pub(crate) fn preflight(offered: &[Value], args: &Value) -> Result<(), (&'static str, String)> {
+pub(crate) fn preflight<'a>(
+    offered: &[Value],
+    args: &'a Value,
+) -> Result<(), (&'static str, String, Option<(&'a str, &'static str)>)> {
     if serde_json::to_vec(args)
         .map(|b| b.len())
         .unwrap_or(usize::MAX)
         > REQUEST_BYTES
     {
-        return Err(("request_too_large", "calls".into()));
+        return Err(("request_too_large", "calls".into(), None));
     }
     if depth(args) > DEPTH {
-        return Err(("invalid_arguments", "calls".into()));
+        return Err(("invalid_arguments", "calls".into(), None));
     }
     let calls = args["calls"]
         .as_array()
-        .ok_or(("invalid_arguments", "calls".to_owned()))?;
+        .ok_or(("invalid_arguments", "calls".to_owned(), None))?;
     let mut seen = std::collections::BTreeSet::new();
     for (index, call) in calls.iter().enumerate() {
         let id = call["id"].as_str().unwrap_or("");
         if !seen.insert(id.to_owned()) {
-            return Err(("invalid_arguments", format!("calls[{index}].id")));
+            return Err(("invalid_arguments", format!("calls[{index}].id"), None));
         }
         let name = call["tool"].as_str().unwrap_or("");
         let Some(tool) = offered
@@ -65,10 +68,14 @@ pub(crate) fn preflight(offered: &[Value], args: &Value) -> Result<(), (&'static
             .find(|t| t["name"] == name)
             .filter(|_| READS.contains(&name))
         else {
-            return Err(("tool_not_available", format!("calls[{index}].tool")));
+            return Err(("tool_not_available", format!("calls[{index}].tool"), None));
         };
-        if cortex_engine::schema::validate(&tool["inputSchema"], &call["arguments"]).is_err() {
-            return Err(("invalid_arguments", format!("calls[{index}].arguments")));
+        if let Err(error) = cortex_engine::schema::validate(&tool["inputSchema"], &call["arguments"]) {
+            let (field, reason) = match error {
+                cortex_engine::Error::InvalidField { field, reason } => (field, reason),
+                _ => ("arguments".into(), "invalid_arguments"),
+            };
+            return Err(("invalid_arguments", format!("calls[{index}].{field}"), Some((name, reason))));
         }
     }
     Ok(())
@@ -105,7 +112,7 @@ mod tests {
         preflight(&coordinator, &planning).unwrap();
         assert_eq!(
             preflight(&offered, &planning),
-            Err(("tool_not_available", "calls[0].tool".to_owned()))
+            Err(("tool_not_available", "calls[0].tool".to_owned(), None))
         );
         // A batchable tool keeps its own argument contract.
         assert_eq!(
@@ -113,11 +120,14 @@ mod tests {
                 &offered,
                 &json!({"calls":[{"id":"g","tool":"project_git","arguments":{"kind":"push","request_key":"k"}}]})
             ),
-            Err(("invalid_arguments", "calls[0].arguments".to_owned()))
+            Err(("invalid_arguments", "calls[0].arguments.kind".to_owned(), Some(("project_git", "invalid_enum"))))
         );
-        // Every advertised read_batch enum lists only batchable tools that catalogue serves.
+        // Every advertised member schema is exactly its direct contract, even
+        // for narrowed stages. Test the same schema that tools/list exposes.
         for (role, profile, stage) in [
             ("coordinator", None, None),
+            ("coordinator", None, Some("owner_decision")),
+            ("coordinator", None, Some("active_steering")),
             ("worker", Some("worker-backend-dev"), Some("review")),
             (
                 "worker",
@@ -127,44 +137,50 @@ mod tests {
         ] {
             let tools = cortex_engine::schema::catalogue(role, profile, stage).unwrap();
             let batch = tools.iter().find(|t| t["name"] == "read_batch").unwrap();
-            for name in batch["inputSchema"]["properties"]["calls"]["items"]["properties"]["tool"]
-                ["enum"]
-                .as_array()
-                .unwrap()
-            {
-                let name = name.as_str().unwrap();
-                assert!(READS.contains(&name), "{name}");
-                assert!(
-                    tools.iter().any(|t| t["name"] == name),
-                    "{role} {profile:?}: {name}"
-                );
+            let items = &batch["inputSchema"]["properties"]["calls"]["items"];
+            let names = items["properties"]["tool"]["enum"].as_array().unwrap();
+            let branches = items["allOf"].as_array().unwrap();
+            assert_eq!(names.len(), branches.len());
+            assert!(serde_json::to_vec(batch).unwrap().len() < 32768);
+            for (name, branch) in names.iter().zip(branches) {
+                assert!(READS.contains(&name.as_str().unwrap()), "{name}");
+                let direct = tools.iter().find(|t| t["name"] == *name).unwrap();
+                assert_eq!(branch["if"]["properties"]["tool"]["enum"], json!([name]));
+                assert_eq!(branch["then"]["properties"]["arguments"], direct["inputSchema"]);
             }
+            let example = &batch["inputSchema"]["examples"][0];
+            cortex_engine::schema::validate(&batch["inputSchema"], example).unwrap();
+            preflight(&tools, example).unwrap();
         }
-        for (args, code, field) in [
+        for (args, code, field, member) in [
             (
                 json!({"calls":[{"id":"a","tool":"project_write","arguments":{"path":"x"}}]}),
                 "tool_not_available",
                 "calls[0].tool",
+                None,
             ),
             (
                 json!({"calls":[{"id":"a","tool":"list_reports","arguments":{}},{"id":"a","tool":"list_reports","arguments":{}}]}),
                 "invalid_arguments",
                 "calls[1].id",
+                None,
             ),
             (
                 json!({"calls":[{"id":"a","tool":"read_report","arguments":{"report_id":"bad"}}]}),
                 "invalid_arguments",
-                "calls[0].arguments",
+                "calls[0].arguments.report_id",
+                Some(("read_report", "string_length")),
             ),
             (
                 json!({"calls":[{"id":"a","tool":"read_report","arguments":{"cursor":"x".repeat(40000)}}]}),
                 "request_too_large",
                 "calls",
+                None,
             ),
         ] {
             assert_eq!(
                 preflight(&offered, &args),
-                Err((code, field.to_owned())),
+                Err((code, field.to_owned(), member)),
                 "{args}"
             );
         }

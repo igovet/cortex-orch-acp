@@ -11,7 +11,7 @@ use crate::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub fn task_tx(db: &Connection, task: &str) -> CoreResult<(TaskState, i64)> {
     let row: Option<(String, i64)> = db
@@ -948,6 +948,47 @@ pub fn propose_replan_tx(
         if super::automatic::held(db, task)? {
             return refuse("automatic_continuation_pending");
         }
+        // A coordinator may submit a fresh replan directly after each accepted
+        // plan, bypassing `return_to_coordinator_tx`'s return budget. Keep one
+        // unresolved handoff from becoming unbounded revision churn. Only a
+        // real result/check for the handoff node, owner input or a new binding
+        // can advance this narrow budget.
+        if operation == "replan_request" {
+            if state == TaskState::Planning {
+                let latest_replan: i64 = db.query_row(
+                    "SELECT coalesce(max(id),0) FROM runtime_events WHERE task_id=? AND type='REPLAN_REQUEST_ACCEPTED'",
+                    [task], |r| r.get(0),
+                )?;
+                let latest_plan_or_owner: i64 = db.query_row(
+                    "SELECT coalesce(max(id),0) FROM runtime_events WHERE task_id=?
+                     AND type IN ('PLAN_ACCEPTED','USER_ANSWER_RECEIVED','WORKER_USER_ANSWER_RECEIVED','USER_STEERING','TASK_REOPENED')",
+                    [task], |r| r.get(0),
+                )?;
+                let latest_continuation: i64 = db.query_row(
+                    "SELECT coalesce(max(id),0) FROM runtime_events WHERE task_id=? AND type='NATIVE_COORDINATOR_CONTINUED'",
+                    [task], |r| r.get(0),
+                )?;
+                // Only a confirmed runtime continuation makes the next request
+                // redundant. Legacy/core fixtures may record accepted replans
+                // directly while exercising the handoff budget; those remain
+                // eligible and are bounded by replan_forward_progress below.
+                if latest_replan > latest_plan_or_owner && latest_continuation > latest_replan {
+                    return refuse("replan_already_pending");
+                }
+            }
+            if let Some((_, _, forward_progress)) = replan_forward_progress(db, task)? {
+                let owner_input: i64 = db.query_row(
+                "SELECT coalesce(max(id),0) FROM runtime_events WHERE task_id=?
+             AND type IN ('USER_ANSWER_RECEIVED','WORKER_USER_ANSWER_RECEIVED','USER_STEERING','TASK_REOPENED')",
+                    [task],
+                    |r| r.get(0),
+                )?;
+                let repeats = replan_handoff_count(db, task, owner_input)?;
+                if !forward_progress && repeats >= 3 {
+                    return super::automatic::replan_limit_question_tx(db, task, revision, repeats + 1);
+                }
+            }
+        }
         if operation == "scope_request" {
             let paths = proposal["scope"]
                 .as_array()
@@ -984,6 +1025,13 @@ pub fn propose_replan_tx(
         let consulted = consultation_identity.is_some();
         let receipt = json!({"accepted":true,"state":"RECOVERING","decision":if consulted{"senior_consultation"}else{"replan"},"scope_granted":false});
         let mut recorded = json!({"operation":operation,"proposal":proposal,"revision":revision,"decision":receipt});
+        if operation == "replan_request" {
+            if let Some((handoff_id, node, forward_progress)) = replan_forward_progress(db, task)? {
+                recorded["handoff_id"] = json!(handoff_id);
+                recorded["handoff_node"] = json!(node);
+                recorded["forward_progress"] = json!(forward_progress);
+            }
+        }
         if let Some(identity) = consultation_identity {
             recorded["consultation_identity"] = identity;
         }
@@ -991,6 +1039,97 @@ pub fn propose_replan_tx(
         Ok(receipt)
     })
 }
+
+/// Count unresolved failed-handoff identities in the current owner-input
+/// window. Older accepted replan events did not retain `handoff_id`; recover
+/// those only when a preceding failed handoff can be identified. Modern
+/// replans without a failed handoff are not charged to this guard.
+fn replan_handoff_count(db: &Connection, task: &str, after: i64) -> CoreResult<i64> {
+    let mut latest: HashMap<String, bool> = HashMap::new();
+    let failed_assignments: HashSet<String> = {
+        let mut stmt = db.prepare(
+            "SELECT assignment_ref FROM runtime_nodes WHERE task_id=?
+             AND status='failed' AND assignment_ref IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([task], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<HashSet<_>>>()?
+    };
+    let returns: Vec<(i64, Option<String>)> = {
+        let mut stmt = db.prepare(
+            "SELECT id,json_extract(payload_json,'$.handoff.assignment_ref')
+             FROM runtime_events WHERE task_id=? AND type='RETURNED_TO_COORDINATOR'
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map([task], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let mut stmt = db.prepare(
+        "SELECT id,payload_json FROM runtime_events WHERE task_id=?
+         AND type='REPLAN_REQUEST_ACCEPTED' AND id>? ORDER BY id",
+    )?;
+    let events = stmt.query_map((task, after), |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for event in events {
+        let (event_id, raw) = event?;
+        let payload: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        if payload["operation"] != "replan_request" {
+            continue;
+        }
+        let identity = if let Some(handoff) = payload["handoff_id"].as_i64() {
+            Some(format!("handoff:{handoff}"))
+        } else {
+            // The newest preceding return is authoritative. Do not walk back
+            // to an older failed handoff across a newer nonfailed return.
+            let index = returns.partition_point(|(return_id, _)| *return_id < event_id);
+            index.checked_sub(1).and_then(|i| {
+                let (return_id, assignment) = &returns[i];
+                assignment.as_deref().filter(|a| failed_assignments.contains(*a))?;
+                Some(format!("handoff:{return_id}"))
+            })
+        };
+        if let Some(identity) = identity {
+            latest.insert(identity, payload["forward_progress"].as_bool().unwrap_or(false));
+        }
+    }
+    Ok(latest.values().filter(|progress| !**progress).count() as i64)
+}
+
+/// Whether the latest coordinator handoff has made forward progress on the
+/// blocked node. A completed/check-passed event for another node does not reset
+/// this narrow budget; a real result for the blocked node does.
+fn replan_forward_progress(db: &Connection, task: &str) -> CoreResult<Option<(i64, String, bool)>> {
+    let handoff: Option<(i64, Option<String>)> = db
+        .query_row(
+            "SELECT e.id,json_extract(e.payload_json,'$.handoff.assignment_ref')
+             FROM runtime_events e WHERE e.task_id=? AND e.type='RETURNED_TO_COORDINATOR'
+             ORDER BY e.id DESC LIMIT 1",
+            [task],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((handoff_id, Some(assignment))) = handoff else { return Ok(None) };
+    let node: Option<(String, String)> = db
+        .query_row(
+            "SELECT node_id,status FROM runtime_nodes WHERE task_id=? AND assignment_ref=?",
+            (task, assignment),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((node, status)) = node else { return Ok(None) };
+    // Only an actually failed node is an eligible handoff. A cancelled or merely
+    // assigned node is not evidence that a repeated replan made no progress.
+    if status != "failed" {
+        return Ok(None);
+    }
+    Ok(Some((handoff_id, node.clone(), db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='TASK_PROGRESS'
+           AND id>? AND json_extract(payload_json,'$.node')=?)",
+        (task, handoff_id, node),
+        |r| r.get(0),
+    )?)))
+}
+
 /// Bounds per plan/user guidance and across plans. A new plan alone cannot reset
 /// the autonomous budget (state.py:2152-2192).
 pub fn return_to_coordinator_tx(

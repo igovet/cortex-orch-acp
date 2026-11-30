@@ -141,6 +141,12 @@ fn owner_restart_sandbox_drift_and_degenerate_endings_are_classified() {
         worker_ending_class("native_turn_outcome_unknown", &f),
         "transport_failure"
     );
+    let mut auth = f.clone();
+    auth["transport_close"] = json!("authority_refused");
+    assert_eq!(
+        worker_ending_class("native_turn_outcome_unknown", &auth),
+        "transport_failure"
+    );
     let mut drift_only = f.clone();
     drift_only["sandbox_unavailable"] = json!(false);
     assert_eq!(

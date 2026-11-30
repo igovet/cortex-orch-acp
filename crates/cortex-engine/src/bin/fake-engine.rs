@@ -234,8 +234,10 @@ async fn steering_fixture(server: &Value, snapshot: &Value) -> String {
                 "request_key":"cycle","expected_plan":snapshot["plan_digest"],"plan":cycle}});
             let refused = rpc(&mut input, &mut output, 10, "tools/call", cyclic).await;
             assert!(refused.to_string().contains("dependency_cycle"), "{refused}");
+            let third = plan["tasks"].as_array().unwrap().iter().find(|n| n["id"] == "third").unwrap();
             let routed = json!({"name":"steer_plan","arguments":{"source_request":request,
-                "request_key":"amend","expected_plan":snapshot["plan_digest"],"plan":plan}});
+                "request_key":"amend","expected_plan":snapshot["plan_digest"],
+                "changes":{"cancel_tasks":["obsolete"],"upsert_tasks":[third]}}});
             let amended = rpc(&mut input, &mut output, 4, "tools/call", routed.clone()).await;
             assert_eq!(amended["result"]["structuredContent"]["changed"], true, "{amended}");
             assert_eq!(amended["result"]["structuredContent"]["nodes"],
@@ -1811,6 +1813,10 @@ pub async fn main() {
                         "write_report",
                         "list_reports",
                         "read_report",
+                        "read_workspace_item",
+                        "release_verification_set",
+                        "workspace_task_create_propose",
+                        "workspace_task_edit_propose",
                         "read_draft",
                         "tools_discover",
                         "outside_command",

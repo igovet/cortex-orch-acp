@@ -1,10 +1,10 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://cortex.local/workspace/wire-1.15.schema.json",
+  "$id": "https://cortex.local/workspace/wire-1.16.schema.json",
   "title": "Cortex Workspace wire subset",
   "x-wire-version": {
     "major": 1,
-    "minor": 15
+    "minor": 16
   },
   "x-mapping-version": "1",
   "x-limits": {
@@ -60,6 +60,28 @@
     "repo.lsp.settings": { "params": "CodeLspSettingsParams", "result": "CodeLspSettingsResult" }
   },
   "$defs": {
+    "AuxiliaryModelChoice": {
+      "type": "object",
+      "properties": {
+        "engine": { "enum": ["claude-agent-acp", "codex-acp"] },
+        "model": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "effort": { "anyOf": [{ "type": "string", "minLength": 1, "maxLength": 128 }, { "type": "null" }] }
+      },
+      "required": ["engine", "model", "effort"],
+      "additionalProperties": false
+    },
+    "AuxiliaryModelOverrides": {
+      "type": "object",
+      "properties": {
+        "title": { "$ref": "#/$defs/AuxiliaryModelChoice" },
+        "sprint_title": { "$ref": "#/$defs/AuxiliaryModelChoice" },
+        "commit": { "$ref": "#/$defs/AuxiliaryModelChoice" },
+        "squash": { "$ref": "#/$defs/AuxiliaryModelChoice" },
+        "push": { "$ref": "#/$defs/AuxiliaryModelChoice" },
+        "question_translation": { "$ref": "#/$defs/AuxiliaryModelChoice" }
+      },
+      "additionalProperties": false
+    },
     "CodeLspDocumentId": {
       "type": "string",
       "pattern": "^[0-9a-f]{64}$"

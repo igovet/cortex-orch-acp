@@ -35,7 +35,7 @@ export interface PhoneShell {
   version: string;
   deviceName: string;
 }
-/** The words the phone hands to Android, in the interface's language: the ongoing notification, each channel's name and note, and
+/** The words the phone hands to Android, in English like all Workspace chrome: the ongoing notification, each channel's name and note, and
  *  the title of each kind of moment. */
 export type PhoneNotificationWords = {
   ongoingTitle: string; ongoingText: string;

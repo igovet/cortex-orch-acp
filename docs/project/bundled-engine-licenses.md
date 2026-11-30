@@ -8,6 +8,16 @@ Linux x64/arm64 archive hashes are committed in
 [`node-checksums.json`](../../packaging/engines/node-checksums.json).
 OpenCode is not included. System libraries remain apt dependencies, not vendored files.
 
+## Built-in MCP assets
+
+The Workspace package keeps the upstream licence and third-party notices for
+codebase-memory-mcp in `engines/mcp/` and the headless Chromium notices in
+`engines/mcp/chromium/LICENSE.headless_shell`. The Playwright MCP, Playwright and
+Playwright Core npm distributions declare Apache-2.0 and ship their original
+licence files in `engines/node_modules`. The versions and native archive hashes
+are recorded in [the MCP asset pins](../../packaging/engines/mcp-pins.json). These
+three npm distributions are additional to the engine-only inventory below.
+
 ## Public distribution: owner risk decision (2026-11-06)
 
 The owner reviewed Anthropic's published terms and decided to publish the bundled

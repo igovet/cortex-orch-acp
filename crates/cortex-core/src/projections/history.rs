@@ -201,6 +201,11 @@ fn detail(update: &Value) -> Value {
     if let Some(s) = field(update, "failure").filter(|s| !s.trim().is_empty()) {
         d["failure"] = json!(s.chars().take(1000).collect::<String>());
     }
+    if operation == "read_batch" {
+        if let Some(s) = field(update, "batchNotice").filter(|s| !s.trim().is_empty()) {
+            d["batchNotice"] = json!(s.chars().take(300).collect::<String>());
+        }
+    }
     let edit = !private
         && (kind == "edit"
             || matches!(

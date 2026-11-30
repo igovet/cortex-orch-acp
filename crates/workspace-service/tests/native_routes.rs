@@ -2293,61 +2293,48 @@ fn escalation_quota_failover_stays_at_the_target_tier_then_one_adjacent_tier() {
 }
 
 #[test]
-fn mandatory_review_blocks_off_list_failover_that_an_ordinary_audit_may_use() {
+fn mandatory_review_uses_an_available_configured_engine_after_an_outage() {
     let f = Fixture::new();
     let mut rules = f.parity();
-    rules["models"]["codex-acp"]["policy"]["sol"]["preferred_for"] = json!(["review"]);
+    rules["models"]["claude-agent-acp"]["policy"]["sonnet"]["preferred_for"] = json!(["review"]);
     f.write("config/cortex/routing.json", &rules);
     let resolver = f.load().unwrap();
-    for (reason, allowed) in [("provider_outage", true), ("quality_failure", false)] {
+    let sonnet = resolver.choose("worker-code-reviewer", &json!({}), &Default::default(), false, None).unwrap();
+    assert_eq!(sonnet.model(), "sonnet");
+    for reason in ["engine_authentication_required", "provider_outage", "quality_failure"] {
         let evidence = cortex_core::routing::Evidence {
-            unavailable: vec![json!({"connection_id":"cn_fixture","model":"sol","reason":reason})],
+            unavailable: vec![json!({"connection_id":sonnet.connection(),"reason":reason})],
             ..Default::default()
         };
-        assert_eq!(
-            code(resolver.choose("worker-code-reviewer", &json!({}), &evidence, false, None)),
-            "no_model_listed_for_work_kind"
-        );
-        let preview = resolver
-            .previews(
-                &json!({"tasks":[{"id":"review","role":"code-reviewer","model":"claude-agent-acp/sonnet"}]}),
-                &evidence,
-            )
-            .unwrap();
-        assert_eq!(
-            preview[0]["preview_status"],
-            "no_model_listed_for_work_kind"
-        );
-        assert_eq!(
-            preview[0]["preview_note"],
-            "No usable model is listed for review work (target tier: standard)."
-        );
-
-        // The same available standard-tier model is a legal outage substitute
-        // for ordinary work classified as review, not for mandatory review.
-        let selected = resolver.choose(
-            "worker-accessibility-auditor",
-            &json!({}),
-            &evidence,
-            false,
-            None,
-        );
-        if allowed {
-            let selected = selected.unwrap();
-            assert_eq!(selected.model(), "sonnet");
-            assert_eq!(
-                selected.decision["review_route"]["rule"],
-                "availability_failover"
-            );
-            assert_eq!(
-                selected.decision["availability_failover"]["unavailable_listed_routes"][0]
-                    ["reason"],
-                "provider_route_failure"
-            );
-        } else {
+        let selected = resolver.choose("worker-code-reviewer", &json!({}), &evidence, false, None);
+        if reason == "quality_failure" {
             assert_eq!(code(selected), "no_model_listed_for_work_kind");
+        } else {
+            let selected = selected.unwrap();
+            assert_eq!(selected.engine(), "codex-acp");
+            assert_eq!(selected.decision["work_kind_policy"]["mode"], "availability_failover");
+            assert_eq!(selected.decision["review_route"]["rule"], "no_authors");
+            let independent = resolver.choose("worker-code-reviewer",
+                &json!({"avoid_routes":[{"engine":"codex-acp","model":"sol","changes":1}]}),
+                &evidence, false, None).unwrap();
+            assert_eq!(independent.model(), "luna");
+            assert_eq!(independent.decision["review_route"]["rule"], "different_from_all_authors");
         }
     }
+    let registry = f.base.join("config/cortex/connections.json");
+    let mut connections: Value = serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
+    connections["connections"]["cn_claude"]["auth_observed_at_ms"] = json!(5000);
+    f.write("config/cortex/connections.json", &connections);
+    let refreshed = f.load().unwrap();
+    for (failed_at, expected) in [(4999, "claude-agent-acp"), (5001, "codex-acp")] {
+        let evidence = cortex_core::routing::Evidence {
+            unavailable: vec![json!({"connection_id":"cn_claude","reason":"engine_authentication_required","observed_at_ms":failed_at})],
+            ..Default::default()
+        };
+        let selected = refreshed.choose("worker-code-reviewer", &json!({}), &evidence, false, None).unwrap();
+        assert_eq!(selected.engine(), expected);
+    }
+
 }
 
 #[test]

@@ -19,7 +19,8 @@ task's state, plan, progress, files or project store.
   minus button, collapses it to a pill in the bottom right corner that reads **Side chat (n)** with
   the number of kept exchanges; the cross closes it. Place, size and the open or collapsed state are
   remembered for the next task and the next launch (local UI preferences, `cw.ws.sideChat`).
-- The header says **Doesn't affect the task** (Russian UI: **Побочный чат**, **Не влияет на задачу**).
+- The header says **Doesn't affect the task**. Like all Workspace chrome it stays English whatever
+  the coordinator's reply language; only the conversation itself follows that language.
 - On a phone the panel is a bottom sheet across the screen, without drag or resize.
 - Model and effort start at the task's coordinator route (the task's own choice, or the machine
   default it uses) and can be switched in the panel, with the same model and effort pickers as the

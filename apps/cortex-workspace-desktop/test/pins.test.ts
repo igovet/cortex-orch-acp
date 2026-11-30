@@ -27,7 +27,8 @@ function fixture(): string {
   const members = [...(/members = \[([^\]]*)\]/.exec(manifest)?.[1] ?? "").matchAll(/"([^"]+)"/g)].map((m) => m[1]);
   const files = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "pinned-dependencies.json"];
   files.push(...members.map((member) => `${member}/Cargo.toml`));
-  files.push(...[...desktops, editor].flatMap((dir) => ["package.json", "package-lock.json"].map((name) => `${dir}/${name}`)));
+  files.push(...[...desktops, editor, "packaging/engines"].flatMap((dir) => ["package.json", "package-lock.json"].map((name) => `${dir}/${name}`)));
+  files.push(...["mcp-pins.json", "lsp-pins.json", "node-checksums.json"].map((name) => `packaging/engines/${name}`));
   for (const name of files) {
     mkdirSync(dirname(join(target, name)), { recursive: true });
     copyFileSync(join(root, name), join(target, name));

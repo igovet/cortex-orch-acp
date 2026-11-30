@@ -17,25 +17,43 @@ const left = (ms: number) => { const m = Math.max(0, Math.ceil(ms / 60000)); ret
  */
 export function SudoPrompts() {
   const ws = useWs();
-  const [prompts, setPrompts] = createSignal<SudoPrompt[]>([]);
+  const [promptIds, setPromptIds] = createSignal<string[]>([]);
+  const [promptById, setPromptById] = createSignal(new Map<string, SudoPrompt>());
   const [phoneAnswers, setPhoneAnswers] = createSignal(true);
   const [now, setNow] = createSignal(Date.now());
   let reading = false;
   const read = () => {
     if (reading || ws.store.connection().state !== "connected") return;
     reading = true;
-    void ws.store.sudoPrompts().then(next => { if (next) { setPrompts(next.prompts); setPhoneAnswers(next.phoneAnswers); } else setPrompts([]); }, () => {})
+    void ws.store.sudoPrompts().then(next => {
+      if (next) {
+        const nextById = new Map(next.prompts.map(prompt => [prompt.promptId, prompt]));
+        setPromptById(nextById);
+        setPromptIds(next.prompts.map(prompt => prompt.promptId));
+        setPhoneAnswers(next.phoneAnswers);
+      } else {
+        setPromptById(new Map());
+        setPromptIds([]);
+      }
+    }, () => {})
       .finally(() => { reading = false; setNow(Date.now()); });
   };
   read();
   const timer = setInterval(read, SUDO_POLL_MS);
   onCleanup(() => clearInterval(timer));
   const phone = () => ws.shell.kind === "phone";
-  const open = () => prompts().filter(p => p.expiresAt > now());
-  const closed = (promptId: string) => setPrompts(list => list.filter(p => p.promptId !== promptId));
+  const open = () => promptIds().filter(promptId => (promptById().get(promptId)?.expiresAt ?? 0) > now());
+  const closed = (promptId: string) => {
+    setPromptById(current => {
+      const next = new Map(current);
+      next.delete(promptId);
+      return next;
+    });
+    setPromptIds(ids => ids.filter(id => id !== promptId));
+  };
   return <Show when={open().length > 0}>
     <div class="sudo-stack" data-shell={phone() ? "phone" : undefined}>
-      <For each={open()}>{p => <SudoCard prompt={p} now={now()} blocked={phone() && !phoneAnswers()} onClosed={() => { closed(p.promptId); read(); }} />}</For>
+      <For each={open()}>{promptId => <Show when={promptById().get(promptId)}>{p => <SudoCard prompt={p()} now={now()} blocked={phone() && !phoneAnswers()} onClosed={() => { closed(promptId); read(); }} />}</Show>}</For>
     </div>
   </Show>;
 }
@@ -69,7 +87,7 @@ function SudoCard(props: { prompt: SudoPrompt; now: number; blocked: boolean; on
     <Show when={props.prompt.cwd}>{cwd => <span class="cap faint mono trunc">in {cwd()}</span>}</Show>
     <p class="cap muted">Only this command waits. The password goes to sudo on the machine and is not saved or shown to the model.</p>
     <Show when={!props.blocked} fallback={<div class="note-box plain" role="status"><I n="alert" s={14} class="faint" /><span>Passwords and tokens from phones are turned off on the computer. Answer on the computer, or cancel.</span></div>}>
-      <input ref={field} class="inp" type="password" aria-label="Sudo password" placeholder={props.prompt.prompt || "Password"} autocomplete="off" autocapitalize="off" spellcheck={false} enterkeyhint="send" />
+      <input ref={field} class="inp" type="password" aria-label="Sudo password" placeholder="Password" autocomplete="off" autocapitalize="off" spellcheck={false} enterkeyhint="send" />
     </Show>
     <Show when={problem()}>{why => <div class="cap st-warn" role="alert">{why()}</div>}</Show>
     <ActionBar place="card">

@@ -16,12 +16,13 @@ use cortex_engine::engine::PermissionDecision;
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{atomic::{AtomicBool, AtomicUsize, Ordering}, Arc},
     time::Duration,
 };
 use tokio::{
@@ -328,6 +329,16 @@ pub(super) fn read_output(
         AND (owner_scope=? OR owner_scope=? OR EXISTS(SELECT 1 FROM trusted_channels old WHERE old.task_id=l.task_id
             AND old.channel_id=l.owner_scope AND ((?='coordinator' AND old.role='coordinator') OR old.assignment_id=?)))",
         rusqlite::params![i.task,id,c.channel_id,c.channel_id,scope,scope,i.assignment],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?)))?))?;
+    if let Some(binding) = hash.as_deref().and_then(|h| h.strip_prefix("late_pending:")) {
+        let owner: Option<Value> = serde_json::from_str(binding).ok();
+        let live = owner.as_ref().and_then(|v| u32::try_from(v["pid"].as_u64()?).ok())
+            .and_then(process_identity);
+        return Err(CoreError::Refused(if live.is_some() && live == owner {
+            "late_output_pending"
+        } else {
+            "late_output_interrupted"
+        }));
+    }
     if file.contains('/') || file.contains("..") {
         return Err(CoreError::Refused("invalid_output"));
     }
@@ -510,12 +521,22 @@ pub(super) async fn outside_capture(
     );
     let id = format!("lo_{}", &crate::native_effects::identity()?[..12]);
     let filename = format!("{id}.bin");
+    let late_id = format!("{id}-late");
+    let late_filename = format!("{late_id}.bin");
     let file = OpenOptions::new()
         .create_new(true)
         .write(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(dir.join(&filename))?;
+    let late_file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join(&late_filename))?;
+    let late = Arc::new(LateCapture::new(late_file));
+    late.configure(executor.clone(), task.clone(), credential.channel_id.clone(), late_id.clone(), dir.join(&late_filename));
     let t = task.clone();
     let r = reference.clone();
     let a = argv.clone();
@@ -613,7 +634,7 @@ pub(super) async fn outside_capture(
     } else {
         None
     };
-    let _scratch = scratch;
+    let scratch = scratch.map(Arc::new);
     let mut cmd = c;
     if let Some(channel) = &askpass {
         cmd.envs(channel.env());
@@ -630,7 +651,7 @@ pub(super) async fn outside_capture(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .process_group(0);
-    let output = Arc::new(Mutex::new(file));
+    let output = Arc::new(Mutex::new(Some(file)));
     let deadline = Duration::from_secs(args["timeout_seconds"].as_u64().unwrap_or(600));
     let result=async{
         // Worktree observation and askpass setup can outlast an owner decision.
@@ -641,19 +662,41 @@ pub(super) async fn outside_capture(
             crate::native_access::still_confirmed(db, &c, &mode)
         })?).await.is_ok();
         if !live || *cancel.borrow() {
-            return Ok((None, None, Some("authority_changed")));
+            return Ok((None, None, Some("authority_changed"), true, None));
         }
         if *stopped.borrow() {
-            return Ok((None, None, Some("owner_stopped")));
+            return Ok((None, None, Some("owner_stopped"), true, None));
         }
         launch.released();
         let mut child=cmd.spawn()?;let pid=child.id().unwrap();let mut group=Group(Some(pid));
-        retain_process(&executor,&task,&reference,pid).await?;
+        let tree = Arc::new(Mutex::new(ProcessTree::new(pid)));
+        let (tree_done, mut tree_stop) = watch::channel(false);
+        let tree_observer = tree.clone();
+        let tree_monitor = tokio::spawn(async move {
+            loop {
+                tree_observer.lock().await.observe();
+                if *tree_stop.borrow() { break; }
+                tokio::select! {
+                    result = tree_stop.changed() => {
+                        if result.is_err() { break; }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                }
+            }
+        });
+        if let Err(error) = retain_process(&executor,&task,&reference,pid).await {
+            tree.lock().await.kill();
+            tree_done.send_replace(true);
+            let _ = tree_monitor.await;
+            tree.lock().await.kill();
+            let _ = child.kill().await;
+            return Err(error);
+        }
         if let Some(wait) = &waiting {
             wait.started.send_replace(Some(reference.clone()));
         }
-        let mut out=tokio::spawn(drain(child.stdout.take().unwrap(),output.clone()));
-        let mut err=tokio::spawn(drain(child.stderr.take().unwrap(),output.clone()));
+        let out = tokio::spawn(drain_outside(child.stdout.take().unwrap(), output.clone(), scratch.clone(), late.clone()));
+        let err = tokio::spawn(drain_outside(child.stderr.take().unwrap(), output.clone(), scratch.clone(), late.clone()));
         let mut failure=None;
         let wait = async {
             if wait_supported {
@@ -667,20 +710,44 @@ pub(super) async fn outside_capture(
             _=cancel.changed()=>{failure=Some("authority_changed");None},
             _=stopped.changed()=>{failure=Some("owner_stopped");None},
         };
-        group.kill();let _=child.wait().await;
-        let drained=tokio::time::timeout(Duration::from_secs(2),async{(&mut out).await.map_err(|_|CoreError::Refused("output_lost"))??;(&mut err).await.map_err(|_|CoreError::Refused("output_lost"))??;Ok::<_,CoreError>(())}).await;
-        if !matches!(drained,Ok(Ok(()))){out.abort();err.abort();failure=Some("output_incomplete");}
+        let cancel_tree = failure.is_some();
+        if cancel_tree {
+            tree.lock().await.kill();
+        }
+        tree_done.send_replace(true);
+        let _ = tree_monitor.await;
+        if cancel_tree {
+            tree.lock().await.kill();
+        }
+        let _=child.wait().await;
+        // Keep the combined future intact across the timeout: either pipe may have
+        // closed already, and a completed JoinHandle cannot be polled twice.
+        let mut drains = tokio::spawn(async move {
+            matches!(tokio::join!(out, err), (Ok(Ok(())), Ok(Ok(()))))
+        });
+        let (output_complete, late_join) = match tokio::time::timeout(Duration::from_secs(2), &mut drains).await {
+            Ok(result) => (result.unwrap_or(false), None),
+            Err(_) => (false, Some(drains)),
+        };
+        if !output_complete {
+            failure.get_or_insert("output_incomplete");
+        }
         use std::os::unix::process::ExitStatusExt;
         let code = status.and_then(|s| s.code());
         let signal = status.and_then(|s| s.signal());
         if wait_supported && signal.is_some() && failure.is_none() {
             failure=Some("process_signalled");
         }
-        Ok::<_,CoreError>((code,signal,failure))
+        Ok::<_,CoreError>((code,signal,failure,output_complete,late_join))
     }.await;
     let result=async{
-        output.lock().await.sync_all()?;
-        let (code,signal,failure)=result.unwrap_or((None,None,Some("spawn_or_capture_failed")));
+        // Freeze captured bytes before hashing. Detached writers can keep a pipe open.
+        if let Some(file) = output.lock().await.take() { file.sync_all()?; }
+        let (code,signal,failure,output_complete,late_join)=result.unwrap_or((None,None,Some("spawn_or_capture_failed"),false,None));
+        let late_expected = late_join.is_some();
+        if !late_expected {
+            let _ = std::fs::remove_file(dir.join(&late_filename));
+        }
         let mut file=File::open(dir.join(&filename))?;let (hash,size)=fingerprint(&mut file)?;file.seek(SeekFrom::Start(0))?;
         let mut prefix=Vec::new();file.take(65536).read_to_end(&mut prefix)?;
         // The owner-confirmed host command may write anywhere: its change record
@@ -695,7 +762,8 @@ pub(super) async fn outside_capture(
         crate::native_change_set::add(&mut changes, &observed.meta);
         let revision_digest = if observed.digest == ended_digest { ended_digest } else { None };
         let mut value=json!({"revision_digest":revision_digest,"tool_call_ref":reference,"argv":argv,"cwd":root,"profile":"outside_confirmed","exit_code":code,"complete":failure.is_none()&&code.is_some(),
-            "settled":true,"failure":failure,"output":String::from_utf8_lossy(&prefix),"output_truncated":size>65536,"byte_count":size,"large_output_id":id});
+            "settled":true,"failure":failure,"output_complete":output_complete,"output":String::from_utf8_lossy(&prefix),"output_truncated":size>65536,"byte_count":size,"large_output_id":id});
+        if late_expected { value["late_output_id"] = json!(late_id); }
         if wait_supported {value["signal"]=json!(signal);}
         // Why the runtime ran a command_run here, and how each sudo password prompt
         // ended (answered, cancelled, expired, refused): outcomes only, never an answer.
@@ -710,7 +778,7 @@ pub(super) async fn outside_capture(
         let mode = confirmed_mode.to_owned();
         let c=credential.clone();let mut event=value.clone();event.as_object_mut().unwrap().remove("output");
         crate::native_change_set::add(&mut event,&changes);
-        recv(executor.write(move|db|{
+        let db_result = recv(executor.write(move|db|{
             if waiting.is_some() {
                 let updated = db.execute(
                     "UPDATE runtime_requests SET result_json=? WHERE task_id=? AND actor=? AND request_key=?
@@ -723,6 +791,10 @@ pub(super) async fn outside_capture(
             db.execute("INSERT INTO large_outputs VALUES (?,?,?,'terminal',?,?,?,?,?,?,?,?)",
                 rusqlite::params![id,task,c.channel_id,hash,filename,size as i64,0,code,
                     signal.filter(|_|wait_supported).map(|s| s.to_string()),failure,cortex_core::now()])?;
+            if late_expected {
+                db.execute("INSERT INTO large_outputs VALUES (?,?,?,'terminal',?,?,?,?,?,?,?,?)",
+                    rusqlite::params![late_id,task,c.channel_id,format!("late_pending:{}", process_identity(std::process::id()).unwrap_or(Value::Null)),late_filename,0,1,Option::<i64>::None,Option::<String>::None,"late_output_pending",cortex_core::now()])?;
+            }
             lifecycle::event_tx(db,&task,"NATIVE_COMMAND_FINISHED",json!({"receipt":{"tool_call_ref":event["tool_call_ref"],"argv":event["argv"],"observation":event}}))?;
             if let Some(wait) = &waiting {
                 lifecycle::event_tx(db,&task,"NATIVE_OUTSIDE_SETTLED",json!({"channel_id":c.channel_id,
@@ -734,7 +806,13 @@ pub(super) async fn outside_capture(
                     if event["complete"] == true && event["exit_code"] == 0 {"completed"} else {"failed"})?;
             }
             Ok(())
-        })?).await?;
+        })?).await;
+        db_result?;
+        if let Some(drains) = late_join {
+            tokio::spawn(async move {
+                late.finalize(drains.await.unwrap_or(false)).await;
+            });
+        }
         Ok::<_,CoreError>(value)
     }.await;
     done.send_replace(true);
@@ -744,9 +822,43 @@ pub(super) async fn outside_capture(
 
 #[cfg(test)]
 mod output_tests {
-    use super::create_command_output;
+    use super::{create_command_output, process_is_running, ProcessTree};
     use cortex_core::CoreError;
-    use std::path::Path;
+    use std::{path::Path, time::Duration};
+
+    #[tokio::test]
+    async fn surviving_pipe_keeps_scratch_until_eof_without_changing_settled_output() {
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+        let scratch = Arc::new(super::ScratchDir::create().unwrap());
+        let path = scratch.0.clone();
+        let captured = path.join("capture");
+        let file = std::fs::File::create(&captured).unwrap();
+        let output = Arc::new(tokio::sync::Mutex::new(Some(file)));
+        let (reader, mut writer) = tokio::io::duplex(32);
+        let late = Arc::new(super::LateCapture::new(std::fs::File::create(path.join("late")).unwrap()));
+        let task = tokio::spawn(super::drain_outside(reader, output.clone(), Some(scratch), late.clone()));
+        output.lock().await.take();
+        writer.write_all(b"after settlement").await.unwrap();
+        assert_eq!(std::fs::metadata(captured).unwrap().len(), 0);
+        drop(writer);
+        task.await.unwrap().unwrap();
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn late_diagnostic_is_bounded_and_separate_from_receipt_capture() {
+        let root = std::env::temp_dir().join(format!("cortex-late-test-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("late.bin");
+        let late = super::LateCapture::new(std::fs::File::create(&path).unwrap());
+        late.append(&vec![b'x'; super::LATE_OUTPUT_LIMIT + 17]).await.unwrap();
+        late.file.lock().await.sync_all().unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len() as usize, super::LATE_OUTPUT_LIMIT);
+        assert!(late.truncated.load(std::sync::atomic::Ordering::SeqCst));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn output_create_failure_is_reported_before_process_registration() {
@@ -777,6 +889,27 @@ mod output_tests {
         // already exited. Its final status comes from the actual child wait.
         assert!(super::process_identity(pid).is_some());
         assert_eq!(child.wait().await.unwrap().code(), Some(7));
+    }
+
+    #[tokio::test]
+    async fn process_tree_kills_a_descendant_that_enters_another_group() {
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "setsid /bin/sleep 30 & wait"])
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let mut tree = ProcessTree::new(pid);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tree.observe();
+        assert!(tree.members.len() >= 1, "the detached child was not observed");
+        tree.kill();
+        let _ = child.wait().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(tree.members.iter().all(|(member, start)| {
+            *member == pid || !process_is_running(*member, *start)
+        }));
     }
 }
 // PID alone is not an identity: boot ID and /proc start ticks fence reuse.
@@ -910,6 +1043,114 @@ mod recovery_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+fn process_start_ticks(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(") ")?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+fn process_is_running(pid: u32, start: u64) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some((_, rest)) = stat.rsplit_once(") ") else {
+        return false;
+    };
+    let fields = rest.split_whitespace().collect::<Vec<_>>();
+    fields.get(0) != Some(&"Z")
+        && fields.get(19).and_then(|value| value.parse().ok()) == Some(start)
+}
+
+fn signal_exact(pid: u32, start: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd >= 0 {
+            if process_start_ticks(pid) == Some(start) {
+                unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd, libc::SIGKILL, 0, 0) };
+            }
+            unsafe { libc::close(fd as libc::c_int) };
+            return;
+        }
+    }
+    if process_start_ticks(pid) == Some(start) {
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    }
+}
+
+fn process_children(pid: u32) -> Vec<u32> {
+    std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+        .ok()
+        .into_iter()
+        .flat_map(|raw| {
+            raw.split_whitespace()
+                .filter_map(|child| child.parse::<u32>().ok())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// A process group does not contain descendants that deliberately call setsid(2).
+/// Keep exact PID/start-time identities observed while the leader is alive, then
+/// signal only those identities after the group kill. This remains bounded to one
+/// command tree and cannot target a recycled PID or another service process.
+struct ProcessTree {
+    root: u32,
+    root_start_ticks: Option<u64>,
+    members: BTreeMap<u32, u64>,
+}
+
+const PROCESS_TREE_MAX_MEMBERS: usize = 4096;
+
+impl ProcessTree {
+    fn new(root: u32) -> Self {
+        Self { root, root_start_ticks: None, members: BTreeMap::new() }
+    }
+
+    fn observe(&mut self) {
+        if self.root_start_ticks.is_none() {
+            self.root_start_ticks = process_start_ticks(self.root);
+        }
+        if self.root_start_ticks.is_some_and(|start| process_start_ticks(self.root) != Some(start)) {
+            return;
+        }
+        let mut pending = vec![self.root];
+        let mut seen = BTreeMap::new();
+        while let Some(parent) = pending.pop() {
+            if seen.insert(parent, ()).is_some() {
+                continue;
+            }
+            for child in process_children(parent) {
+                let Some(start) = process_start_ticks(child) else { continue; };
+                if let Some(previous) = self.members.get(&child) {
+                    if *previous != start { continue; }
+                } else if self.members.len() >= PROCESS_TREE_MAX_MEMBERS {
+                    continue;
+                }
+                self.members.insert(child, start);
+                pending.push(child);
+            }
+        }
+        self.members.retain(|pid, start| process_start_ticks(*pid) == Some(*start));
+    }
+
+    fn kill(&mut self) {
+        self.observe();
+        if self.root_start_ticks.is_some_and(|start| process_start_ticks(self.root) == Some(start)) {
+            unsafe { libc::kill(-(self.root as i32), libc::SIGKILL) };
+        }
+        for (&pid, &start) in self.members.iter().rev() {
+            if pid != self.root && process_start_ticks(pid) == Some(start) {
+                signal_exact(pid, start);
+            }
+        }
+    }
+}
+
 struct Group(Option<u32>);
 impl Group {
     fn kill(&mut self) {
@@ -923,6 +1164,73 @@ impl Drop for Group {
         self.kill();
     }
 }
+/// A surviving pipe writer keeps the command's scratch alive. Once the receipt
+/// freezes the file, finish draining without changing its published digest.
+const LATE_OUTPUT_LIMIT: usize = 1024 * 1024;
+
+struct LateCapture {
+    file: Mutex<File>,
+    path: std::sync::Mutex<Option<(Arc<StoreExecutor>, String, String, String, PathBuf)>>,
+    bytes: AtomicUsize,
+    truncated: AtomicBool,
+    published: AtomicBool,
+}
+impl LateCapture {
+    fn new(file: File) -> Self {
+        Self { file: Mutex::new(file), path: std::sync::Mutex::new(None), bytes: AtomicUsize::new(0),
+            truncated: AtomicBool::new(false), published: AtomicBool::new(false) }
+    }
+    fn configure(&self, executor: Arc<StoreExecutor>, task: String, owner: String, id: String, path: PathBuf) {
+        *self.path.lock().unwrap() = Some((executor, task, owner, id, path));
+    }
+    async fn append(&self, buf: &[u8]) -> CoreResult<()> {
+        let old = self.bytes.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            Some(n.saturating_add(buf.len().min(LATE_OUTPUT_LIMIT.saturating_sub(n))))
+        }).unwrap_or(0);
+        if old >= LATE_OUTPUT_LIMIT { self.truncated.store(true, Ordering::SeqCst); return Ok(()); }
+        let take = buf.len().min(LATE_OUTPUT_LIMIT - old);
+        if take < buf.len() { self.truncated.store(true, Ordering::SeqCst); }
+        self.file.lock().await.write_all(&buf[..take])?;
+        Ok(())
+    }
+    async fn finalize(&self, complete: bool) {
+        if self.published.swap(true, Ordering::SeqCst) { return; }
+        let _ = self.file.lock().await.sync_all();
+        let Some((executor, task, owner, id, path)) = self.path.lock().unwrap().take() else { return; };
+        let result = (|| -> CoreResult<(String, i64)> {
+            let mut f = File::open(&path)?;
+            let (hash, size) = fingerprint(&mut f)?;
+            Ok((hash, size as i64))
+        })();
+        let Ok((hash, size)) = result else { return; };
+        let truncated = self.truncated.load(Ordering::SeqCst);
+        let Ok(receiver) = executor.write(move |db| {
+            db.execute("UPDATE large_outputs SET source_ref=?, byte_count=?, truncated=?, failure=? WHERE id=? AND task_id=? AND owner_scope=?",
+                rusqlite::params![hash, size, truncated as i64, if !complete { Some("late_output_incomplete") } else if truncated { Some("late_output_truncated") } else { None::<&str> }, id, task, owner])?;
+            Ok(())
+        }) else { return; };
+        let _ = recv(receiver).await;
+    }
+}
+
+async fn drain_outside(
+    mut reader: impl AsyncRead + Unpin,
+    capture: Arc<Mutex<Option<File>>>,
+    _scratch: Option<Arc<ScratchDir>>,
+    late: Arc<LateCapture>,
+) -> CoreResult<()> {
+    let mut buf = [0; 8192];
+    loop {
+        let count = reader.read(&mut buf).await?;
+        if count == 0 { return Ok(()); }
+        if let Some(file) = capture.lock().await.as_mut() {
+            file.write_all(&buf[..count])?;
+        } else {
+            late.append(&buf[..count]).await?;
+        }
+    }
+}
+
 async fn drain(mut r: impl AsyncRead + Unpin, output: Arc<Mutex<File>>) -> CoreResult<()> {
     let mut buf = [0; 8192];
     loop {

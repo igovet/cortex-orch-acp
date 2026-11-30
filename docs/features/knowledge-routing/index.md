@@ -1,8 +1,8 @@
 # Knowledge routing
 
 Knowledge routing is model-owned guidance for selecting relevant project
-reports, skills and references. It is activated only by an explicit user route;
-repository state alone never activates harvest or refresh.
+reports, skills and references. Broad harvest and refresh require an explicit
+user route; repository state alone never activates either.
 
 Bare `/harvest` can be the first request in a project session. It creates
 durable, source-backed project documentation for future Cortex orchestration;
@@ -61,9 +61,21 @@ stale index justifies a bounded discovery assignment; it does not authorize
 private store inspection or silently broaden the task. Reports cite their
 source revisions and unresolved gaps.
 
-Documentation impact is reviewed after verified changes. The coordinator may
-propose a documentation assignment when the change affects public or durable project
-knowledge, then evaluates that worker's report and evidence. The runtime schedules the accepted plan and enforces review and verification.
+## Routine documentation updates
+
+For changes in a target project, the coordinator checks documentation impact
+before proposing or revising the plan, even when the owner does not mention
+writing docs. If behavior, interfaces, examples, or durable maintainer guidance
+would become inaccurate or incomplete, the plan includes the affected updates
+and how to check them, usually alongside implementation. If existing guidance
+stays accurate, the plan records why no edit is needed. If impact is unclear,
+the plan calls for bounded inspection rather than assuming no impact.
+
+The coordinator revisits the assessment against the work delivered. Independent
+review checks for stale or missing guidance, even when no documentation file
+changed. This is ordinary scoped work, not a harvest or an automatic rewrite of
+the project documentation. The runtime still owns permissions, scheduling,
+review and verification.
 
 Repository instructions in `AGENTS.md`, the current `docs/project/` and `docs/features/` pages and
 `SECURITY.md` are authoritative for this product. The knowledge-harvest skill

@@ -113,9 +113,9 @@ it.each([true, false])("shows the default cleanup choice only when safe (safe: %
   expect(h.script.commands.at(-1)?.payload).toMatchObject({ type: "integrate", deleteWorktree: available });
 });
 
-it("uses the approved Russian worktree action labels", () => {
-  expect(workspaceCopy("deleteWorktreeFolder", "ru-RU")).toBe("Удалить worktree папку");
-  expect(workspaceCopy("closeDeleteWorktreeFolder", "ru")).toBe("Закрыть и удалить worktree папку");
+it("words the worktree actions in English whatever the locale", () => {
+  expect(workspaceCopy("deleteWorktreeFolder", "ru-RU")).toBe("Delete worktree folder");
+  expect(workspaceCopy("closeDeleteWorktreeFolder", "ru")).toBe("Close and delete worktree folder");
 });
 
 const paidReason = "paid live check not requested by the owner";

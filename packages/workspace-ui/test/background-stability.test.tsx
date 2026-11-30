@@ -148,6 +148,7 @@ describe("a background update keeps every screen as the owner left it", () => {
 
   it("Work details: the selected worker, its opened goal and step, and the stream's scroll", async () => {
     const p = await mount("/m/<M>/t/c-work/workers/w-be2");
+    $<HTMLButtonElement>(".ws-head-toggle")!.click(); await settle();
     const goal = $<HTMLButtonElement>(".ws-goal-toggle")!;
     goal.click(); await settle();
     expect(goal.getAttribute("aria-expanded")).toBe("true");

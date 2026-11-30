@@ -205,7 +205,7 @@ it.each([
   expect(field().value).toBe("");
 });
 
-it("lets the field draw its own text while an input method composes, and the layer again once it ends", async () => {
+it("keeps composition state separate and leaves the composed text untouched", async () => {
   await mountTask();
   const el = field(), box = el.parentElement!;
   el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
@@ -217,4 +217,127 @@ it("lets the field draw its own text while an input method composes, and the lay
   await settle();
   expect(box.hasAttribute("data-composing")).toBe(false);
   expect(el.value).toBe("**中");
+});
+
+function nativeInput(el: HTMLTextAreaElement, inputType: string, data?: string, cancelable = false) {
+  const event = new InputEvent(cancelable ? "beforeinput" : "input", { bubbles: true, inputType, data, cancelable });
+  el.dispatchEvent(event);
+  return event;
+}
+function key(el: HTMLElement, name: string, options: KeyboardEventInit = {}) {
+  const event = new KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true, ...options });
+  el.dispatchEvent(event);
+  return event;
+}
+
+it("preserves the native caret and selection when a local input updates the draft, including native undo/redo events", async () => {
+  await mountTask();
+  const el = field();
+  const value = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!;
+  const writes = vi.fn((next: string) => value.set!.call(el, next));
+  Object.defineProperty(el, "value", { get: () => value.get!.call(el), set: writes });
+  el.focus();
+  for (const [text, type] of [["one **longer** word", "insertText"], ["one **long** word", "historyUndo"], ["one **longer** word", "historyRedo"]]) {
+    value.set!.call(el, text);
+    el.setSelectionRange(8, 9);
+    nativeInput(el, type);
+    await settle();
+    expect([el.selectionStart, el.selectionEnd]).toEqual([8, 9]);
+  }
+  expect(document.activeElement).toBe(el);
+  expect(writes).not.toHaveBeenCalled();
+  for (const name of ["z", "a", "c", "v", "x"]) expect(key(el, name, { ctrlKey: true }).defaultPrevented).toBe(false);
+  expect(key(el, "Z", { ctrlKey: true, shiftKey: true }).defaultPrevented).toBe(false);
+});
+
+it("dispatches native undo and redo for the focused text input, not for other controls or composition", async () => {
+  await mountTask();
+  const input = document.createElement("input");
+  document.body.append(input);
+  const exec = vi.fn(() => true);
+  const old = Object.getOwnPropertyDescriptor(document, "execCommand");
+  Object.defineProperty(document, "execCommand", { configurable: true, value: exec });
+  try {
+    input.focus();
+    expect(key(input, "z", { ctrlKey: true }).defaultPrevented).toBe(true);
+    expect(key(input, "Z", { ctrlKey: true, shiftKey: true }).defaultPrevented).toBe(true);
+    expect(key(input, "y", { ctrlKey: true }).defaultPrevented).toBe(true);
+    expect(key(input, "z", { ctrlKey: true, isComposing: true }).defaultPrevented).toBe(false);
+    expect(key(field(), "z", { ctrlKey: true }).defaultPrevented).toBe(false);
+    input.type = "checkbox";
+    expect(key(input, "z", { ctrlKey: true }).defaultPrevented).toBe(false);
+    expect(exec.mock.calls).toEqual([["undo"], ["redo"], ["redo"]]);
+  } finally {
+    input.remove();
+    if (old) Object.defineProperty(document, "execCommand", old); else Reflect.deleteProperty(document, "execCommand");
+  }
+});
+
+it("pairs the third backtick as one edit and leaves Enter available inside and after the closing fence", async () => {
+  const p = await mountTask();
+  const el = field();
+  el.value = "Example:\n``";
+  nativeInput(el, "insertText");
+  expect(key(el, "`").defaultPrevented).toBe(true);
+  expect(el.value).toBe("Example:\n```\n\n```");
+  expect(el.selectionStart).toBe("Example:\n```\n".length);
+  expect(el.selectionEnd).toBe(el.selectionStart);
+  expect(key(el, "Enter").defaultPrevented).toBe(false);
+  el.setSelectionRange(el.value.length, el.value.length);
+  expect(key(el, "Enter").defaultPrevented).toBe(false);
+  expect(p.commands.some(c => (c.payload as WorkspaceCommand).type === "send_message")).toBe(false);
+  el.value += "\nDone";
+  nativeInput(el, "insertText");
+  expect(key(el, "Enter").defaultPrevented).toBe(true);
+  await settle();
+  expect(p.commands.some(c => (c.payload as WorkspaceCommand).type === "send_message")).toBe(true);
+});
+
+it("does not cancel the editor's own beforeinput when the generated fence starts with a backtick", async () => {
+  await mountTask();
+  const el = field();
+  el.focus();
+  el.value = "``";
+  const old = Object.getOwnPropertyDescriptor(document, "execCommand");
+  const insert = vi.fn((command: string, _ui: boolean, text: string) => {
+    expect(command).toBe("insertText");
+    expect(nativeInput(el, "insertText", "`", true).defaultPrevented).toBe(false);
+    el.setRangeText(text, el.selectionStart, el.selectionEnd, "end");
+    nativeInput(el, "insertText", text);
+    return true;
+  });
+  Object.defineProperty(document, "execCommand", { configurable: true, value: insert });
+  try {
+    expect(key(el, "`").defaultPrevented).toBe(true);
+    expect(el.value).toBe("```\n\n```");
+    expect(insert).toHaveBeenCalledOnce();
+  } finally {
+    if (old) Object.defineProperty(document, "execCommand", old); else Reflect.deleteProperty(document, "execCommand");
+  }
+});
+
+it("pairs a backtick delivered without keydown, after the native beforeinput transaction ends", async () => {
+  await mountTask();
+  const el = field();
+  el.value = "``";
+  nativeInput(el, "insertText");
+  expect(nativeInput(el, "insertText", "`", true).defaultPrevented).toBe(true);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(el.value).toBe("```\n\n```");
+  expect(el.selectionStart).toBe(4);
+});
+
+it("leaves inline backticks, an existing fence closer, and pasted or composed text alone", async () => {
+  await mountTask();
+  const el = field();
+  for (const text of ["Inline ``", "```txt\na\n``"]) {
+    el.value = text;
+    expect(nativeInput(el, "insertText", "`", true).defaultPrevented).toBe(false);
+    expect(el.value).toBe(text);
+  }
+  el.value = "``";
+  expect(nativeInput(el, "insertFromPaste", "`", true).defaultPrevented).toBe(false);
+  el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+  expect(nativeInput(el, "insertText", "`", true).defaultPrevented).toBe(false);
+  expect(el.value).toBe("``");
 });

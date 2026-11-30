@@ -35,6 +35,49 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
         .iter()
         .map(|id| snapshot()["tools"][id.as_str().unwrap()].clone())
         .collect::<Vec<_>>();
+    if tools.iter().any(|t| t["name"] == "read_report") {
+        tools.push(json!({
+            "name":"read_workspace_item",
+            "title":"Read Workspace item metadata",
+            "annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},
+            "description":"Look up registered project, sprint or task metadata. Task entries include published report IDs. Read report content with read_report. Worker metadata lookups follow owner-linked scope.",
+            "inputSchema":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "project_id":{"type":"string","minLength":1,"maxLength":128,"description":"Exact Workspace project ID. Required for a project lookup or continuation. If omitted for a sprint or task, search up to 16 registered projects and refuse ambiguous matches."},
+                    "sprint_id":{"type":"string","minLength":1,"maxLength":128,"description":"Exact sprint ID; returns member task IDs. Do not combine with task_id."},
+                    "task_id":{"type":"string","minLength":1,"maxLength":128,"description":"Exact Workspace task ID or runtime task ID; returns a task summary and report IDs. Do not combine with sprint_id."},
+
+                    "cursor":{"type":"string","minLength":1,"maxLength":512,"description":"Exact next_cursor from the previous page. Pass the returned project_id and the same selector."},
+                    "limit":{"type":"integer","minimum":1,"maximum":4000,"description":"Catalogue page size, capped at 20 entries (default 20)."}
+                },
+                "anyOf":[{"required":["project_id"]},{"required":["sprint_id"]},{"required":["task_id"]}]
+            }
+        }));
+        if let Some(report) = tools.iter_mut().find(|t| t["name"] == "read_report") {
+            report["inputSchema"]["properties"]["project_id"] = json!({"type":"string","minLength":1,"maxLength":128,"description":"Optional exact registered Workspace project ID for a published report lookup. Use it to disambiguate a report ID."});
+            report["outputSchema"]["properties"]["task_id"] = json!({"type":"string","description":"Task that published this report."});
+            let desc = report["description"].as_str().unwrap_or_default();
+            report["description"] = json!(format!("{desc} Read any published report by exact ID, including reports from another task or registered Workspace project. Follow next_cursor with this same tool."));
+        }
+    }
+    if role == "coordinator" || (role == "worker" && stage == Some("execution")) {
+        tools.extend(workspace_task_proposals());
+    }
+    if role == "coordinator" && stage != Some("active_steering") {
+        tools.push(json!({
+            "name":"release_verification_set",
+            "title":"Choose the release verification level",
+            "annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false},
+            "description":"During planning, choose the release-verification level this task needs once, before submitting the plan. Call it when the work changes the Cortex desktop package: dev for a Dev-channel package check, release for a release-channel package check. Skip it for ordinary work, which needs none. The first choice is final: the runtime refuses a second one and you cannot change a level that is already set. If you cannot tell which level fits, ask the owner with user_question_request, in plain language with selectable options, and then call this tool with the answer.",
+            "inputSchema":{"type":"object","additionalProperties":false,
+                "required":["channel","reason"],
+                "properties":{
+                    "channel":{"type":"string","enum":["dev","release"],"description":"dev: verify the Dev-channel desktop package. release: verify the release-channel desktop package."},
+                    "reason":{"type":"string","minLength":1,"maxLength":1000,"description":"One or two English sentences saying which task content decides this level."}
+                }
+            }
+        }));
+    }
     if role == "coordinator" && stage == Some("active_steering") {
         let mut plan = tools.iter().find(|t| t["name"] == "plan_submit")
             .and_then(|t| t["inputSchema"]["properties"].get("plan"))
@@ -52,14 +95,41 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
         let role = &mut node["properties"]["role"];
         *role = json!({"type":"string","minLength":1,"maxLength":80,
             "description":"Use explorer or general for new nodes or role changes. An existing node may keep its exact role from the steering snapshot."});
+        plan["properties"]["outcomes"]["description"] = json!("Keep every previous outcome with its original id and statement. You can omit the statement for a known id. A dropped or rewritten outcome refuses the whole amendment; repeating a refused amendment does not apply it. Prefer targeted changes to carry prior outcomes automatically.");
+        let mut outcome = plan["properties"]["outcomes"]["items"].clone();
+        outcome["required"] = json!(["id","statement"]);
+        outcome["properties"].as_object_mut().ok_or(Error::Forbidden)?.remove("deferred_by");
         tools.push(json!({"name":"steer_plan",
-            "description":"Propose changes to never-claimed work in the executing plan. The runtime checks the full graph and scope policy and returns added, changed and cancelled node ids. Independent review and verification still run through the ordinary lifecycle.",
+            "description":"Amend never-claimed work in the executing plan. Prefer changes for a targeted amendment: the runtime carries all other tasks, outcomes, and verification unchanged. Use plan only for a full editable replacement. Submit the proposal through this tool before telling the owner the plan changed. Independent review and verification still run normally.",
             "inputSchema":{"type":"object","additionalProperties":false,
-                "required":["source_request","request_key","expected_plan","plan"],
+                "required":["source_request","request_key","expected_plan"],
+                "anyOf":[{"required":["changes"]},{"required":["plan"]}],
+                "not":{"required":["plan","changes"]},
                 "properties":{"source_request":source,"request_key":key,
                     "expected_plan":{"type":"string","minLength":64,"maxLength":64,
                         "description":"Current plan digest from the steering snapshot or the last amendment receipt."},
-                    "plan":plan}}}));
+                    "changes":{"type":"object","additionalProperties":false,
+                        "description":"Change only the named tasks and add only new outcomes. Unmentioned tasks, outcomes and checks remain in the plan.",
+                        "not":{"enum":[{}]},
+                        "properties":{
+                            "upsert_tasks":{"type":"array","minItems":1,"maxItems":64,
+                                "description":"Full nodes for only the tasks to add or edit. Use an existing unclaimed id to edit in place, or a fresh id to append. New tasks use automatic routing.",
+                                "items":plan["properties"]["tasks"]["items"]},
+                            "cancel_tasks":{"type":"array","minItems":1,"maxItems":64,
+                                "description":"Exact ids of unclaimed tasks to cancel. Update remaining dependencies and retain outcome coverage.",
+                                "items":plan["properties"]["tasks"]["items"]["properties"]["id"]},
+                            "add_outcomes":{"type":"array","minItems":1,"maxItems":32,
+                                "description":"New owner-requested outcomes only. Supply each new id and statement and cover it in a task's delivers, or explicitly defer it.",
+                                "items":outcome}
+                        }},
+                    "plan":plan},
+                "examples":[{"source_request":"owner-message","request_key":"amend-pending",
+                    "expected_plan":"0".repeat(64),
+                    "changes":{"upsert_tasks":[{"id":"follow_up","role":"general",
+                        "objective":"Add the requested regression test.", "dependencies":["delivered"], "scope":["tests"],
+                        "model":"auto", "competencies":["testing"], "delivers":["added_regression"]}],
+                        "add_outcomes":[{"id":"added_regression","statement":"The requested regression test passes."}]}}]
+            }}));
         tools.push(json!({"name":"steer_worker",
             "description":"Queue instructions on the exact live execution attempt, without granting scope or changing its assignment. The receipt confirms admission, not delivery; a completed attempt is refused and a later attempt never inherits the instruction.",
             "inputSchema":{"type":"object","additionalProperties":false,
@@ -148,12 +218,90 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
     if role != "worker" || !matches!(stage, Some("execution" | "review")) {
         tools.retain(|tool| tool["name"] != "external_job_wait");
     }
+    describe_batch_members(&mut tools);
     tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     Ok(tools)
 }
+/// Derive the discriminated member schemas after role and stage narrowing.
+fn describe_batch_members(tools: &mut [Value]) {
+    let Some(batch) = tools.iter().position(|tool| tool["name"] == "read_batch") else {
+        return;
+    };
+    let mut schema = tools[batch]["inputSchema"].clone();
+    let items = &mut schema["properties"]["calls"]["items"];
+    let allowed = items["properties"]["tool"]["enum"].as_array().unwrap();
+    let members: Vec<_> = allowed.iter().filter_map(|name| {
+        let tool = tools.iter().find(|tool| tool["name"] == *name)?;
+        Some((name.clone(), tool["inputSchema"].clone()))
+    }).collect();
+    items["properties"]["tool"]["enum"] =
+        json!(members.iter().map(|(name, _)| name).collect::<Vec<_>>());
+    items["properties"]["arguments"]["description"] = json!(
+        "Use the selected tool's exact argument fields, not the batch wrapper's fields. Discover read_batch by name: each inputSchema.properties.calls.items.allOf branch matches a tool name and contains its inputSchema under then.properties.arguments. You can also discover the member by its exact name."
+    );
+    // JSON Schema clients see the complete member contract. The generic Cortex
+    // validator checks the envelope; native batch preflight validates the same
+    // member schema after the request bounds and can name the selected tool.
+    items["allOf"] = json!(members.iter().map(|(name, arguments)| json!({
+        "if":{"required":["tool"],"properties":{"tool":{"enum":[name]}}},
+        "then":{"properties":{"arguments":arguments}}
+    })).collect::<Vec<_>>());
+    schema["examples"] = json!([{"calls":[
+        {"id":"reports","tool":"list_reports","arguments":{"limit":1}},
+        {"id":"sources","tool":"list_sources","arguments":{"limit":1}}
+    ]}]);
+    tools[batch]["inputSchema"] = schema;
+    let description = tools[batch]["description"].as_str().unwrap_or_default();
+    let mut sentences = description.split(". ").filter(|s| !s.starts_with("Batchable members on this channel:")).collect::<Vec<_>>();
+    sentences.insert(1, "Each member uses its own exact argument schema, included in this tool's input schema");
+    tools[batch]["description"] = json!(sentences.join(". "));
+}
+fn workspace_task_proposals() -> [Value; 2] {
+    fn proposal(edit: bool) -> Value {
+        let mut properties = json!({
+            "project_id":{"type":"string","minLength":1,"maxLength":128,"description":"Exact ID of the current task's registered Workspace project. Omit to use that project. Other projects cannot be changed from this session."},
+            "request_key":{"type":"string","minLength":1,"maxLength":128,"description":"Unique proposal identity for this source task. A duplicate never applies again and cannot change the proposed payload."},
+            "title":{"type":"string","minLength":1,"maxLength":200,"description":"Task title. Required for creation; omit on edit to keep the title."},
+            "description":{"type":"string","minLength":1,"maxLength":32000,"description":"Full task request. Required for creation; omit on edit to keep the request."},
+            "attachments":{"type":"array","maxItems":8,"description":"Complete replacement attachment list for this draft. Each file is validated and retained with the draft; omit on edit to keep existing attachments.","items":{"type":"object","additionalProperties":false,"required":["name","mimeType","data"],"properties":{"name":{"type":"string","minLength":1,"maxLength":255},"mimeType":{"type":"string","minLength":1,"maxLength":100},"data":{"type":"string","maxLength":5592408}}}},
+            "checkout":{"type":"string","enum":["main","worktree"],"description":"Project folder or a separate worktree. For sprint creation the saved sprint checkout takes precedence; an explicit different selection is refused."},
+            "settings":{"type":"object","additionalProperties":false,"required":["model","effort","mode","language"],"description":"Optional full task settings. Omit to leave them unchanged on edit or use defaults on creation.","properties":{
+                "model":{"type":"string","minLength":1,"maxLength":256},
+                "effort":{"type":"string","maxLength":80},
+                "mode":{"type":"string","enum":["development","guarded","auto"]},
+                "language":{"type":"string","enum":["auto","en","ru"]}
+            }}
+        });
+        let required = if edit {
+            properties["task_id"] = json!({"type":"string","minLength":1,"maxLength":128,"description":"Exact saved Workspace task ID. Started tasks accept title-only changes."});
+            properties["expected_version"] = json!({"type":"string","pattern":"^(?:[1-9][0-9]{0,18}|rename_[0-9a-f]{64})$","minLength":1,"maxLength":71,"description":"Exact task version from the Workspace or, for a started title rename, read_workspace_item.rename_version."});
+            json!(["request_key","task_id","expected_version"])
+        } else {
+            properties["sprint_id"] = json!({"type":"string","minLength":1,"maxLength":128,"description":"Exact ID of an open sprint with created tasks in this project. Omit to create a standalone draft."});
+            json!(["request_key","title","description"])
+        };
+        let mut input = json!({"type":"object","additionalProperties":false,"required":required,"properties":properties});
+        if edit {
+            input["anyOf"] = json!([{"required":["title"]},{"required":["description"]},{"required":["attachments"]},{"required":["settings"]},{"required":["checkout"]}]);
+        }
+        json!({
+            "name":if edit {"workspace_task_edit_propose"} else {"workspace_task_create_propose"},
+            "title":if edit {"Propose editing a Workspace draft"} else {"Propose creating a Workspace draft"},
+            "annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},
+            "description":if edit {
+                "Ask the Workspace owner to approve exact changes to a saved draft at its current version, inside or outside a sprint, or an owner-visible title rename on a kept started task. No effect without Allow once, including in Auto mode. An attachments field replaces the complete saved attachment list; omitted fields stay unchanged. Keeps sprint membership. Started tasks accept title only; this never starts work, changes settings, or changes the sprint graph."
+            } else {
+                "Ask the Workspace owner to approve one exact new draft in this project, inside or outside a sprint. No effect without Allow once, including in Auto mode. Does not itself start the task; a sprint's existing queue may start an eligible new member."
+            },
+            "inputSchema":input
+        })
+    }
+    [proposal(false), proposal(true)]
+}
+
 pub fn active_steering_read(name: &str) -> bool {
     matches!(name, "tools_discover" | "read_batch" | "read_capsule" | "read_report"
-        | "list_reports" | "read_skill" | "list_sources" | "read_source" | "project_read")
+        | "list_reports" | "read_workspace_item" | "read_skill" | "list_sources" | "read_source" | "project_read")
 }
 
 #[cfg(test)]
@@ -256,6 +404,42 @@ fn owner_decision_tools_are_only_offered_on_the_scoped_coordinator_channel() {
     assert!(validate(schema, &json!({"question":"Keep it?", "options":["Yes"],
         "recommended":1,"request_key":"ask"})).is_err());
     assert!(validate(schema, &json!({"question":"Keep it?","request_key":"ask"})).is_err());
+}
+
+#[test]
+fn coordinator_chooses_release_verification_itself() {
+    let tools = catalogue("coordinator", None, None).unwrap();
+    let set = tools.iter().find(|t| t["name"] == "release_verification_set").unwrap();
+    let schema = &set["inputSchema"];
+    assert!(validate(schema, &json!({"channel":"dev","reason":"Changes the desktop package."})).is_ok());
+    assert!(validate(schema, &json!({"channel":"project","reason":"x"})).is_err());
+    assert!(validate(schema, &json!({"channel":"dev"})).is_err());
+    let steering = catalogue("coordinator", None, Some("active_steering")).unwrap();
+    assert!(!steering.iter().any(|t| t["name"] == "release_verification_set"));
+    let worker = catalogue("worker", Some("worker-general"), None).unwrap();
+    assert!(!worker.iter().any(|t| t["name"] == "release_verification_set"));
+}
+
+#[test]
+fn live_steering_advertises_targeted_changes_without_promising_replan_fallback() {
+    let tools = catalogue("coordinator", None, Some("active_steering")).unwrap();
+    let tool = tools.iter().find(|t| t["name"] == "steer_plan").unwrap();
+    let schema = &tool["inputSchema"];
+    let mut args = json!({"source_request":"owner-message","request_key":"amendment",
+        "expected_plan":"a".repeat(64), "changes":{"cancel_tasks":["obsolete"],
+            "add_outcomes":[{"id":"followup","statement":"Do the owner-requested follow-up."}]}});
+    assert!(validate(schema, &args).is_ok());
+    args["changes"]["add_outcomes"][0] = json!({"id":"followup"});
+    assert!(validate(schema, &args).is_err());
+    args["changes"] = json!({});
+    assert!(validate(schema, &args).is_err());
+    args["changes"] = json!({"verification":[["cargo","test"]]});
+    assert!(validate(schema, &args).is_err());
+    args["changes"] = json!({"cancel_tasks":["obsolete"]});
+    args["plan"] = json!({});
+    assert!(validate(schema, &args).is_err());
+    let outcomes = &schema["properties"]["plan"]["properties"]["outcomes"]["description"];
+    assert!(outcomes.as_str().unwrap().contains("repeating a refused amendment does not apply it"));
 }
 
 pub fn validate(schema: &Value, v: &Value) -> Result<()> {
@@ -402,6 +586,42 @@ pub fn validate(schema: &Value, v: &Value) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn task_proposals_are_owner_effects_for_coordinators_and_execution_workers_only() {
+        let names = ["workspace_task_create_propose", "workspace_task_edit_propose"];
+        for (role, profile, stage, offered) in [
+            ("coordinator", None, None, true),
+            ("worker", Some("worker-general"), Some("execution"), true),
+            ("worker", Some("worker-code-reviewer"), Some("review"), false),
+            ("coordinator", None, Some("active_steering"), false),
+            ("coordinator", None, Some("owner_decision"), false),
+        ] {
+            let tools = catalogue(role, profile, stage).unwrap();
+            for name in names {
+                let tool = tools.iter().find(|tool| tool["name"] == name);
+                assert_eq!(tool.is_some(), offered, "{role}/{stage:?}/{name}");
+                if let Some(tool) = tool {
+                    assert_eq!(tool["annotations"]["readOnlyHint"], false);
+                }
+                assert!(!active_steering_read(name));
+            }
+        }
+        let [create, edit] = workspace_task_proposals();
+        let attachment = json!({"name":"brief.txt","mimeType":"text/plain","data":"aGk="});
+        assert!(validate(&create["inputSchema"], &json!({"request_key":"a","title":"New","description":"Task","sprint_id":"sp","attachments":[attachment.clone()]})).is_ok());
+        assert!(validate(
+            &create["inputSchema"],
+            &json!({"request_key":"a","title":"New","description":"Task","approved":true})
+        )
+        .is_err());
+        assert!(validate(&edit["inputSchema"], &json!({"request_key":"a","task_id":"wt","expected_version":"2","title":"New","attachments":[attachment]})).is_ok());
+        assert!(validate(
+            &edit["inputSchema"],
+            &json!({"request_key":"a","task_id":"wt","expected_version":"2"})
+        )
+        .is_err());
+        assert!(validate(&edit["inputSchema"], &json!({"request_key":"a","task_id":"wt","expected_version":"2","description":"New","sprint_id":"sp"})).is_err());
+    }
     #[test]
     fn schema_examples_and_nested_edit_failures_match_the_advertised_contract() {
         for tool in snapshot()["tools"].as_object().unwrap().values() {

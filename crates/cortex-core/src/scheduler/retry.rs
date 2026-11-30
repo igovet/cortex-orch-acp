@@ -264,8 +264,13 @@ pub fn retry_lost_tx(
         .map(|s| Ok(serde_json::from_str::<Value>(s)?))
         .collect::<CoreResult<Vec<_>>>()?;
     let auth = class == "authorization_loss" || reason == "authorization_loss";
+    // Attempt-ending facts are retained under `ending`; accept the legacy
+    // top-level shape too. Native auth failures are replay-safe only when the
+    // runtime explicitly recorded that no mutating action was in flight.
+    let auth_replay_safe = failure["auth_replay_safe"] == true
+        || failure["ending"]["auth_replay_safe"] == true;
     if auth
-        && (failure["auth_replay_safe"] != true || retries.iter().any(|r| r["auth_retry"] == true))
+        && (!auth_replay_safe || retries.iter().any(|r| r["auth_retry"] == true))
     {
         return refuse("engine_authentication_required");
     }
@@ -290,6 +295,8 @@ pub fn retry_lost_tx(
     }
     if continuing {
         retry["owner_wait_continuation"] = json!(true);
+    } else if auth {
+        retry["auth_retry"] = json!(true);
     } else if route {
         let routed = retries
             .iter()
@@ -348,9 +355,6 @@ pub fn retry_lost_tx(
         }
     } else if ordinary >= 2 {
         return refuse("worker_retry_limit");
-    }
-    if auth {
-        retry["auth_retry"] = json!(true);
     }
     if let Some(attempt) = observed.attempt {
         let receipts = db
@@ -504,6 +508,23 @@ pub fn record_attempt_ending_tx(
         ),
     )?;
     if changed == 1 {
+        if class == "authorization_loss" && cause.starts_with("engine_authentication_required") {
+            let route: Option<(String, String, String)> = db.query_row(
+                "SELECT json_extract(payload_json,'$.connection_id'),json_extract(payload_json,'$.engine'),
+                        json_extract(payload_json,'$.model') FROM runtime_events
+                 WHERE task_id=? AND type='NATIVE_ROUTE_SELECTED' AND json_extract(payload_json,'$.assignment_ref')=?
+                 ORDER BY id DESC LIMIT 1", (task, assignment),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).optional()?;
+            if let Some((connection, engine, model)) = route {
+                event_tx(db, task, "ROUTE_UNAVAILABLE", json!({
+                    "connection_id":connection,"engine":engine,"observed_model":model,
+                    "reason":"engine_authentication_required","assignment_ref":assignment,
+                    "observed_at_ms":chrono::Utc::now().timestamp_millis(),
+                    "expires_at":(chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339()
+                }))?;
+            }
+        }
         event_tx(
             db,
             task,

@@ -224,6 +224,84 @@ describe("the new task and new sprint forms", () => {
   });
 });
 
+describe("attachment overlay", () => {
+  it("opens a draft chip, zooms with the wheel, bounds the drag, and closes with Escape or the corner button", async () => {
+    const s = machine();
+    await open(s, NEW_TASK);
+    fill("Describe the task", "Keep this draft");
+    pick($(".composer")!, [new File(["bytes"], "zoom.png", { type: "image/png" })]);
+    await settled();
+    const chip = button("Open zoom.png");
+    chip.click();
+    const overlay = $<HTMLDialogElement>("dialog.ws-attachment-overlay[open]")!;
+    const stage = overlay.querySelector<HTMLElement>(".ws-attachment-stage")!;
+    const img = overlay.querySelector("img")!;
+    expect(overlay.getAttribute("aria-label")).toBe("Attachment: zoom.png");
+    expect(img.alt).toBe("zoom.png");
+    expect(document.activeElement).toBe(button("Close attachment"));
+    expect(img.style.transform).toBe("translate(0px, 0px) scale(1)");
+    for (const el of [stage, img]) Object.defineProperties(el, { clientWidth: { value: 400 }, clientHeight: { value: 300 } });
+    const wheel = (deltaY: number) => stage.dispatchEvent(new WheelEvent("wheel", { deltaY, cancelable: true }));
+    expect(wheel(-400)).toBe(false);
+    expect(stage.hasAttribute("data-zoomed")).toBe(true);
+    expect(Number(img.style.transform.match(/scale\(([^)]+)\)/)?.[1])).toBeGreaterThan(1);
+    const pointer = (name: string, x: number, id = 1) => stage.dispatchEvent(new PointerEvent(name, { button: 0, pointerId: id, clientX: x }));
+    pointer("pointerdown", 0);
+    pointer("pointermove", 900, 2);
+    expect(img.style.transform).toMatch(/^translate\(0px/);
+    pointer("pointermove", 900);
+    const x = Number(img.style.transform.match(/^translate\(([^p]+)px/)?.[1]);
+    expect(x).toBeCloseTo((400 * Math.E - 400) / 2, 5);
+    pointer("pointerup", 900);
+    pointer("pointermove", 0);
+    expect(img.style.transform).toContain(`translate(${x}px,`);
+    expect(wheel(400)).toBe(false);
+    expect(img.style.transform).toBe("translate(0px, 0px) scale(1)");
+    button("Zoom in").click();
+    expect(stage.hasAttribute("data-zoomed")).toBe(true);
+    button("Reset zoom").click();
+    expect(stage.hasAttribute("data-zoomed")).toBe(false);
+    button("Close attachment").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    expect($(".ws-attachment-overlay")).toBeNull();
+    expect(document.activeElement).toBe(chip);
+    expect(field("Describe the task").value).toBe("Keep this draft");
+    chip.click();
+    button("Close attachment").click();
+    expect($(".ws-attachment-overlay")).toBeNull();
+    expect(button("Remove zoom.png")).toBeTruthy();
+  });
+
+  it("opens an attachment above a saved task edit without dismissing it or losing its draft", async () => {
+    await open(machine({ started: false, saved: [png] }), TASK);
+    button("Task actions").click();
+    $<HTMLButtonElement>('[data-task-action="edit"]')!.click();
+    await settled();
+    const edit = $<HTMLDialogElement>('dialog[data-dialog="Edit task"][open]')!;
+    expect(edit).not.toBeNull();
+    fill("Task description", "Unsaved edit");
+    const chip = edit.querySelector<HTMLButtonElement>('[aria-label="Open clip.png"]')!;
+    chip.click();
+    expect($(".ws-attachment-overlay[open] img")).not.toBeNull();
+    button("Close attachment").click();
+    expect(edit.open).toBe(true);
+    expect(document.activeElement).toBe(chip);
+    expect(field("Task description").value).toBe("Unsaved edit");
+  });
+
+  it("does not render non-raster attachments, but still offers an explicit save", async () => {
+    const svg = { ...png, name: "markup.svg", mimeType: "image/svg+xml" };
+    const s = machine({ started: false, saved: [svg] });
+    await open(s, TASK);
+    button("Open markup.svg").click();
+    const overlay = $(".ws-attachment-overlay[open]")!;
+    expect(overlay.querySelector("img")).toBeNull();
+    expect(overlay.textContent).toContain("There is no preview");
+    button("Save a copy").click();
+    await settled();
+    expect(calls(s, "native.save_attachment")).toHaveLength(1);
+  });
+});
+
 describe("after sending", () => {
   it("opens a saved task's file and saves a copy through the desktop", async () => {
     const s = machine({ started: false, saved: [png] });
@@ -528,7 +606,7 @@ describe("every message form sends its files", () => {
 });
 
 describe("dialogs and comments", () => {
-  function mount(options: { conflict?: boolean; status?: Task["status"]; messages?: Message[]; comments?: ReviewComment[]; composer?: boolean } = {}) {
+  function mount(options: { conflict?: boolean; status?: Task["status"]; messages?: Message[]; comments?: ReviewComment[]; composer?: boolean; resultQuestion?: boolean } = {}) {
     const state = emptyWorkspace(), cap = { everything: true, operations: [] };
     state.machines[0].connection = "connected";
     state.projects.push({ id: "p", machineId: state.machines[0].id, name: "Project", repository: "/p", openBranch: "dev", defaultBranch: "main" });
@@ -548,7 +626,7 @@ describe("dialogs and comments", () => {
       } as unknown as Ws;
       openDialog = setDialog;
       return <WsContext.Provider value={ws}><ReviewDialogs /><div id="diff"><Diff file={{ path: "a.ts", hunks: [{ header: "@@", lines: [{ kind: "add", old: null, new: 1, text: "x" }] }] } as never} layout="unified" taskId="t" comments={options.comments ?? []} /></div>
-        {options.composer ? <div class="dock"><Composer model={() => sessionModel(store.index(), "t")!} /></div> : null}</WsContext.Provider>;
+        {options.composer ? <div class="dock"><Composer model={() => sessionModel(store.index(), "t")!} resultQuestion={options.resultQuestion} /></div> : null}</WsContext.Provider>;
     }, root);
     return { script, open: (d: WsDialog) => openDialog(d) };
   }
@@ -620,7 +698,7 @@ describe("dialogs and comments", () => {
   };
 
   it("the review discussion sends its files with the change request", async () => {
-    const h = mount({ composer: true });
+    const h = mount({ composer: true, resultQuestion: true });
     fill("Ask about result v1", "See this");
     pick(dock(), [new File(["bytes"], "review.png", { type: "image/png" })]);
     await settled();

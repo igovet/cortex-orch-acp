@@ -55,6 +55,7 @@ fn field(code: &str) -> Option<&'static str> {
         | "invalid_utf8"
         | "document_too_large" => "content",
         "not_found" | "use_read_source" => "report_id",
+        "report_project_required" => "project_id",
         "invalid_source_revision" => "source_revision",
         "invalid_scope" | "scope_conflicts_with_user_policy" => "scope",
         "unknown_assignment" => "assignment",
@@ -145,7 +146,18 @@ fn hint(code: &str) -> &'static str {
         "draft_published" => "This draft is already published and immutable. Create a new draft for further changes.",
         "draft_marker_missing" => "Keep the draft's required first line (its Cortex draft ID marker) unchanged.",
         "draft_guidance_remaining" => "Replace every template placeholder and guidance comment before publishing.",
-        "not_found" => "Use the exact report_id from this task's catalogue, a result's report_ref, or a sprint input bound to the current task revision.",
+        "not_found" => "Use read_report with the exact published report_id. If needed, supply the registered project_id to narrow the search.",
+        "report_project_required" => "More than one registered project contains this report ID. Supply the project_id of its producer.",
+        "related_not_found_or_not_linked" => "Check the exact registered Workspace item ID and project_id. Both coordinators and workers can read published reports by ID.",
+        "related_identity_ambiguous" => "Try the exact project ID to disambiguate. If that project still has conflicting records, do not select one by guesswork.",
+        "related_project_id_required" => "Supply the exact project_id to narrow this lookup.",
+        "related_registry_changed" => "The project registrations changed during this read. Retry with the current exact ID.",
+        "related_workspace_registry_unavailable" => "Related reads need the Workspace service's registered project catalogue.",
+        "task_proposal_target_unavailable" => "Use the current Workspace project and an exact saved draft or open, created sprint ID. A kept started task accepts only an owner-approved title rename; archived or unavailable items cannot be edited.",
+        "task_proposal_stale" => "The saved selection changed. Read the current target before proposing different work; the previous approval cannot be reused.",
+        "task_proposal_request_used" => "This request key was already used by this task. No effect was repeated. Check the Workspace before proposing new work.",
+        "task_proposal_not_approved" => "No change was applied. Do not retry a declined or withdrawn proposal.",
+        "task_proposal_checkout_conflict" => "The requested checkout conflicts with the sprint. Use the sprint checkout or omit that field.",
         "owner_decision_prior_answer_incomplete" => "Use read_source directly to page <owner_question_id>:question and <owner_question_id>:answer from offset zero through the last page before citing this answer.",
         "use_read_source" => "This document is a captured source, not a report; read it with read_source.",
         "pipeline_missing" => "This task has no pipeline document yet. list_reports lists the task's published reports; read one with its report_id.",
@@ -246,6 +258,15 @@ pub(crate) fn reply_at(code: &str, field: &str) -> Value {
     let value = json!({"code":code,"field":field,"hint":hint(code)});
     json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"isError":true})
 }
+/// A preflight refusal: the exact member and field, without echoing its value.
+pub(crate) fn batch_member_arguments(field: &str, tool: &str, reason: &str) -> Value {
+    let value = json!({
+        "code":"invalid_arguments","field":field,"tool":tool,"reason":reason,
+        "hint":format!("No batch member ran. Use tools_discover with name {tool} for its exact argument schema, then correct the named field.")
+    });
+    json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"isError":true})
+}
+
 /// The structured error object alone, as one read_batch item carries it.
 pub(crate) fn item_error(failed: &Value) -> Value {
     match failed.get("structuredContent") {

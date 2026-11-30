@@ -251,6 +251,56 @@ fn hybrid_waits_for_the_owner_and_propose_cancel_is_never_applied() {
 }
 
 #[test]
+fn a_newly_applied_revision_releases_an_unapplicable_owner_cards_holds() {
+    let env = env("stale-owner-card", "hybrid");
+    let (one, two, three) = (&env.ids[0], &env.ids[1], &env.ids[2]);
+    let trigger = env.trigger();
+    let older = env.submit("older", trigger, json!([
+        {"op":"update","member_id":two,"expected_version":env.version(two),"description":"Old two"},
+        {"op":"update","member_id":three,"expected_version":env.version(three),"description":"Old three"}
+    ]));
+    assert_eq!(older["review"], "scheduled");
+    env.review("APPROVE");
+    settle(&env.store, &env.state, "rt", &|_| None).unwrap();
+
+    let mut product = env.saved();
+    product["sprints"][0]["runMode"] = json!("automatic");
+    settings::write_json(&product_path(&env.state, "p").unwrap(), &product).unwrap();
+    let snapshot = || sprint_live::read_snapshot(&env.store, &env.state, "p", "sp").unwrap();
+    assert_eq!(snapshot().records[three]["revisionPending"], true);
+
+    let trigger = env.trigger();
+    let newer = env.submit("newer", trigger, json!([
+        {"op":"update","member_id":two,"expected_version":env.version(two),"description":"New two"}
+    ]));
+    assert_eq!(newer["review"], "scheduled");
+    env.review("APPROVE");
+    assert!(settle(&env.store, &env.state, "rt", &|_| None).unwrap().contains("applied"));
+
+    // Model the proposing task's normal settlement; its old card must not
+    // strand either draft once the proposing execution no longer blocks starts.
+    let mut product = env.saved();
+    product["tasks"][one]["status"] = json!("done");
+    settings::write_json(&product_path(&env.state, "p").unwrap(), &product).unwrap();
+    let after = snapshot();
+    assert_eq!(after.revisions[0]["status"], "apply_refused");
+    assert_eq!(after.revisions[0]["held"], json!([]));
+    assert_eq!(after.revisions[1]["status"], "applied");
+    assert_eq!(env.description(two), "New two");
+    assert_eq!(env.description(three), "Do three");
+    assert!(after.records[two]["revisionPending"].is_null());
+    assert!(after.records[three]["revisionPending"].is_null());
+    assert_eq!(crate::native_driver::sprints::selected_now(&after), Some(two.as_str()));
+    let order = crate::native_driver::sprints::live_execution_order(&after);
+    assert!(order["notStarted"].as_array().unwrap().iter()
+        .any(|row| row["taskId"] == *three && row["rank"].is_number()));
+    let rejected = sprint_live::owner_action(&env.root, &env.state, "p",
+        &json!({"action":"apply_revision","sprintId":"sp","revisionId":older["revision_id"],
+            "expectedGraphRevision":after.graph_revision}), &|_| None);
+    assert_eq!(rejected.unwrap_err().code, "revision_not_pending");
+}
+
+#[test]
 fn the_start_fence_holds_only_the_affected_draft() {
     let env = env("fence", "automatic");
     let t = env.trigger();

@@ -384,7 +384,7 @@ async fn execute_as(
             let separator = if ru { " " } else { ". " };
             card["toolCall"]["title"] = json!(format!("{prompt}{separator}{title}."));
         }
-        let details = crate::native_owner_decisions::details(&request, &who, rule, &mode, ru);
+        let details = crate::native_owner_decisions::details(&request, &who, rule, &mode, false);
         match crate::native_owner_decisions::ask(
             &executor,
             &credential,
@@ -620,7 +620,7 @@ pub(super) async fn admit_protected(
         (true, format!("mode:{mode}"))
     } else {
         let card = cortex_engine::permission::owner_card(&request, &who, rule, ru);
-        let details = crate::native_owner_decisions::details(&request, &who, rule, &mode, ru);
+        let details = crate::native_owner_decisions::details(&request, &who, rule, &mode, false);
         match crate::native_owner_decisions::ask(
             &executor, &credential, permissions, incoming, &key, &card, details,
         )

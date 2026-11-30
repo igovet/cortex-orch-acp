@@ -301,6 +301,15 @@ fn automatic_member(saved: &Value, task: &str, expected_sprint: &Value, recheck:
         })
 }
 
+/// The accepted branch is a witness, not an override of a later explicit target.
+fn finish_target_unchanged(saved: &Value, record: &Value, sprint_id: &Value, target: &str) -> bool {
+    use super::task_review::{finish_branch, finish_sprint};
+    finish_branch(&record["targetBranch"]).is_none_or(|branch| branch == target)
+        && sprint_id.as_str().and_then(|id| finish_sprint(saved, id)).is_some_and(|sprint| {
+            finish_branch(&sprint["targetBranch"]).is_none_or(|branch| branch == target)
+        })
+}
+
 /// Automatic finish in a folder without Git, or in a repository without any
 /// commit. The accepted result already is the project folder and there is no
 /// branch to commit it to, so — like a result
@@ -436,16 +445,13 @@ async fn integrate(
             ));
         }
         let accepted = &record["acceptance"];
-        // A folder without Git has no branch: its default is never asked of Git.
-        let effective_target = match record["targetBranch"].as_str().filter(|s| !s.is_empty()) {
-            Some(target) => target.to_owned(),
-            None if git.is_repo(root).await? => git.default_branch(root).await?,
-            None => String::new(),
-        };
-        let finish_consent_matches = accepted["finishConsent"].is_object()
-            && accepted["finishConsent"]["sprintId"] == *scheduler_sprint
-            && accepted["finishConsent"]["targetBranch"] == effective_target
-            && record["checkout"]["kind"] == "main";
+        let consent = &accepted["finishConsent"];
+        let finish_consent_target = super::task_review::finish_branch(&consent["targetBranch"]);
+        let finish_consent_matches = consent["sprintId"] == *scheduler_sprint
+            && record["checkout"]["kind"] == "main"
+            && finish_consent_target.is_some_and(|target| {
+                finish_target_unchanged(&saved, record, scheduler_sprint, target)
+            });
         if record["status"] == "ready_to_merge"
             && accepted.is_object()
             && accepted["automatic"] != true
@@ -468,8 +474,12 @@ async fn integrate(
                 .to_string()
                 .as_bytes(),
         );
-        automatic_params = json!({"taskId":task,"method":"commit","digest":accepted["digest"],
+        let mut request = json!({"taskId":task,"method":"commit","digest":accepted["digest"],
             "message":"Finish verified Workspace task","requestId":format!("automatic-finish-{identity}")});
+        if finish_consent_matches {
+            request["targetBranch"] = consent["targetBranch"].clone();
+        }
+        automatic_params = request;
         &automatic_params
     } else {
         params
@@ -792,7 +802,12 @@ async fn integrate(
     if product["tasks"][task] != *record {
         return Err(stale());
     }
-    if automatic && !automatic_member(&product, task, scheduler_sprint, recheck) {
+    if automatic
+        && (!automatic_member(&product, task, scheduler_sprint, recheck)
+            || super::task_review::finish_branch(&params["targetBranch"]).is_some_and(|target| {
+                !finish_target_unchanged(&product, record, scheduler_sprint, target)
+            }))
+    {
         return Ok(json!({"deferred":true}));
     }
     let intent = match super::ledger::Intent::begin_locked(

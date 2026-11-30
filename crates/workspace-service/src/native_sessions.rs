@@ -1393,6 +1393,22 @@ impl NativeHost {
                 self.capacity_changed.notify_waiters();
             }
             recorded?;
+            if engine_kind == cortex_engine::environment::EngineKind::Claude && phase == "session_new"
+                && matches!(error, Error::Rpc(-32000)) && managed.is_some() && broker_settled
+                && !bound && observation == ProcessObservation::ConfirmedExited
+            {
+                if let Some(assignment) = assignment.clone() {
+                    let task = identity.task.clone();
+                    let attempt = identity.attempt.clone();
+                    receive(self.executor.write(move |db| {
+                        cortex_core::scheduler::retry::record_attempt_ending_tx(
+                            db, &task, &assignment, &attempt, "engine_authentication_required_before_work",
+                            "authorization_loss", &json!({"phase":"session_new","auth_replay_safe":true}),
+                        ).map(|_| ())
+                    })?).await?;
+                }
+                return Err(CoreError::Refused("engine_authentication_required_before_work"));
+            }
             if explicit_auth && observation == ProcessObservation::ConfirmedExited {
                 let t = identity.task.clone();
                 let connection = route.connection.clone();
@@ -1401,7 +1417,7 @@ impl NativeHost {
                         db,
                         &t,
                         "NATIVE_AUTOMATIC_AUTH_BLOCKED",
-                        json!({"connection":connection}),
+                        json!({"connection":connection,"engine":engine_kind.name()}),
                     )?;
                     Ok(())
                 })?)
@@ -1840,7 +1856,7 @@ impl SessionDriver {
                         "attempt":r.get::<_, String>(0)?,"node":r.get::<_, String>(1)?,
                         "assignment_ref":r.get::<_, String>(2)?
                     })))?.collect::<Result<Vec<_>,_>>()?;
-                section = format!("\n\nLive steering snapshot (runtime facts; targets may settle before tool use):\n{}",
+                section = format!("\n\nFor an owner-requested amendment, propose only the affected work with steer_plan. The runtime carries the remaining plan; do not reconstruct it from a summary. Claim a plan change only after the tool accepts it.\n\nLive steering snapshot (runtime facts; targets may settle before tool use):\n{}",
                     json!({"plan":proposal,"plan_digest":digest,
                            "locked_nodes":locked,"live_attempts":workers,"owner_messages":messages}));
             }
@@ -2214,7 +2230,25 @@ impl SessionDriver {
                 *self.provider_refusal.lock().unwrap() = Some(limit);
             }
         }
-        let result = result.map_err(|_| CoreError::Refused("native_turn_outcome_unknown"))?;
+        // Claude ACP reports a failed OAuth refresh as the typed JSON-RPC
+        // refusal -32000. Keep that distinction at the turn boundary so the
+        // lifecycle can enter its authentication wait and request a fresh
+        // sign-in. Treating it as a closed transport causes the same review to
+        // be relaunched repeatedly while the account remains expired.
+        let result = match result {
+            Ok(result) => result,
+            Err(Error::PromptAuthenticationRequired { before_work }) => {
+                use std::sync::atomic::Ordering::SeqCst;
+                let untouched = before_work && self.dispatched_prompts.load(SeqCst) == 1
+                    && !self.policy.activity.load(SeqCst) && self.external.is_empty();
+                return Err(CoreError::Refused(if untouched {
+                    "engine_authentication_required_before_work"
+                } else {
+                    "engine_authentication_required"
+                }));
+            }
+            Err(_) => return Err(CoreError::Refused("native_turn_outcome_unknown")),
+        };
         self.delivered_attachments.lock().unwrap().extend(fresh);
         receive(self.executor.write(move|db| {
             db.execute("UPDATE capsule_deliveries SET state='delivery_confirmed',updated_at=? WHERE id=? AND state='transmitted'",(cortex_core::now(),&delivery))?;
@@ -3499,7 +3533,8 @@ impl PermissionPolicy for CorePolicy {
                         &who,
                         verdict.rule,
                         &access,
-                        ru,
+                        // Workspace chrome stays English; `ru` only shapes the ACP client card.
+                        false,
                     );
                     let request_ref = format!(
                         "{}#{}",
@@ -3598,7 +3633,10 @@ impl GatewayCore for CorePolicy {
                 | "escalation_request"
                 | "command_wait"
                 | "external_job_wait"
-        ) || crate::native_documents::supports(name)
+        ) || name == crate::native_related::TOOL
+            || crate::native_task_proposals::supports(name)
+            || name == crate::native_release_verification::TOOL
+            || crate::native_documents::supports(name)
             || crate::native_access::supports(name)
             || crate::native_sprint_plan::supports(name)
             || crate::native_sprint_revision::supports(name)
@@ -3612,7 +3650,8 @@ impl GatewayCore for CorePolicy {
         crate::native_instructions::supports(channel.stage.as_deref(), name)
     }
     fn independent_read(&self, name: &str, arguments: &Value) -> bool {
-        crate::native_documents::read_only(name)
+        name == crate::native_related::TOOL
+            || crate::native_documents::read_only(name)
             || matches!(name, "read_skill" | "list_route_options")
             || (name == "read_capsule" && arguments["review_coverage"] == true)
             || (name == "project_read" && arguments["path"].as_str().is_some_and(|path| {
@@ -3895,8 +3934,11 @@ impl CorePolicy {
             self.supports(n) && self.supports_channel(channel, n)
         })
         .collect::<Vec<_>>();
-        if let Err((code, field)) = crate::native_batch::preflight(&offered, &arguments) {
-            return Ok(reply_at(code, &field));
+        if let Err((code, field, member)) = crate::native_batch::preflight(&offered, &arguments) {
+            return Ok(match member {
+                Some((tool, reason)) => crate::native_tool_errors::batch_member_arguments(&field, tool, reason),
+                None => reply_at(code, &field),
+            });
         }
         let calls = arguments["calls"].as_array().cloned().unwrap_or_default();
         let started = std::time::Instant::now();
@@ -4337,6 +4379,14 @@ impl CorePolicy {
                     Err(e) => crate::native_tool_errors::reply(e.code()),
                 });
             }
+            if name == crate::native_release_verification::TOOL {
+                let result = crate::native_release_verification::execute(
+                    self.executor.clone(),
+                    self.credential.clone(),
+                    arguments,
+                ).await;
+                return crate::native_tool_errors::outcome(result.map(crate::native_sources::reply));
+            }
             if crate::native_sprint_revision::supports(&name) {
                 return crate::native_sprint_revision::execute(
                     self.executor.clone(),
@@ -4373,30 +4423,50 @@ impl CorePolicy {
                 .await
                 .map_err(tool_error);
             }
+            if crate::native_task_proposals::supports(&name) {
+                let identity = self.identity(true).await?;
+                if !same(&identity, &expected) {
+                    return Err(tool_error(CoreError::Refused("channel_identity_changed")));
+                }
+                let result = crate::native_task_proposals::execute(
+                    &self.executor, self.workspace_state.clone(), self.credential.clone(),
+                    identity, &name, arguments,
+                ).await;
+                return crate::native_tool_errors::outcome(result.map(crate::native_sources::reply));
+            }
+            if name == crate::native_related::TOOL {
+                let state = self.workspace_state.clone();
+                let result = receive(self.executor.read_store(move |store| {
+                    let i = store.read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true))?;
+                    if !same(&i, &expected) {
+                        return Err(CoreError::Refused("channel_identity_changed"));
+                    }
+                    crate::native_documents::validate(&i, crate::native_related::TOOL, &arguments)?;
+                    let value = crate::native_related::read(store, state.as_deref(), &i, &arguments)?;
+                    crate::native_documents::authenticate(store, &c, &i)?;
+                    Ok(value)
+                }).map_err(tool_error)?).await;
+                return crate::native_tool_errors::outcome(result.map(crate::native_sources::reply));
+            }
             if crate::native_documents::read_only(&name) {
                 // A read tool runs on the reader pool, never queued behind the writer
                 // lane or its fsync. Its page receipt is a write submitted without
                 // waiting: grouped with its neighbours, committed FULL, and ordered
                 // before every later write (the review result that relies on it included).
+                let state = self.workspace_state.clone();
                 let (rc, rexpected, rname, rarguments) =
                     (c.clone(), expected.clone(), name.clone(), arguments.clone());
-                let read = receive(
-                    self.executor
-                        .read_store(move |store| {
-                            let i = store.read(|db| {
-                                channels::authenticate(db, &rc.channel_id, rc.secret(), true)
-                            })?;
-                            if !same(&i, &rexpected) {
-                                return Err(CoreError::Refused("channel_identity_changed"));
-                            }
-                            crate::native_documents::read_tool(store, &rc, &i, &rname, &rarguments)
-                                .map(|(value, receipt)| (i, value, receipt))
-                        })
-                        .map_err(tool_error)?,
-                )
-                .await;
+                let read = receive(self.executor.read_store(move |store| {
+                    let i = store.read(|db| channels::authenticate(db, &rc.channel_id, rc.secret(), true))?;
+                    if !same(&i, &rexpected) {
+                        return Err(CoreError::Refused("channel_identity_changed"));
+                    }
+                    let (value, receipt) = crate::native_documents::workspace_read_tool(
+                        store, state.as_deref(), &rc, &i, &rname, &rarguments,
+                    )?;
+                    Ok((i, value, receipt))
+                }).map_err(tool_error)?).await;
                 match read {
-                    // Repeated whole on the writer: a reconciliation needed a write.
                     Err(e) if e.code() == "storage_read_lane" => {}
                     Err(e) => return Err(tool_error(e)),
                     Ok((i, value, receipt)) => {
@@ -4434,6 +4504,7 @@ impl CorePolicy {
                 }
             }
             if crate::native_documents::supports(&name) {
+                let state = self.workspace_state.clone();
                 let value = receive(
                     self.executor
                         .publication(move |store| {
@@ -4444,7 +4515,7 @@ impl CorePolicy {
                                 return Err(CoreError::Refused("channel_identity_changed"));
                             }
                             if crate::native_documents::read_only(&name) {
-                                crate::native_documents::execute_read(store, &c, &i, &name, &arguments, batched)
+                                crate::native_documents::execute_workspace_read(store, state.as_deref(), &c, &i, &name, &arguments, batched)
                             } else {
                                 match crate::native_documents::execute(store, &c, &i, &name, &arguments) {
                                     Err(CoreError::Refused("publication_language_mismatch")) => {
@@ -4704,7 +4775,8 @@ impl CorePolicy {
             // A plan that drops or rewords an outcome of the plan in force is answered with
             // the exact outcomes to carry, so the coordinator corrects it in the same turn.
             let outcome_plan = (matches!(name.as_str(), "plan_submit" | "steer_plan") && channel.role == "coordinator")
-                .then(|| arguments["plan"].clone());
+                .then(|| arguments.get("plan").cloned()).flatten();
+            let targeted_steering = name == "steer_plan" && arguments.get("changes").is_some();
             let outcome_key = arguments["request_key"].as_str().unwrap_or_default().to_owned();
             let outcome_relief = name == "plan_submit";
             let execution_root = self.root.clone();
@@ -4860,6 +4932,12 @@ impl CorePolicy {
                         .await.map_err(tool_error)?;
                     return Ok(reply);
                 }
+                Err(error) if targeted_steering && matches!(error.code(),
+                    "active_plan_changed" | "active_plan_duplicate_change" | "active_plan_unknown_task" |
+                    "active_plan_node_already_claimed" | "active_plan_outcome_already_exists" |
+                    "plan_outcome_uncovered" | "plan_outcome_unknown" | "plan_outcome_deferral_conflict" |
+                    "plan_outcome_deferral_reason_required" | "dependency_cycle" | "unknown_dependency") =>
+                    return Ok(content_refusal("steering amendment", error, None)),
                 other => other.map_err(tool_error)?,
             };
             if synthesis || value["isError"] == true {
@@ -4889,6 +4967,11 @@ fn content_refusal(what: &str, error: CoreError, plan: Option<&Value>) -> Value 
         "plan_outcome_unknown" => " A task's delivers names an id that plan.outcomes does not define.",
         "plan_outcome_deferral_conflict" => " An outcome a task delivers is not deferred as well.",
         "plan_outcome_deferral_reason_required" => " A deferred outcome needs a concrete reason.",
+        "active_plan_changed" => " This proposal was based on an older plan. Read the current task context before attempting another amendment.",
+        "active_plan_duplicate_change" => " Change each step at most once; do not both cancel and update it.",
+        "active_plan_unknown_task" => " Cancel only a task present in the current editable plan.",
+        "active_plan_node_already_claimed" => " Leave the claimed step in place. Add follow-up work instead.",
+        "active_plan_outcome_already_exists" => " Do not add an existing outcome again. Reference its id from the task that delivers it.",
         _ => "",
     };
     let mut value = json!({

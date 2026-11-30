@@ -1,26 +1,384 @@
 //! Workspace service owner for storage maintenance. It never starts or resumes
 //! execution. Only runtimes already opened by a local project activation qualify.
-use crate::{machine::retention, project_path, Service};
+use crate::{Service, machine::retention, project_path};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{atomic::Ordering, Arc},
+    fs,
+    io::{Read, Seek, SeekFrom},
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{sync::watch, time::Instant};
 
 const INTERVAL: Duration = Duration::from_secs(60 * 60);
+const DIAGNOSTIC_AGE: Duration = Duration::from_secs(30 * 86_400);
+const DIAGNOSTIC_BATCH: usize = 32;
+const DIAGNOSTIC_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Remove only old, closed entries from the two diagnostic producers owned by
+/// this service. Any uncertainty (including an unavailable `/proc` snapshot)
+/// retains the evidence.
+fn retain_diagnostics(state: &Path, now: SystemTime) {
+    let Ok(root_meta) = fs::symlink_metadata(state) else {
+        return;
+    };
+    let uid = unsafe { libc::geteuid() };
+    if root_meta.uid() != uid || root_meta.mode() & 0o077 != 0 {
+        return;
+    }
+    let cutoff = now.checked_sub(DIAGNOSTIC_AGE).unwrap_or(UNIX_EPOCH);
+    let mut candidates = Vec::<(SystemTime, PathBuf)>::new();
+    let Some(open) = open_paths() else {
+        return;
+    };
+    for leaf in ["engine-logs", "agent-crashes"] {
+        let root = state.join(leaf);
+        let Ok(root_meta) = fs::symlink_metadata(&root) else {
+            continue;
+        };
+        if root_meta.uid() != uid
+            || root_meta.mode() & 0o077 != 0
+            || root_meta.file_type().is_symlink()
+            || !root_meta.is_dir()
+        {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.uid() != uid || meta.file_type().is_symlink() || meta.mode() & 0o077 != 0 {
+                continue;
+            }
+            if (leaf == "engine-logs" && (!meta.is_dir() || !valid_engine_name(&path)))
+                || (leaf == "agent-crashes" && (!meta.is_file() || !valid_crash_name(&path)))
+            {
+                continue;
+            }
+            let Some(modified) = newest_mtime(&path) else {
+                continue;
+            };
+            if modified > cutoff || (leaf == "engine-logs" && !closed_engine_log(&path, uid)) {
+                continue;
+            }
+            if open.iter().any(|fd| same_or_below(fd, &path)) {
+                continue;
+            }
+            candidates.push((modified, path));
+        }
+    }
+    candidates.sort_by_key(|(modified, _)| *modified);
+    let mut removed = 0;
+    let mut bytes: u64 = 0;
+    for (_, path) in candidates.into_iter().take(DIAGNOSTIC_BATCH) {
+        if removed == DIAGNOSTIC_BATCH {
+            break;
+        }
+        if !owned_tree(&path, uid) {
+            continue;
+        }
+        let size = tree_size(&path).unwrap_or(u64::MAX);
+        if bytes.saturating_add(size) > DIAGNOSTIC_BYTES {
+            break;
+        }
+        let result = if path.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        if result.is_ok() {
+            removed += 1;
+            bytes = bytes.saturating_add(size);
+        }
+    }
+}
+
+fn owned_tree(path: &Path, uid: u32) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.uid() != uid || meta.file_type().is_symlink() || meta.mode() & 0o077 != 0 {
+        return false;
+    }
+    if meta.is_file() {
+        return true;
+    }
+    if !meta.is_dir() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(path) else {
+        return false;
+    };
+    let mut names = BTreeSet::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !names.insert(name.clone())
+            || !matches!(name.as_str(), "stderr.log" | "observations.jsonl")
+            || !owned_tree(&entry.path(), uid)
+        {
+            return false;
+        }
+    }
+    names.len() == 2
+}
+
+fn valid_engine_name(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let suffix = name.strip_prefix("eirt_").unwrap_or("");
+    suffix.len() == 12 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn valid_crash_name(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some(stem) = name.strip_suffix(".log") else {
+        return false;
+    };
+    let Some((stamp, pid)) = stem.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty() && stamp.len() == 19
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && stamp.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn newest_mtime(path: &Path) -> Option<SystemTime> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.is_dir() {
+        let observed = fs::symlink_metadata(path.join("observations.jsonl")).ok()?.modified().ok()?;
+        let stderr = fs::symlink_metadata(path.join("stderr.log")).ok()?.modified().ok()?;
+        Some(observed.max(stderr))
+    } else {
+        Some(meta.modified().ok()?)
+    }
+}
+
+fn tree_size(path: &Path) -> Option<u64> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.is_dir() {
+        Some(
+            fs::read_dir(path)
+                .ok()?
+                .flatten()
+                .map(|e| tree_size(&e.path()))
+                .collect::<Option<Vec<_>>>()?
+                .into_iter()
+                .sum(),
+        )
+    } else {
+        Some(meta.len())
+    }
+}
+
+fn closed_engine_log(path: &Path, uid: u32) -> bool {
+    let observations = path.join("observations.jsonl");
+    let Ok(meta) = fs::symlink_metadata(&observations) else {
+        return false;
+    };
+    if !meta.is_file()
+        || meta.file_type().is_symlink()
+        || meta.uid() != uid
+        || meta.mode() & 0o077 != 0
+    {
+        return false;
+    }
+    let stderr = path.join("stderr.log");
+    let Ok(stderr_meta) = fs::symlink_metadata(&stderr) else {
+        return false;
+    };
+    if !stderr_meta.is_file()
+        || stderr_meta.file_type().is_symlink()
+        || stderr_meta.uid() != uid
+        || stderr_meta.mode() & 0o077 != 0
+    {
+        return false;
+    }
+    let Ok(mut file) = fs::File::open(observations) else {
+        return false;
+    };
+    let len = meta.len().min(64 * 1024);
+    if meta.len() > len && file.seek(SeekFrom::End(-(len as i64))).is_err() {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    if file.take(len).read_to_end(&mut bytes).is_err() {
+        return false;
+    }
+    String::from_utf8_lossy(&bytes).contains("\"event\":\"process_exited\"")
+}
+
+fn open_paths() -> Option<Vec<PathBuf>> {
+    let processes = fs::read_dir("/proc").ok()?;
+    let mut result = Vec::new();
+    for proc in processes {
+        let Ok(proc) = proc else {
+            continue;
+        };
+        if !proc
+            .file_name()
+            .to_string_lossy()
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+        {
+            continue;
+        }
+        let Ok(fds) = fs::read_dir(proc.path().join("fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            if let Ok(target) = fd.path().read_link() {
+                if let Ok(canonical) = target.canonicalize() {
+                    result.push(canonical);
+                }
+            }
+        }
+    }
+    Some(result)
+}
+
+fn same_or_below(path: &Path, root: &Path) -> bool {
+    path == root || path.strip_prefix(root).is_ok()
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn diagnostics_require_closed_producer_shapes_and_retain_recent_or_symlinked() {
+        let root = std::env::temp_dir().join(format!(
+            "cortex-diagnostic-retention-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("engine-logs/eirt_0123456789ab")).unwrap();
+        fs::create_dir_all(root.join("engine-logs/eirt_aaaaaaaaaaaa")).unwrap();
+        fs::create_dir_all(root.join("engine-logs/eirt_deadbeefcafe")).unwrap();
+        fs::create_dir_all(root.join("engine-logs/not-a-producer")).unwrap();
+        fs::create_dir(root.join("agent-crashes")).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(root.join("engine-logs"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(
+            root.join("agent-crashes"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        for dir in [
+            "eirt_0123456789ab",
+            "eirt_aaaaaaaaaaaa",
+            "eirt_deadbeefcafe",
+            "not-a-producer",
+        ] {
+            fs::set_permissions(
+                root.join("engine-logs").join(dir),
+                fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+        }
+        fs::write(
+            root.join("engine-logs/eirt_0123456789ab/stderr.log"),
+            b"old",
+        )
+        .unwrap();
+        fs::write(
+            root.join("engine-logs/eirt_0123456789ab/observations.jsonl"),
+            b"{\"event\":\"process_exited\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("engine-logs/eirt_aaaaaaaaaaaa/stderr.log"),
+            b"recent",
+        )
+        .unwrap();
+        fs::write(
+            root.join("engine-logs/eirt_aaaaaaaaaaaa/observations.jsonl"),
+            b"{\"event\":\"process_exited\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("engine-logs/eirt_deadbeefcafe/stderr.log"),
+            b"active",
+        )
+        .unwrap();
+        fs::write(
+            root.join("engine-logs/eirt_deadbeefcafe/observations.jsonl"),
+            b"{\"event\":\"process_started\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("engine-logs/not-a-producer/stderr.log"),
+            b"unsafe",
+        )
+        .unwrap();
+        for file in [
+            "eirt_0123456789ab/stderr.log",
+            "eirt_0123456789ab/observations.jsonl",
+            "eirt_aaaaaaaaaaaa/stderr.log",
+            "eirt_aaaaaaaaaaaa/observations.jsonl",
+            "eirt_deadbeefcafe/stderr.log",
+            "eirt_deadbeefcafe/observations.jsonl",
+            "not-a-producer/stderr.log",
+        ] {
+            fs::set_permissions(
+                root.join("engine-logs").join(file),
+                fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+        }
+        let old = SystemTime::now() - DIAGNOSTIC_AGE - Duration::from_secs(1);
+        for file in [
+            "eirt_0123456789ab/stderr.log",
+            "eirt_0123456789ab/observations.jsonl",
+            "eirt_deadbeefcafe/stderr.log",
+            "eirt_deadbeefcafe/observations.jsonl",
+        ] {
+            fs::File::options()
+                .write(true)
+                .open(root.join("engine-logs").join(file))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        retain_diagnostics(&root, SystemTime::now());
+        assert!(!root.join("engine-logs/eirt_0123456789ab").exists());
+        assert!(root.join("engine-logs/eirt_aaaaaaaaaaaa").exists());
+        assert!(root.join("engine-logs/eirt_deadbeefcafe").exists());
+        assert!(root.join("engine-logs/not-a-producer").exists());
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("stderr.log"), b"outside").unwrap();
+        fs::remove_dir_all(root.join("engine-logs")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("engine-logs")).unwrap();
+        retain_diagnostics(&root, SystemTime::now());
+        assert!(outside.exists());
+        let _ = fs::remove_dir_all(root);
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Config, LaunchSpec};
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     use std::{
         fs,
-        future::{poll_fn, Future},
-        pin::pin,
+        future::{Future, poll_fn},
         os::unix::fs::PermissionsExt,
         path::{Path, PathBuf},
+        pin::pin,
         sync::atomic::AtomicU64,
     };
 
@@ -88,7 +446,11 @@ mod tests {
         parked: &mut watch::Receiver<Option<Instant>>,
         after: Option<Instant>,
     ) -> Instant {
-        parked.wait_for(|deadline| *deadline > after).await.unwrap().unwrap()
+        parked
+            .wait_for(|deadline| *deadline > after)
+            .await
+            .unwrap()
+            .unwrap()
     }
 
     async fn advance_through(due: Instant) {
@@ -284,6 +646,7 @@ impl Service {
         sleep_until: impl Fn(Instant) -> F,
     ) {
         let mut visits = BTreeMap::<String, Visit>::new();
+        let mut next_diagnostics = Instant::now();
         loop {
             if self.stopping.load(Ordering::Acquire) || stop.has_changed().is_err() {
                 return;
@@ -347,6 +710,11 @@ impl Service {
             }
             if visited && !self.stopping.load(Ordering::Acquire) && stop.has_changed().is_ok() {
                 retention::scheduled_attachments(&self.config.state_dir, at);
+                if Instant::now() >= next_diagnostics {
+                    let state = self.config.state_dir.clone();
+                    let _ = tokio::task::spawn_blocking(move || retain_diagnostics(&state, at)).await;
+                    next_diagnostics = Instant::now() + Duration::from_secs(3600);
+                }
             }
             let deadline = visits.values().map(|v| v.due).min();
             tokio::select! {

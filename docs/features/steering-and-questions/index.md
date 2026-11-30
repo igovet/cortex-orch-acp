@@ -33,7 +33,8 @@ The runtime marks one answer in its own fixed-answer questions the same way
 (retry now after an infrastructure interruption, retry later after a broken
 loop). Plain ACP clients receive the recommended option with a visible suffix
 on its label, " (Recommended)" or " (рекомендую)" by task language; the answer
-identity is unchanged. Workspace shows "Recommended" or "Рекомендую".
+identity is unchanged. Workspace shows "Recommended": its interface is English
+whatever the task language.
 
 Only an answer recorded against that exact question resumes the requesting
 phase. A completed worker-local question (or complete batch) also restores the
@@ -197,7 +198,7 @@ The coordinator has two ways to settle it (`OWNER_DECISION_COORDINATOR_STARTED` 
 
 If the coordinator turn cannot start, fails, times out or ends without either call, the runtime writes one deterministic fallback question with options into the same row. The runtime writes it in the task's language and quotes the worker's blocker text as received. A repeated blocker of the same subject on the same node and revision opens no second decision; both tools and the fallback race on the current trigger under one write transaction, so only one wins.
 
-The question card follows the task's resolved language (the question projection's `language`, `ru` or `en`), not the browser locale: its heading, "Asked by", "Question N of M", progress, validation and send labels are localized. Role names, the question and option text and machine errors are shown as received; a question without a language is shown in English.
+The question card's chrome is English whatever the task's resolved language (the question projection's `language`, `ru` or `en`) or the browser locale: its heading, "Asked by", "Question N of M", progress, validation and send labels. A worker role reads as a name (`code-reviewer` as "Code reviewer"); the wire `askedBy` value is unchanged. The question and option text and machine errors are shown as received, and the card marks its content with the question's language.
 
 A stop for a work blocker that is not a completion gap (a lost worker whose retries gave up, a failed
 check) asks this question at once; only a completion gap first returns to the coordinator. Earlier
@@ -286,12 +287,15 @@ A **Send now** message that arrives while execution workers run is also handed t
 coordinator at once, without waiting for the workers or restarting unaffected ones.
 The Workspace service runs one serial steering turn beside the active workers on the
 existing coordinator route. In it the coordinator can answer in the conversation,
-submit `steer_plan` (a runtime-validated amendment of nodes no worker has claimed yet:
-add, edit or omit unclaimed nodes and adjust their dependencies. The runtime
-rechecks the plan digest, full dependency graph, role/scope policy and `deny-write`
-rules. The execution revision, existing attempts and results are kept, and the
-scheduler picks up the amended work), or send targeted instructions to one exact live
-worker attempt. Targeted guidance reuses cancel-and-next-prompt on that worker's own
+submit `steer_plan` to add, edit or explicitly cancel steps no worker has
+claimed, or send instructions to one exact live worker attempt. Prefer a
+targeted amendment: the runtime carries unmentioned steps, prior outcomes and
+verification from the current plan. The full-plan form still treats omitted
+unclaimed steps as cancellations. A new step can take on a deferred outcome
+without rewriting its statement. The runtime rechecks the plan digest,
+dependency graph, scope and `deny-write` rules before admitting any amendment.
+The execution revision, existing attempts and results are kept, and the
+scheduler picks up the amended work. A tool refusal is not a plan change. Targeted guidance reuses cancel-and-next-prompt on that worker's own
 session, never overlaps prompts and never cancels siblings. Repeated stable action keys
 and identical instructions are deduplicated, and guidance for a completed or foreign
 attempt is refused. The queue receipt is not delivery; a replacement attempt does not

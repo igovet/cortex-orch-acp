@@ -22,7 +22,7 @@ Usage (real host, as the owner):
   bash scripts/qualify-dev-deb.sh package-engines --archive PATH|newest
   bash scripts/qualify-dev-deb.sh smoke [--archive PATH|newest] [--xvfb|--real-display] [--mcp-marketplace --bundled-evidence DIR]
   bash scripts/qualify-dev-deb.sh drive --archive PATH|newest --smoke-evidence DIR [--xvfb] [--capture-opener] [--mcp-marketplace --bundled-evidence DIR] -- DRIVER [ARG ...]
-  bash scripts/qualify-dev-deb.sh install --archive PATH|newest
+  bash scripts/qualify-dev-deb.sh install [--askpass] --archive PATH|newest
   bash scripts/qualify-dev-deb.sh cleanup build-XXXXXXXX [build-XXXXXXXX ...]
 probe prints broad host diagnostics (display, logins, sudo, Docker, free space, tools, local Dev archives); it never fails on a gap.
 Smoke and drive do not run probe; their GitHub login fact is limited to the active account on github.com.
@@ -40,7 +40,7 @@ Drive always requires private authenticated Xvfb, with no fallback. Smoke uses t
 Both modes require the in-service verifier and native View PR capture before desktop input.
 --capture-opener is retained for drive callers; capture is already mandatory. Available View PR addresses
   are recorded in opener.sha256 instead of handed to the owner's browser.
-install installs the exact Dev archive with sudo (the owner's password prompt answers it); never the release package.
+install uses the passwordless helper or sudo -n; pass --askpass explicitly for a manual SUDO_ASKPASS install.
 cleanup deletes explicitly named local Dev build pairs; cortex-xtask clean-builds keeps the newest per channel.
 Exit status: 0 every step observed, 1 product or archive failure, 2 usage, 3 completed with unobserved steps (listed).
 EOF
@@ -346,14 +346,46 @@ case ${1:-} in
         exit 0 ;;
     install)
         shift
+        askpass=no
+        if [[ ${1:-} == --askpass ]]; then
+            askpass=yes
+            shift
+        fi
         [[ ${1:-} == --archive && $# == 2 ]] || { usage >&2; exit 2; }
+        [[ $askpass == no || -n ${SUDO_ASKPASS:-} ]] || die '--askpass requires SUDO_ASKPASS.'
         archive_arg "$2"
-        sudo_args=(-n)
-        if [[ -n ${SUDO_ASKPASS:-} ]]; then sudo_args=(-A); fi
         new_evidence
         scratch=$(mktemp -d /tmp/cwq.XXXXXXXX)
         trap 'rm -rf --one-file-system -- "$scratch"' EXIT
         snapshot_dev_archive
+        # A root-owned helper may be granted narrowly in sudoers.  The helper
+        # receives the original, manifest-verified archive so its own path and
+        # channel policy remains authoritative.  The existing host helper is
+        # release-only and therefore refuses this Dev path.  That refusal is a
+        # safe signal to continue with the established apt route.
+        helper=/usr/local/sbin/cortex-install-local-deb
+        helper_out="$evidence/install-helper.out"
+        helper_safe=no
+        if [[ -f $helper && ! -L $helper && $(stat -c %u -- "$helper") == 0 &&
+              $(stat -c %a -- "$helper") == 755 ]]; then
+            helper_safe=yes
+        fi
+        if [[ $helper_safe == yes ]]; then
+            helper_rc=0
+            sudo -n "$helper" "$archive" >"$helper_out" 2>&1 || helper_rc=$?
+            ledger "install-helper rc=$helper_rc output-sha256=$(sha256sum <"$helper_out" | cut -d' ' -f1)"
+            if ((helper_rc == 0)); then
+                echo "Installed $archive via $helper"
+                exit 0
+            fi
+            if ! grep -Eq '^(refused: path|sudo: (a password is required|interactive authentication is required|.*not allowed|.*terminal is required))$' "$helper_out"; then
+                die "Passwordless helper failed unexpectedly (see $helper_out); refusing apt fallback."
+            fi
+        else
+            ledger 'install-helper skipped=missing-or-unsafe'
+        fi
+        sudo_args=(-n)
+        if [[ $askpass == yes ]]; then sudo_args=(-A); fi
         record install "$evidence/install.out" sudo "${sudo_args[@]}" apt-get install -y --no-install-recommends -- "$candidate_deb" ||
             die "Install failed (see $evidence/install.out); without SUDO_ASKPASS, sudo needs a passwordless rule."
         echo "Installed $archive"

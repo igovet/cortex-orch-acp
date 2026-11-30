@@ -4,6 +4,16 @@ use crate::native_route_hold::{Attempt as RouteAttempt, RouteKey};
 use serde_json::json;
 use std::sync::Arc;
 
+#[test]
+fn planning_continuation_requests_a_plan_instead_of_repeating_replan() {
+    let prompt = coordinator_continuation_prompt("PLANNING");
+    assert!(prompt.contains("plan_submit"));
+    assert!(prompt.contains("Do not send replan_request"));
+    // A recovery/reconciliation boundary retains the escalation action.
+    let recovery = coordinator_continuation_prompt("RECONCILING");
+    assert!(recovery.contains("continue with replan_request"));
+}
+
 async fn fixture() -> (
     Arc<Runtime>,
     cortex_core::ownership::OwnerEpoch,
@@ -37,11 +47,10 @@ async fn fixture_with_routes(
     (runtime, owner, "t".into(), root)
 }
 
-fn owner_cards(runtime: &Arc<Runtime>, root: &Path) -> crate::native_owner_actions::Place {
+fn owner_cards(runtime: &Arc<Runtime>) -> crate::native_owner_actions::Place {
     crate::native_owner_actions::Place {
         project: "project".into(),
         name: "Fixture".into(),
-        root: root.to_owned(),
         executor: runtime.host.executor.clone(),
         runtime: Some(runtime.clone()),
     }
@@ -61,7 +70,7 @@ async fn native_obstacle_card_resolution_dispatches_only_the_blocked_node() {
     let wait = runtime.host.advance(task.clone(), owner.clone()).await.unwrap();
     assert_eq!(wait["obstacleWait"], true);
     assert_eq!(wait["state"], "EXECUTING");
-    let place = owner_cards(&runtime, &root);
+    let place = owner_cards(&runtime);
     let cards = list(std::slice::from_ref(&place)).await;
     let card = &cards["actions"][0];
     assert_eq!(card["service"], "registry.npmjs.org");
@@ -289,7 +298,7 @@ async fn native_obstacle_review_retry_gets_a_fresh_binding_on_the_same_node() {
             Ok(())
         })
     }).unwrap().await.unwrap().unwrap();
-    let place = owner_cards(&runtime, &root);
+    let place = owner_cards(&runtime);
     let cards = list(std::slice::from_ref(&place)).await;
     let card = cards["actions"][0]["actionId"].as_str().unwrap();
     act(&place, card, Act::Dismiss).await.unwrap();
@@ -1033,6 +1042,48 @@ async fn guidance_reader_backpressure(question: bool) {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_native_auth_refusal_excludes_only_the_failed_connection_before_redispatch() {
+    struct AuthRoutes;
+    impl NativeRoutes for AuthRoutes {
+        fn route(&self, root: &Path, label: &str) -> CoreResult<SessionRoute> {
+            CapacityPeer.route(root, label)
+        }
+
+        fn worker_route(&self, root: &Path, _: &str, _: &Value, evidence: &cortex_core::routing::Evidence,
+            _: bool, _: Option<&str>) -> CoreResult<SessionRoute> {
+            if evidence.unavailable.iter().any(|r| r["connection_id"] == "claude-account"
+                && r["reason"] == "engine_authentication_required" && r["model"].is_null()) {
+                return CapacityPeer.route(root, "other");
+            }
+            let mut route = CapacityPeer.route(root, "next")?;
+            route.connection = "claude-account".into();
+            route.launch.engine = cortex_engine::environment::EngineKind::Claude;
+            route.launch.args.extend([route.model.clone(), "default".into()]);
+            Ok(route)
+        }
+    }
+    for failure in ["handshake-next", "refuse-next"] {
+        let (runtime, owner, task, root) = fixture_with_routes(Arc::new(AuthRoutes)).await;
+        provider_error(&root, failure, -32000, Value::Null);
+        std::fs::write(root.join("release-other"), "").unwrap();
+        let batch = CapacityBatch::new();
+        for label in ["next", "other"] {
+            let step = runtime.host.advance(task.clone(), owner.clone()).await.unwrap();
+            let result = step["assignments"].as_array().unwrap();
+            assert_eq!(result.len(), 1, "{label}: {step}");
+            let claim = &result[0];
+            let ticket = batch.order.push(claim["assignment_ref"].as_str().unwrap().into(),
+                runtime.host.capacity_changed.clone());
+            runtime.run_assignment(&task, &owner, claim, batch.batch.subscribe(), ticket).await.unwrap();
+        }
+        assert_eq!(starts(&root), ["next", "other"]);
+        runtime.shutdown().await;
+        drop(runtime);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 const RATE_WAIT: &str = "Waiting for the provider's rate limit to reset";
 const QUOTA_WAIT: &str = "Waiting for the provider's usage quota to reset";
 
@@ -1173,6 +1224,55 @@ async fn provider_hold_cancellation_and_durable_pause_prevent_retry_after_expiry
         assert_eq!(provider_wait_facts(&runtime).await, (1, None));
         assert_eq!(starts(&root), ["next"]);
         tokio::task::spawn_blocking(move || drop(runtime)).await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn coordinator_auth_refusal_dispatches_one_healthy_account_before_work() {
+    struct CoordinatorAccounts;
+    impl NativeRoutes for CoordinatorAccounts {
+        fn route(&self, root: &Path, label: &str) -> CoreResult<SessionRoute> {
+            let mut route = CapacityPeer.route(root, label)?;
+            let mode = if label == "other" {
+                "read-only"
+            } else {
+                route.launch.engine = cortex_engine::environment::EngineKind::Claude;
+                "default"
+            };
+            route.launch.args.extend([route.model.clone(), mode.into()]);
+            Ok(route)
+        }
+        fn alternate_coordinator_pin(&self, _: &Path, _: &SessionRoute) -> CoreResult<Option<Value>> {
+            Ok(Some(json!({"route_id":"other"})))
+        }
+        fn pinned_route(&self, root: &Path, pin: &Value, _: Option<&str>) -> CoreResult<SessionRoute> {
+            self.route(root, pin["route_id"].as_str().unwrap())
+        }
+    }
+    for phase in ["handshake-coordinator", "refuse-coordinator"] {
+        let (runtime, owner, task, root) = fixture_with_routes(Arc::new(CoordinatorAccounts)).await;
+        runtime.host.executor.write(|db| {
+            db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'", [])?;
+            Ok(())
+        }).unwrap().await.unwrap().unwrap();
+        provider_error(&root, phase, -32000, Value::Null);
+        std::fs::write(root.join("release-other"), "").unwrap();
+        let (_cancel, cancelled) = watch::channel(false);
+        let route = CoordinatorAccounts.route(&root, "coordinator").unwrap();
+        let result = runtime.turn_once(&task, &owner, SessionRole::Coordinator, route,
+            "Plan the work", cancelled, None).await;
+        assert!(result.is_ok(), "{phase}: {result:?}");
+        assert_eq!(starts(&root), ["coordinator", "other"], "{phase}");
+        assert!(root.join("entered-other").exists(), "{phase}");
+        let incidents = runtime.host.executor.read(|db| Ok(db.query_row(
+            "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='NATIVE_AUTOMATIC_AUTH_BLOCKED'
+             AND json_extract(payload_json,'$.connection')='limited' AND json_extract(payload_json,'$.engine')='claude-agent-acp'",
+            [], |r| r.get::<_, i64>(0),
+        )?)).unwrap().await.unwrap().unwrap();
+        assert_eq!(incidents, 1);
+        runtime.shutdown().await;
+        drop(runtime);
         std::fs::remove_dir_all(root).unwrap();
     }
 }
@@ -1361,6 +1461,15 @@ async fn local_capacity_queue_starts_once_in_claim_order_and_leaves_other_connec
     let batch = CapacityBatch::new();
     // The first contender is held at the service boundary until explicitly shut down.
     let first = launched(batch.launch(&runtime, &owner, &claims[0])).await;
+    let assignment = claims[0]["assignment_ref"].as_str().unwrap().to_owned();
+    let route = CapacityPeer.route(&root, "next").unwrap();
+    match runtime.host.dispatch(task.clone(), owner.clone(), SessionRole::Worker { assignment }, route).await {
+        Err(error) => assert_eq!(error.code(), "session_already_provisioned"),
+        Ok(duplicate) => {
+            duplicate.shutdown().await.unwrap();
+            panic!("a duplicate dispatch launched the same assignment");
+        }
+    }
     // Establish an inconclusive observation before any contender is polled.
     // Both wait notices must therefore be produced while it owns the slot.
     runtime.host.executor.write(|db| {
@@ -1510,6 +1619,9 @@ async fn local_capacity_queue_keeps_the_live_scheduler_batch_running() {
     assert_eq!(live, 1);
     assert!(!run.is_finished() && !prompt_entered("third"));
 
+    // The fake peer ended its turn without submitting a result. Refill replaces
+    // it under a fresh claim, behind the siblings already queued on this route.
+    observe_waits(&runtime, 3).await;
     stop.send_replace(true);
     let end = tokio::time::timeout(std::time::Duration::from_secs(8), run)
         .await
@@ -1523,7 +1635,51 @@ async fn local_capacity_queue_keeps_the_live_scheduler_batch_running() {
     let mut seen = starts(&root);
     seen.sort();
     assert_eq!(seen, ["next", "other", "second"]);
-    assert_eq!(capacity_wait_count(&runtime).await, (2, false));
+    assert_eq!(capacity_wait_count(&runtime).await, (3, false));
+
+    let (retries, waits, reserved) = runtime.host.executor.read(|db| {
+        let retries = db.prepare(
+            "SELECT json_extract(e.payload_json,'$.node'),
+                    json_extract(e.payload_json,'$.previous_assignment'), n.assignment_ref
+             FROM runtime_events e JOIN runtime_nodes n ON n.task_id=e.task_id
+               AND n.revision=json_extract(e.payload_json,'$.revision')
+               AND n.node_id=json_extract(e.payload_json,'$.node')
+             WHERE e.task_id='t' AND e.type='ASSIGNMENT_RETRIED'",
+        )?.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let waits = db.prepare(
+            "SELECT coalesce(n.node_id,''), e.type, coalesce(json_extract(e.payload_json,'$.outcome'),'')
+             FROM runtime_events e LEFT JOIN runtime_nodes n ON n.task_id=e.task_id AND n.revision=1
+               AND n.assignment_ref=json_extract(e.payload_json,'$.assignment_ref')
+             WHERE e.task_id='t' AND e.type IN ('NATIVE_WORKER_CAPACITY_WAITING','NATIVE_WORKER_CAPACITY_WAIT_ENDED')
+             ORDER BY n.node_id,e.id",
+        )?.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let reserved: i64 = db.query_row(
+            "SELECT count(*) FROM capacity_reservations WHERE task_id='t' AND state!='released'",
+            [], |r| r.get(0),
+        )?;
+        Ok((retries, waits, reserved))
+    }).unwrap().await.unwrap().unwrap();
+    let [(node, previous, replacement)] = retries.as_slice() else {
+        panic!("expected one retried assignment, got {retries:?}");
+    };
+    assert_eq!(node, "next");
+    assert_ne!(previous, replacement);
+    const WAIT: &str = "NATIVE_WORKER_CAPACITY_WAITING";
+    const END: &str = "NATIVE_WORKER_CAPACITY_WAIT_ENDED";
+    assert_eq!(
+        waits.iter().map(|(node, event, outcome)| (node.as_str(), event.as_str(), outcome.as_str())).collect::<Vec<_>>(),
+        [
+            ("next", WAIT, ""),
+            ("next", END, "native_task_interrupted"),
+            ("second", WAIT, ""),
+            ("second", END, "admitted"),
+            ("third", WAIT, ""),
+            ("third", END, "native_task_interrupted"),
+        ]
+    );
+    assert_eq!(reserved, 0);
     runtime.shutdown().await;
     drop(runtime);
     std::fs::remove_dir_all(root).unwrap();

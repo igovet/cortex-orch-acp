@@ -229,6 +229,90 @@ fn failure(update: &Value, cortex: bool) -> Option<String> {
         })?;
     Some(redacted(message.trim(), 1000))
 }
+/// Display only the meaning of a batch envelope, not its read bodies. Inspect the
+/// full observed reply before the normal display output can be clipped.
+fn batch_display(update: &Value, safe: &mut Value) -> bool {
+    let raw = &update["rawOutput"];
+    if !raw["error"].is_null() {
+        return false; // Keep the engine's transport refusal.
+    }
+    let parsed;
+    let envelope = [&raw["result"]["structuredContent"], &raw["structuredContent"], raw]
+        .into_iter()
+        .find(|v| v.is_object() && (v["results"].is_array() || v["code"].is_string()));
+    let envelope = match envelope {
+        Some(value) => value,
+        None => {
+            let Some(text) = output_text(raw, 0)
+                .or_else(|| output_text(&update["content"], 0)) else { return false };
+            let Ok(value) = serde_json::from_str::<Value>(unfenced(&text)) else { return false };
+            parsed = value;
+            &parsed
+        }
+    };
+    if let (Some(code), Some(field), Some(tool), Some(reason)) = (
+        envelope["code"].as_str(), envelope["field"].as_str(),
+        envelope["tool"].as_str(), envelope["reason"].as_str(),
+    ) {
+        if code == "invalid_arguments" {
+            safe["failure"] = json!(redacted(
+                &format!("No reads ran. {tool}: {field} ({reason})."), 1000));
+            return true;
+        }
+    }
+    let Some(items) = envelope["results"].as_array().filter(|a| (1..=8).contains(&a.len()))
+        else { return false };
+    let (mut paged, mut deferred, mut errors, mut unrun) = (0, 0, Vec::new(), Vec::new());
+    for item in items {
+        let (Some(id), Some(tool)) = (item["id"].as_str(), item["tool"].as_str())
+            else { return false };
+        match item["status"].as_str() {
+            Some("ok") => {
+                let page = &item["result"];
+                if ["next_cursor", "next_offset", "next_column", "next_answered_after"]
+                    .iter().any(|key| page[*key].is_string() || page[*key].is_number())
+                {
+                    paged += 1;
+                }
+            }
+            Some("deferred") => deferred += 1,
+            Some("error") => {
+                let code = item["error"]["code"].as_str().unwrap_or("tool_error");
+                errors.push(format!("{id} ({tool}: {code})"));
+            }
+            Some("not_run") => {
+                let reason = item["reason"].as_str().unwrap_or("not_run");
+                unrun.push(format!("{id} ({tool}: {reason})"));
+            }
+            _ => return false,
+        }
+    }
+    let mut notices = Vec::new();
+    if paged > 0 {
+        notices.push(format!("More pages to read ({paged})."));
+    }
+    if deferred > 0 {
+        notices.push(format!("Results retained for a separate read ({deferred})."));
+    }
+    if !notices.is_empty() {
+        safe["batchNotice"] = json!(notices.join(" "));
+    }
+    let mut problems = Vec::new();
+    if !errors.is_empty() {
+        problems.push(format!("Failed: {}.", errors.join(", ")));
+    }
+    if !unrun.is_empty() {
+        problems.push(format!("Did not run: {}.", unrun.join(", ")));
+    }
+    if problems.is_empty() {
+        // Don't hide a transport failure or an unexplained incomplete envelope.
+        return envelope["outcome"] == "complete" && safe["status"] != "failed"
+            && raw["isError"] != true && raw["result"]["isError"] != true;
+    }
+    safe["failure"] = json!(redacted(&problems.join(" "), 1000));
+    true
+}
+
 /// What a row shows of one tool update: its kind, its input, its result, file
 /// locations and the engine's own diff blocks. Every text is bounded and
 /// credential-redacted; no call is hidden as a whole.
@@ -241,8 +325,11 @@ fn selected(update: &Value, safe: &mut Value, prior: &Value) {
     }
     let title = update["title"].as_str().or_else(|| prior["title"].as_str());
     let cortex = title.is_some_and(|t| t.contains("mcp__cortex__") || t.contains("mcp.cortex."));
-    if let Some(reason) = failure(update, cortex) {
-        safe["failure"] = json!(reason);
+    let batch = title.is_some_and(|t| t.ends_with("mcp__cortex__read_batch") || t.ends_with("mcp.cortex.read_batch"));
+    if !(batch && batch_display(update, safe)) {
+        if let Some(reason) = failure(update, cortex) {
+            safe["failure"] = json!(reason);
+        }
     }
     if let Some(raw) = update.get("rawInput").and_then(input) {
         safe["rawInput"] = raw;
@@ -1241,6 +1328,47 @@ mod tests {
             .unwrap()
             .ends_with("[Content clipped]"));
         assert!(long.to_string().len() < 17_000);
+    }
+
+    #[test]
+    fn batch_timeline_distinguishes_pages_deferred_items_and_errors_before_clipping() {
+        let title = json!({"title":"mcp.cortex.read_batch"});
+        let mut complete = json!({"outcome":"complete","executed_count":2,"returned_count":1,"deferred_count":1,
+            "results":[
+                {"id":"page","tool":"project_read","status":"ok","result":{"complete":false,"next_offset":42}},
+                {"id":"later","tool":"read_report","status":"deferred","large_output_id":"lo_example"}
+            ]});
+        let shown = displayed_after(json!({"sessionUpdate":"tool_call_update","toolCallId":"ok",
+            "status":"completed","rawOutput":{"result":{"structuredContent":complete,"isError":false}}}), &title);
+        assert!(shown["failure"].is_null());
+        assert_eq!(shown["batchNotice"], "More pages to read (1). Results retained for a separate read (1).");
+        let mut retained = shown.clone();
+        retained["title"] = title["title"].clone();
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let raw = retained.to_string();
+        let call = retained["toolCallId"].as_str().unwrap();
+        let (step, _) = cortex_core::projections::tool_step_from(&db, "s", 1, &raw, call, &[raw.clone()])
+            .unwrap().unwrap();
+        assert!(step.contains("More pages to read (1)."), "{step}");
+
+        complete["outcome"] = json!("incomplete");
+        complete["results"][0]["result"]["content"] = json!("page body ".repeat(1700));
+        complete["results"].as_array_mut().unwrap().extend([
+            json!({"id":"missing","tool":"read_report","status":"error","error":{"code":"not_found"}}),
+            json!({"id":"unrun","tool":"list_reports","status":"not_run","reason":"batch_budget_exhausted"}),
+        ]);
+        let shown = displayed_after(json!({"sessionUpdate":"tool_call_update","toolCallId":"mixed",
+            "status":"failed","content":[{"type":"content","content":{"type":"text","text":format!("\x60\x60\x60\n{complete}\n\x60\x60\x60")}}]}), &title);
+        assert_eq!(shown["batchNotice"], "More pages to read (1). Results retained for a separate read (1).");
+        assert_eq!(shown["failure"], "Failed: missing (read_report: not_found). Did not run: unrun (list_reports: batch_budget_exhausted).");
+        assert!(shown["rawOutput"].as_str().unwrap().ends_with("[Content clipped]"));
+
+        let invalid = crate::native_tool_errors::batch_member_arguments(
+            "calls[4].arguments.limit", "read_report", "number_out_of_bounds");
+        let shown = displayed_after(json!({"sessionUpdate":"tool_call_update","toolCallId":"invalid",
+            "status":"failed","rawOutput":{"result":invalid}}), &title);
+        assert!(shown["batchNotice"].is_null());
+        assert_eq!(shown["failure"], "No reads ran. read_report: calls[4].arguments.limit (number_out_of_bounds).");
     }
 
     /// The retained rows read back through the Workspace history projection as

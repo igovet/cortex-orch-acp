@@ -2,7 +2,7 @@
 
 > Status: migrated from the former ACP reference and rewritten for the Rust-only product on 2026-11-16. The Python test tree (`tests/test_*.py`, `conftest.py`, `pytest.ini`, `.venv`) was removed; Rust, Node and shell checks remain. Claims without a source path are unverified until reviewed.
 
-This page documents the no-paid automated suite and its limits. Paid live checks run only on an explicit owner request naming `cli` or `desktop`, through the isolated dev Paseo environment documented separately. See [verification](verification.md) for per-surface commands.
+This page documents the no-paid automated suite and its limits. It does not replace the [standalone Workspace Dev desktop checks](verification.md#standalone-cortex-workspace-desktop), which require exact-archive smoke, a separate owner-host Dev installation and one short authorized paid light-model scenario after every Cortex code change. Paid Paseo checks still require an explicit owner request naming `cli` or `desktop` and use the isolated dev Paseo environment. See [verification](verification.md) for per-surface commands.
 
 The suites cover settings-only routing, exact model-policy validation and profile management alongside deterministic DAG scheduling, authenticated file/command/external MCP gateways, mandatory review, exact revision verification, steering, bounded recovery and unfiltered transcript replay. Historical paid qualification used the then-configured routes in an isolated test project; it is not evidence for current settings or a production route. The paid probes were not used in that campaign.
 

@@ -1,6 +1,54 @@
 import { createMemo, For, onCleanup, onMount, createEffect } from "solid-js";
 import { paintMarkdown, type PaintRun } from "./markdown";
 
+/** Some WebKit hosts omit native undo/redo key bindings. Keep the native history (including for ordinary text inputs). */
+export function nativeHistoryKey(e: KeyboardEvent) {
+  if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || !(e.ctrlKey || e.metaKey) || e.altKey) return false;
+  const key = e.key.toLowerCase();
+  const command = key === "z" ? (e.shiftKey ? "redo" : "undo") : key === "y" && !e.shiftKey ? "redo" : null;
+  if (!command) return false;
+  const el = e.target;
+  if (!(el instanceof HTMLTextAreaElement || (el instanceof HTMLInputElement && /^(text|search|email|url|tel|password)$/.test(el.type)))
+      || el !== el.ownerDocument.activeElement || el.disabled || el.readOnly || el.closest(".mc-field[data-composing]")) return false;
+  if (!el.ownerDocument.execCommand?.(command)) return false;
+  e.preventDefault();
+  return true;
+}
+
+function lineStart(text: string, caret: number) { return text.lastIndexOf("\n", caret - 1) + 1; }
+function lineEnd(text: string, caret: number) { const end = text.indexOf("\n", caret); return end < 0 ? text.length : end; }
+
+/** Enter stays an edit, not a send, on both fence markers and the lines between them. */
+export function onFenceLine(el: HTMLTextAreaElement) {
+  const { value, selectionStart } = el;
+  if (!value.includes("```") && !value.includes("~~~")) return false;
+  return paintMarkdown(value.slice(0, lineEnd(value, selectionStart))).at(-1)?.cls.split(" ").includes("md-code") ?? false;
+}
+
+/** Plan the third backtick on an unfenced line. Pasted Markdown and IME text stay unchanged. */
+export function fenceCompletion(el: HTMLTextAreaElement) {
+  if (el.disabled || el.readOnly) return;
+  const { value, selectionStart: at, selectionEnd } = el;
+  if (at < 2 || at !== selectionEnd) return;
+  const start = lineStart(value, at);
+  const opener = /^([ \t]*)``$/.exec(value.slice(start, at));
+  if (!opener || value.slice(at, lineEnd(value, at)).trim()) return;
+  // The preview and the editor agree about what is inside a fence.
+  if (paintMarkdown(value.slice(0, start) + "code").at(-1)?.cls.includes("md-code-body")) return;
+  const insert = "`\n\n" + opener[1] + "```";
+  return () => {
+    if (!el.isConnected || el.disabled || el.value !== value || el.selectionStart !== at || el.selectionEnd !== at) return false;
+    // A native editor transaction keeps the generated pair in the undo history.
+    const doc = el.ownerDocument;
+    if (doc.activeElement === el) doc.execCommand?.("insertText", false, insert);
+    const fallback = el.value === value;
+    if (fallback) el.setRangeText(insert, at, at, "end");
+    el.setSelectionRange(at + 2, at + 2);
+    if (fallback) el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: insert }));
+    return true;
+  };
+}
+
 /** One drawn line: its classes (block, box and box edge) and its runs. Equal lines keep their object, so their DOM stays. */
 type Line = { cls: string; runs: PaintRun[] };
 
@@ -22,10 +70,8 @@ function lines(text: string, previous: Line[]): Line[] {
 }
 
 /**
- * The Markdown layer under a writing area. The field stays the only place the text lives: it keeps the caret, selection, IME
- * composition, undo, paste and every key, and its own glyphs are transparent. This layer, hidden from assistive technology
- * and from the pointer, draws the same characters from the same reading as the conversation (`markdown.ts`), with the marks
- * dimmed and the content styled, and follows the field's font, padding, width and scroll.
+ * The unfocused draft's Markdown preview, hidden from assistive technology and the pointer. During editing the
+ * native textarea paints its own text and caret. The preview follows its font, padding, width and scroll.
  */
 export function MarkdownMirror(props: { text: string; field: () => HTMLTextAreaElement | undefined }) {
   let layer!: HTMLDivElement;

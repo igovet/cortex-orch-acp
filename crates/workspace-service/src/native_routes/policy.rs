@@ -220,6 +220,7 @@ fn tier_order(tier: usize) -> &'static [&'static str] {
 
 fn provider_unavailability(event: &Value) -> Option<&'static str> {
     match event["reason"].as_str()? {
+        "engine_authentication_required" => Some("engine_authentication_required"),
         "engine_quota_exhausted" | "provider_quota_limited" => Some("quota_exhausted"),
         "provider_rate_limited" | "native_provider_temporarily_limited" => Some("provider_hold"),
         "route_failure" | "provider_error" | "provider_outage" | "provider_unavailable" => {
@@ -718,8 +719,20 @@ impl RouteResolver {
     }
     fn blocked<'a>(&self, c: &Candidate, evidence: &'a Evidence) -> Option<&'a Value> {
         evidence.unavailable.iter().find(|v| {
-            v["connection_id"] == c.connection_id()
-                && (v["model"].is_null() || v["model"] == c.model())
+            if v["connection_id"] != c.connection_id()
+                || (!v["model"].is_null() && v["model"] != c.model())
+            {
+                return false;
+            }
+            // A successful native login recheck records an observed timestamp on
+            // the exact connection. It clears only an older auth hold, never a
+            // generic provider outage or an event without a bound observation.
+            if v["reason"] == "engine_authentication_required" {
+                let checked = c.connection["auth_observed_at_ms"].as_i64();
+                let observed = v["observed_at_ms"].as_i64();
+                return checked.zip(observed).is_none_or(|(checked, observed)| checked <= observed);
+            }
+            true
         })
     }
     fn attrs(&self, c: &Candidate) -> Value {
@@ -1312,11 +1325,11 @@ impl RouteResolver {
         let mut failover = false;
         if strict
             && usable.is_empty()
-            && !mandatory_review
             && !consultant
             && !non_availability_block
             && !unavailable.is_empty()
         {
+            let mut alternatives = Vec::new();
             for tier in order.iter().copied().filter(|tier| {
                 let index = TIERS.iter().position(|t| t == tier).unwrap();
                 index.abs_diff(role_tier) <= 1 && (index != 0 || role_tier == 0)
@@ -1332,20 +1345,31 @@ impl RouteResolver {
                 }) {
                     let usage = self.usage(c)?;
                     if usage.is_none_or(|u| u < 100.0) {
-                        usable.push((c, usage));
+                        alternatives.push((tier, c, usage));
                     }
                 }
-                if !usable.is_empty() {
-                    let index = TIERS.iter().position(|t| *t == tier).unwrap();
-                    order = &TIERS[index..=index];
-                    failover = true;
-                    decision["work_kind_policy"]["mode"] = json!("availability_failover");
-                    decision["availability_failover"] = json!({
-                        "work_kind":kind,"target_tier":target,"fallback_tier":tier,
-                        "unavailable_listed_routes":unavailable,
-                    });
-                    break;
+            }
+            // Prefer an independent model across the permitted fallback tiers.
+            // The remaining order is the existing target-then-adjacent tier order.
+            if mandatory_review {
+                let authors = node["avoid_routes"].as_array();
+                let authored = |c: &Candidate| authors.is_some_and(|routes|
+                    routes.iter().any(|r| r["model"].as_str() == Some(c.model())));
+                if alternatives.iter().any(|(_, c, _)| !authored(c)) {
+                    alternatives.retain(|(_, c, _)| !authored(c));
                 }
+            }
+            if let Some(&(tier, _, _)) = alternatives.first() {
+                let index = TIERS.iter().position(|t| *t == tier).unwrap();
+                order = &TIERS[index..=index];
+                usable.extend(alternatives.into_iter()
+                    .filter(|(t, _, _)| *t == tier).map(|(_, c, usage)| (c, usage)));
+                failover = true;
+                decision["work_kind_policy"]["mode"] = json!("availability_failover");
+                decision["availability_failover"] = json!({
+                    "work_kind":kind,"target_tier":target,"fallback_tier":tier,
+                    "unavailable_listed_routes":unavailable,
+                });
             }
         }
         if strict && usable.is_empty() {
@@ -1375,7 +1399,7 @@ impl RouteResolver {
                 .iter()
                 .any(|c| matches_hint(c) && !listed(c));
         let mut review_hint_dropped = None;
-        if kind == "review" && failover {
+        if kind == "review" && failover && !mandatory_review {
             // Keep the required review effort. Independence is reported for
             // the actual choice, but does not diversify an off-list fallback.
             let (rerun, effort) = review_effort(node);

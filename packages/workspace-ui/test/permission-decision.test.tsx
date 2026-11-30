@@ -41,9 +41,9 @@ it("shows who asks, what and why, folds long path lists and answers with the dec
   expect(d.kind).toBe("permission");
   const p = await mount([d]);
   const card = document.querySelector<HTMLElement>(".task-panel .timeline .dc")!;
-  expect(card.getAttribute("aria-label")).toBe("Permission asked by backend-dev");
-  expect(card.textContent).toContain("Asked by backend-dev");
-  expect(card.querySelector(".dc-q")!.textContent).toBe("Backend-dev wants to read 5 paths");
+  expect(card.getAttribute("aria-label")).toBe("Permission asked by Backend dev");
+  expect(card.textContent).toContain("Asked by Backend dev");
+  expect(card.querySelector(".dc-q")!.textContent).toBe("Backend dev wants to read 5 paths");
   expect([...card.querySelectorAll(".ws-perm-paths li")].slice(0, 3).map(l => l.textContent)).toEqual(paths.slice(0, 3));
   expect(card.querySelector("details summary")!.textContent).toBe("2 more");
   expect(card.textContent).toContain("It is outside the project.");
@@ -71,6 +71,24 @@ it("reads an answered permission as allowed once or denied, and a withdrawn one 
   expect(text).toContain("Withdrawn: The task was paused before you answered.");
 });
 
+
+it("shows the exact task revision and changes and binds approval to that card", async () => {
+  const proposal = JSON.stringify({ project: { id: "p" }, sprint: { id: "sprint" }, task_id: "draft",
+    version: "17", before: { title: "Before" }, proposed: { title: "After", description: "<b>Literal task text</b>\n" + "Long ".repeat(700) } }, null, 2);
+  const d = mapDecision(wire({ askedBy: "coordinator", prompt: "Edit this saved Workspace draft?",
+    permission: { operation: "workspace_task_edit_propose", paths: [], reason: "explicit_owner_approval", why: proposal } }) as never);
+  const port = await mount([d]);
+  const card = document.querySelector<HTMLElement>(".task-panel .timeline .dc")!;
+  expect(card.querySelector(".dc-q")!.textContent).toBe("Edit this saved Workspace draft?");
+  expect(card.querySelector("[aria-label='Exact task proposal']")?.textContent).toBe(proposal);
+  expect(card.querySelector("pre b")).toBeNull();
+  expect(card.textContent).not.toContain("No path named");
+  const allow = [...card.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === "Allow once")!;
+  allow.click(); await settle();
+  expect(port.commands.at(-1)?.payload).toMatchObject({
+    type: "answer_decision", decisionId: "wd_np1", answer: "Allow once", optionId: "wo_allow",
+  });
+});
 
 // A command request shows the command line itself, its working directory and the concrete reason, not only the folder.
 it("shows a command card's command line, directory and concrete reason", async () => {

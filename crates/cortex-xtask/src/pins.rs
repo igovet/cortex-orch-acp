@@ -238,7 +238,11 @@ fn run_checks(root: &Path, errors: &mut Vec<String>) -> Res<()> {
             errors.push(format!("{package}: reviewed pin missing from Cargo.lock"));
         }
     }
-    check_editor(root, errors)
+    check_editor(root, errors)?;
+    if let Err(error) = crate::engines::validate_lock(root) {
+        errors.push(error);
+    }
+    Ok(())
 }
 
 /// Actionable, value-free diagnostics for missing or drifting inputs.
@@ -300,6 +304,10 @@ mod tests {
         for desktop in DESKTOPS {
             files.extend(["package.json", "package-lock.json"].map(|n| format!("{desktop}/{n}")));
         }
+        files.extend(
+            ["package.json", "package-lock.json", "mcp-pins.json"]
+                .map(|n| format!("packaging/engines/{n}")),
+        );
         files.extend(["package.json", "package-lock.json"].map(|n| format!("{EDITOR}/{n}")));
         for name in files {
             let out = dir.0.join(&name);

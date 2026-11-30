@@ -28,6 +28,7 @@ impl Fixture {
             engine,
             adapter,
             "2026-11-14T00:00:00+00:00",
+            1794614400000,
             || Ok("cn_000000000001".into()),
             persist,
         )
@@ -60,6 +61,7 @@ fn engine_connection_registration_matches_captured_bytes_and_reuses_unchanged() 
         let content = content.replace("$ROOT", f.0.to_str().unwrap());
         let mut expected: Value = serde_json::from_str(&content).unwrap();
         let r = &mut expected["connections"]["cn_000000000001"];
+        r["auth_observed_at_ms"] = json!(1794614400000_i64);
         // The captured fingerprint is bound to normalized root/architecture argv.
         let adapter = r["launch_command"].clone();
         let args: Vec<_> = adapter
@@ -114,7 +116,8 @@ fn engine_connection_registration_matches_captured_bytes_and_reuses_unchanged() 
             &f.0.join("home"),
             engine,
             &adapter,
-            "later",
+            "2026-11-14T00:00:00+00:00",
+            1794614400000,
             || Ok("cn_000000000002".into()),
             |_, _| panic!("reuse must not write"),
         )
@@ -134,7 +137,8 @@ fn engine_connection_registration_matches_captured_bytes_and_reuses_unchanged() 
             &f.0.join("home"),
             engine,
             &adapter,
-            "later",
+            "2026-11-14T00:00:00+00:00",
+            1794614400000,
             || Ok("cn_000000000003".into()),
             |_, _| panic!("reuse must preserve original bytes"),
         )
@@ -187,7 +191,8 @@ fn engine_connection_registration_stale_revision_and_id_exhaustion_do_not_write(
         &f.0.join("home"),
         "codex-acp",
         &adapter,
-        "later",
+        "2026-11-14T01:00:00+00:00",
+        1794618000000,
         || {
             calls += 1;
             Ok("cn_000000000001".into())
@@ -205,7 +210,8 @@ fn engine_connection_registration_stale_revision_and_id_exhaustion_do_not_write(
         &f.0.join("home"),
         "claude-agent-acp",
         &adapter,
-        "later",
+        "2026-11-14T01:00:00+00:00",
+        1794618000000,
         || {
             fs::write(folder.join("connections.json"), b"changed").unwrap();
             Ok("cn_000000000002".into())

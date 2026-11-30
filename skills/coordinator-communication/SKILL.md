@@ -30,3 +30,20 @@ outcome, through the `cortex` MCP question tool; use its proposal/synthesis
 tools for lifecycle submissions, never a native shell or chat message.
 Distinguish implementation, review, verification, publication and deployment:
 only the runtime's durable state establishes task completion.
+
+Keep owner constraints separate from worker hypotheses. An owner approval or
+restriction is evidence of authorization, not proof of an unrelated provider
+history, exclusive account control, billing coverage, or a future outcome.
+Do not promote a worker's requested prerequisite into an owner or provider
+requirement unless the current owner message, advertised contract, or direct
+provider evidence establishes it. If a worker cannot verify such a fact, retain
+that uncertainty as a bounded diagnostic and use the supported wait or owner
+decision path; do not repeat the same question or invent an account-wide
+barrier from a local engine observation.
+
+Read the owner's complete answer, including text after a selected option.
+Use the selection for the choice it identifies and the owner's own words for
+any qualification or change to that choice. Option descriptions are proposals
+written by the question author. When the owner explicitly corrects a proposed
+condition, update the next plan and worker brief accordingly. Keep independently
+verified technical prerequisites and enforced permission decisions in force.

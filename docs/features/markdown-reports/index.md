@@ -115,5 +115,20 @@ without rewriting the original report.
 
 A worker can also use `read_report` with the exact ID of a published report bound as an input to its current sprint task revision. Each page uses the verified producer report and its bound digest. Reopening the producer or changing the binding invalidates that access.
 
+### Reports from related Workspace items
+
+Coordinators and workers select the published reports they need. Use the same `read_report` call for a report from any task in the current project or another registered Workspace project. The report ID selects the publication. An optional project ID disambiguates the lookup. The owner does not need to link each report in a message. Required input bindings and their verification continue to use the task's authenticated delivery path.
+
+Use `list_reports` with project scope to page the current project's published
+reports and their producer task IDs. Use `read_workspace_item` for metadata
+about registered projects, sprints and tasks. A Workspace task lookup also
+returns its saved task version, which identifies the revision for an
+[owner-approved draft edit](../../cortex-workspace/local-task-execution.md#agent-proposals-for-saved-tasks). Follow `next_cursor` with the
+same item and the returned project ID. If an exact ID is ambiguous or there are
+more than 16 projects to search for metadata, supply the exact project ID as well. Metadata lookups
+exclude detached registrations, other owners and channels, pipelines, drafts,
+source attachments, and logs. This operation does not satisfy a required report
+read, bind a sprint input, or change tasks or projects.
+
 The public operation contracts are the advertised tool schemas in `crates/cortex-engine/src/schema.rs`.
 The focused lifecycle tests are in `crates/cortex-core/tests` (`publication.rs`, `publication_parity.rs`).

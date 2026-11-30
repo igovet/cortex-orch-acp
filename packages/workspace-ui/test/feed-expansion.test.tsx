@@ -33,6 +33,35 @@ function readingAt(box: HTMLElement, position: number) {
 }
 const working = (title: string) => { const s = withTask(emptyWorkspace(), title); s.tasks[0].status = "working"; s.tasks[0].process = "live"; return s; };
 
+it("shows paged batch reads without a failure and still names failed siblings", async () => {
+  const state = working("Batched reads");
+  const makeStep = (sequence: number, status: string, batchNotice?: string, failure?: string): Activity => ({
+    sequence, kind: "tool", text: "Read batch", at: null,
+    args: JSON.stringify({ callId: `batch-${sequence}`, title: "mcp.cortex.read_batch", status,
+      batchNotice, failure, output: "Recorded batch output" }),
+  });
+  state.workers = [live([
+    makeStep(1, "completed", "More pages to read (1)."),
+    makeStep(2, "failed", "Results retained for a separate read (1).", "Failed: missing (read_report: not_found)."),
+    makeStep(3, "failed", undefined, "No reads ran. read_report: calls[4].arguments.limit (number_out_of_bounds)."),
+  ])];
+  await mount(`/m/${LOCAL_MACHINE_ID}/t/t/workers/w`, state);
+  document.querySelector<HTMLButtonElement>("button.fold")!.click();
+  await settle();
+  const rows = [...document.querySelectorAll<HTMLButtonElement>("button.step-row")];
+  expect(rows).toHaveLength(3);
+  for (const row of rows) row.click();
+  await settle();
+  const steps = rows.map(row => row.closest(".step")!);
+  expect(rows[0].textContent).toContain("More to read");
+  expect(steps[0].textContent).toContain("More pages to read (1).");
+  expect(steps[0].querySelector(".st-bad")).toBeNull();
+  expect(steps[1].textContent).toContain("Results retained for a separate read (1).");
+  expect(steps[1].querySelector(".ws-step-failure")?.textContent).toContain("read_report: not_found");
+  expect(rows[2].textContent).not.toContain("More to read");
+  expect(steps[2].querySelector(".ws-step-failure")?.textContent).toContain("calls[4].arguments.limit");
+});
+
 it("only animates an unfinished tool run while its worker is not terminal", async () => {
   const state = working("Live");
   state.workers = [live([{ sequence: 1, kind: "tool", text: "Search", at: null,

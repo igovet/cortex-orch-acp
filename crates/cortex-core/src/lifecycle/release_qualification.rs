@@ -1,4 +1,4 @@
-//! Owner-selected release policy and runtime-observed qualification evidence.
+//! Task-bound release policy and runtime-observed qualification evidence.
 use super::domain;
 use crate::{CoreResult, error::refuse, ownership::OwnerEpoch};
 use rusqlite::{Connection, OptionalExtension, Transaction};

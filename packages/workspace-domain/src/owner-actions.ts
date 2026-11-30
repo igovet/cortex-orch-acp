@@ -10,6 +10,7 @@ export type OwnerAction = {
   actionId: string; projectId: string; projectName: string | null; taskId: string | null; task: string | null;
   kind: "access" | "mcp_signin"; service: string; title: string; detail: string;
   terminal: OwnerActionTerminal | null; token: OwnerActionToken | null; recheck: boolean;
+  language?: "en" | "ru";
   openedAt: number; checkedAt: number | null; lastStatus: string | null;
   /** A machine MCP sign-in card: whether the machine holds a sign-in address to open (the address itself never comes here). */
   signIn: { available: boolean } | null;
@@ -59,7 +60,7 @@ export function readOwnerActions(raw: unknown): OwnerActions {
     return {
       actionId: a.actionId, projectId: a.projectId, projectName: orNull(a.projectName), taskId: orNull(a.taskId), task: orNull(a.task),
       kind: a.kind, service: a.service, title: a.title, detail: a.detail, terminal, token, recheck: a.recheck,
-      openedAt: a.openedAt, checkedAt: isNum(a.checkedAt) ? a.checkedAt : null, lastStatus: orNull(a.lastStatus),
+      language: a.language === "ru" ? "ru" : "en", openedAt: a.openedAt, checkedAt: isNum(a.checkedAt) ? a.checkedAt : null, lastStatus: orNull(a.lastStatus),
       signIn: a.signIn && typeof (a.signIn as Record<string, unknown>).available === "boolean" ? { available: (a.signIn as { available: boolean }).available } : null,
     };
   });

@@ -217,17 +217,13 @@ it.each(["message", "result question", "request changes"])("brings the owner's %
   p.emit(projection("2", elsewhere)); await settle();
   expect(top).toBe(300);
   expect(document.querySelector(".ws-pill")?.textContent).toBe("1 new");
+  if (mode === "result question") {
+    [...document.querySelectorAll<HTMLButtonElement>(".rcard button.lnk")].find(b => b.textContent?.trim().startsWith("Ask about result"))?.click();
+    await settle();
+  }
   const field = document.querySelector<HTMLTextAreaElement>(".dock textarea")!;
   field.value = "What changed?"; field.dispatchEvent(new Event("input", { bubbles: true })); await settle();
-  if (mode === "request changes") {
-    [...document.querySelectorAll<HTMLButtonElement>(".dock button")].find(b => b.textContent === "Request changes…")!.click();
-    await settle();
-    expect(p.commands).toHaveLength(0);
-    expect(top).toBe(300);
-    document.querySelector<HTMLButtonElement>('dialog[open] [aria-label="Send and reopen"]')!.click();
-  } else {
-    field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
-  }
+  field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
   await settle();
   if (mode === "result question") {
     expect(p.commands).toHaveLength(0);

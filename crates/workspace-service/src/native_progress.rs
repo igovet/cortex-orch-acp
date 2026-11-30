@@ -16,7 +16,7 @@
 //! prompts whose final engine report is stored in `usage_records`. A prompt without
 //! a report is never counted as zero and no figure is estimated.
 use cortex_core::CoreResult;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -69,6 +69,10 @@ const READ: &[&str] = &[
     "TURN_INTERRUPTED",
     "NATIVE_TURN_SETTLED",
     "NATIVE_SESSION_CONFIGURED",
+    "ASSIGNMENT_RETRIED",
+    "NATIVE_ROUTE_SELECTED",
+    "ROUTE_UNAVAILABLE",
+    "NATIVE_AUTOMATIC_AUTH_BLOCKED",
 ];
 
 /// One runtime event, its time in Unix milliseconds.
@@ -182,6 +186,9 @@ fn spelled(code: &Value) -> Option<String> {
 fn reason(e: &Event) -> Option<String> {
     let p = &e.payload;
     Some(match e.kind.as_str() {
+        "ASSIGNMENT_RETRIED" if e.payload["infrastructure_wait"] == true => {
+            "the next engine attempt is waiting after a transport failure".into()
+        }
         "WORKER_FAILED" => "a worker failed".into(),
         "WORKER_RESULT_REFUSED" => match spelled(&p["code"]) {
             Some(code) => format!("a result was refused ({code})"),
@@ -201,12 +208,17 @@ fn reason(e: &Event) -> Option<String> {
         "NATIVE_SESSION_START_FAILED" => {
             if p["blocker"] == cortex_core::lifecycle::automatic::INVALID_SESSION_LAUNCH {
                 let diagnostic = &p["diagnostics"]["refusal"];
-                return Some(match (spelled(&diagnostic["field"]), spelled(&diagnostic["reason"])) {
-                    (Some(field), Some(reason)) => {
-                        format!("invalid engine launch configuration ({field}: {reason})")
-                    }
-                    _ => "invalid engine launch configuration".into(),
-                });
+                return Some(
+                    match (
+                        spelled(&diagnostic["field"]),
+                        spelled(&diagnostic["reason"]),
+                    ) {
+                        (Some(field), Some(reason)) => {
+                            format!("invalid engine launch configuration ({field}: {reason})")
+                        }
+                        _ => "invalid engine launch configuration".into(),
+                    },
+                );
             }
             match spelled(&p["blocker"]).or_else(|| spelled(&p["code"])) {
                 Some(code) => format!("an engine session did not start ({code})"),
@@ -379,8 +391,28 @@ pub(crate) struct Spend {
     pub last_progress: Option<i64>,
     /// Since when the working task has made no progress; None while it does not work.
     pub stalled_since: Option<i64>,
+    /// An open command wait proves that Cortex has no completion, not that a child is alive.
+    pub open_command: Option<OpenCommand>,
     pub engines: Vec<EngineSpend>,
     pub reasons: Vec<String>,
+    pub retry_not_before: Option<i64>,
+    pub auth_incident: Option<AuthIncident>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AuthIncident {
+    pub engine: String,
+    pub model: Option<String>,
+    pub connection_id: Option<String>,
+    pub at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OpenCommand {
+    pub command_ref: String,
+    pub operation: String,
+    pub started_at: i64,
+    pub process_registered: bool,
 }
 impl Spend {
     pub(crate) fn turns(&self) -> u64 {
@@ -417,6 +449,13 @@ impl Spend {
                 row
             }).collect::<Vec<_>>(),
             "lastFailures": self.reasons,
+            "retryNotBefore": self.retry_not_before,
+            "authIncident": self.auth_incident.as_ref().map(|incident| json!({
+                "engine": incident.engine,
+                "model": incident.model,
+                "connectionId": incident.connection_id,
+                "at": incident.at,
+            })),
         })
     }
 }
@@ -431,6 +470,16 @@ fn wire_session(reference: &str) -> Option<&str> {
 
 /// Spend from the events and usage records of one task. Pure: the tests feed it directly.
 pub(crate) fn compute(state: &str, events: &[Event], usage: &[Usage], now: i64) -> Spend {
+    compute_with_open(state, events, usage, now, None)
+}
+
+pub(crate) fn compute_with_open(
+    state: &str,
+    events: &[Event],
+    usage: &[Usage],
+    now: i64,
+    open_command: Option<OpenCommand>,
+) -> Spend {
     let (working_ms, working_since) = working_ms(events, now);
     let working = working(state);
     // The engine and model each channel's session was configured with.
@@ -509,6 +558,33 @@ pub(crate) fn compute(state: &str, events: &[Event], usage: &[Usage], now: i64) 
         }
     }
     let stalled_since = if working { stalled_since(events) } else { None };
+    let retry_not_before = events.iter().rev()
+        .take_while(|e| !matches!(e.kind.as_str(), "NATIVE_ROUTE_SELECTED" | "PLAN_ACCEPTED" | "TASK_STATE_CHANGED" | "AUTOMATIC_RESUMED"))
+        .find(|e| e.kind == "ASSIGNMENT_RETRIED")
+        .filter(|e| working && e.payload["infrastructure_wait"] == true)
+        .and_then(|e| e.payload["retry_not_before"].as_f64())
+        .map(|at| (at * 1000.0).round() as i64)
+        .filter(|deadline| *deadline > now);
+    let auth_incident = events.iter().rev().find_map(|e| {
+        let route = if e.kind == "ROUTE_UNAVAILABLE"
+            && e.payload["reason"] == "engine_authentication_required"
+        {
+            Some(&e.payload)
+        } else if e.kind == "NATIVE_AUTOMATIC_AUTH_BLOCKED" {
+            Some(&e.payload)
+        } else if e.kind == "ASSIGNMENT_RETRIED" && e.payload["auth_route"].is_object() {
+            Some(&e.payload["auth_route"])
+        } else {
+            None
+        }?;
+        let engine = route["engine"].as_str()?.to_owned();
+        Some(AuthIncident {
+            engine,
+            model: route["observed_model"].as_str().or_else(|| route["model"].as_str()).map(str::to_owned),
+            connection_id: route["connection_id"].as_str().or_else(|| route["connection"].as_str()).map(str::to_owned),
+            at: e.at,
+        })
+    });
     Spend {
         working,
         working_ms,
@@ -516,7 +592,10 @@ pub(crate) fn compute(state: &str, events: &[Event], usage: &[Usage], now: i64) 
         working_observed_at: working_since.map(|_| now),
         last_progress: last_progress(events),
         reasons: reasons(events, stalled_since),
+        retry_not_before,
+        auth_incident,
         stalled_since,
+        open_command,
         engines: engines.into_values().collect(),
     }
 }
@@ -568,7 +647,47 @@ pub(crate) fn read(db: &Connection, task: &str, now: i64) -> CoreResult<Spend> {
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(compute(&state, &events, &usage, now))
+    let open_command = match db
+        .query_row(
+            "SELECT o.command_ref,
+                    coalesce(r.operation, ''),
+                    coalesce(CAST(round((julianday(e.created_at)-2440587.5)*86400000) AS INTEGER), 0),
+                    EXISTS(SELECT 1 FROM runtime_events p
+                        WHERE p.task_id=o.task_id AND p.type='NATIVE_COMMAND_PROCESS'
+                          AND json_extract(p.payload_json,'$.ref')=o.command_ref
+                          AND p.id>=o.start_id)
+             FROM runtime_open_commands o
+             JOIN runtime_events e ON e.id=o.start_id
+             LEFT JOIN runtime_requests r
+               ON r.task_id=o.task_id
+              AND json_extract(r.result_json,'$.tool_call_ref')=o.command_ref
+              AND r.operation IN ('command_run','outside_command')
+             WHERE o.task_id=? AND o.command_ref IS NOT NULL AND o.command_ref <> ''
+             ORDER BY o.start_id DESC LIMIT 1",
+            [task],
+            |row| {
+                Ok(OpenCommand {
+                    command_ref: row.get(0)?,
+                    operation: row.get(1)?,
+                    started_at: row.get(2)?,
+                    process_registered: row.get(3)?,
+                })
+            },
+        )
+        .optional()
+    {
+        Ok(command) => command,
+        Err(rusqlite::Error::SqliteFailure(_, Some(message)))
+            if message == "no such table: runtime_open_commands" => None,
+        Err(error) => return Err(error.into()),
+    };
+    Ok(compute_with_open(
+        &state,
+        &events,
+        &usage,
+        now,
+        open_command,
+    ))
 }
 
 /// A working task of the project: its Workspace id, runtime id and spend.
@@ -739,6 +858,33 @@ mod tests {
         assert_eq!(paused.stalled_since, None);
         assert_eq!(paused.json()["workingObservedAt"], Value::Null);
         assert_eq!(paused.working_ms, 4 * H);
+    }
+
+    #[test]
+    fn auth_incident_keeps_the_exact_failed_connection() {
+        let events = vec![ev(
+            "ASSIGNMENT_RETRIED",
+            json!({"auth_route":{"connection_id":"cn_claude","engine":"claude-agent-acp","model":"sonnet"}}),
+            42,
+        )];
+        let spend = compute("REVIEWING", &events, &[], 50);
+        assert_eq!(spend.auth_incident, Some(AuthIncident {
+            engine: "claude-agent-acp".into(),
+            model: Some("sonnet".into()),
+            connection_id: Some("cn_claude".into()),
+            at: 42,
+        }));
+        assert_eq!(spend.json()["authIncident"]["connectionId"], "cn_claude");
+    }
+
+    #[test]
+    fn route_unavailable_auth_incident_is_newer_than_an_older_retry() {
+        let events = vec![
+            ev("ROUTE_UNAVAILABLE", json!({"connection_id":"old","engine":"claude-agent-acp","reason":"engine_authentication_required"}), 10),
+            ev("ROUTE_UNAVAILABLE", json!({"connection_id":"new","engine":"codex-acp","reason":"engine_authentication_required"}), 20),
+        ];
+        let spend = compute("EXECUTING", &events, &[], 30);
+        assert_eq!(spend.auth_incident.unwrap().connection_id.as_deref(), Some("new"));
     }
 
     #[test]
@@ -984,6 +1130,62 @@ mod tests {
     }
 
     #[test]
+    fn spend_reads_an_open_outside_command_without_claiming_process_liveness() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../../cortex-core/src/store/schema.sql"))
+            .unwrap();
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             INSERT INTO tasks VALUES ('t','/fixture','2026-01-01');
+             INSERT INTO runtime_tasks(task_id,state,goal,created_at,updated_at)
+               VALUES ('t','EXECUTING','Fixture','2026-01-01','2026-01-01');
+             CREATE TABLE runtime_open_commands (
+               task_id TEXT NOT NULL,
+               start_id INTEGER NOT NULL,
+               command_ref TEXT,
+               PRIMARY KEY(task_id,start_id)
+             );
+             INSERT INTO runtime_requests VALUES
+               ('t','request','channel','outside_command','digest',
+                '{\"tool_call_ref\":\"native-command:open\",\"complete\":false,\"settled\":false}');
+             INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
+               VALUES ('t','NATIVE_COMMAND_STARTED','runtime',
+                '{\"ref\":\"native-command:open\"}','2026-01-01');
+             INSERT INTO runtime_open_commands(task_id,start_id,command_ref)
+               VALUES ('t',last_insert_rowid(),'native-command:open');
+             INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
+               VALUES ('t','NATIVE_COMMAND_PROCESS','runtime',
+                '{\"ref\":\"native-command:open\",\"process_identity\":{\"pid\":123}}','2026-01-01');",
+        )
+        .unwrap();
+        let spend = read(&db, "t", 1_767_225_600_000).unwrap();
+        assert_eq!(
+            spend.open_command,
+            Some(OpenCommand {
+                command_ref: "native-command:open".into(),
+                operation: "outside_command".into(),
+                started_at: 1_767_225_600_000,
+                process_registered: true,
+            })
+        );
+        db.execute(
+            "INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
+               VALUES ('t','NATIVE_COMMAND_STARTED','runtime',
+                '{\"ref\":\"native-command:stale\"}','2026-01-01')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO runtime_open_commands(task_id,start_id,command_ref)
+               VALUES ('t',last_insert_rowid(),'native-command:stale')",
+            [],
+        )
+        .unwrap();
+        let stale = read(&db, "t", 1_767_225_600_000).unwrap();
+        assert_eq!(stale.open_command.unwrap().operation, "");
+    }
+
+    #[test]
     fn reasons_are_plain_short_and_newest_first() {
         let events = vec![
             ev("VERIFICATION_FAILED", json!({}), 1),
@@ -1012,16 +1214,28 @@ mod tests {
     #[test]
     fn a_resumed_automatic_pause_clears_the_route_block_it_resumed_from() {
         let events = vec![
-            ev("TASK_STATE_CHANGED", json!({"state":"PLANNING","previous":"NEW"}), 1),
+            ev(
+                "TASK_STATE_CHANGED",
+                json!({"state":"PLANNING","previous":"NEW"}),
+                1,
+            ),
             ev(
                 "NATIVE_WORKER_ROUTE_BLOCKED",
                 json!({"reason":"no_model_listed_for_work_kind",
                     "work_kind_block":{"work_kind":"review","target_tier":"light"}}),
                 2,
             ),
-            ev("TASK_STATE_CHANGED", json!({"state":"RECOVERING","previous":"REVIEWING"}), 3),
+            ev(
+                "TASK_STATE_CHANGED",
+                json!({"state":"RECOVERING","previous":"REVIEWING"}),
+                3,
+            ),
             ev("AUTOMATIC_RESUMED", json!({}), 4),
-            ev("TASK_STATE_CHANGED", json!({"state":"PLANNING","previous":"RECOVERING"}), 5),
+            ev(
+                "TASK_STATE_CHANGED",
+                json!({"state":"PLANNING","previous":"RECOVERING"}),
+                5,
+            ),
         ];
         assert_eq!(stalled_since(&events), Some(4));
         assert!(reasons(&events, stalled_since(&events)).is_empty());

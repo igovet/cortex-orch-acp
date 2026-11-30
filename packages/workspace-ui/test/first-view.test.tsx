@@ -432,11 +432,11 @@ it("keeps a task's confirmed workers when another task's facts arrive, and never
   // A's Work details waits for A's own facts.
   expect(pane().querySelector(".ws-skel")).not.toBeNull();
   p.emit(scopedFacts({ a: "ea" }, [workerOf("wa", "a", "ea", "frontend-dev")])); await settle();
-  expect(pane().getAttribute("aria-label")).toBe("frontend-dev activity");
+  expect(pane().getAttribute("aria-label")).toBe("Frontend dev activity");
   expect(pane().textContent).toContain("Note of frontend-dev");
   // The owner opened B meanwhile, and a read scoped to B arrived: A, opened again, still has its worker.
   p.emit(scopedFacts({ b: "eb" }, [workerOf("wb", "b", "eb", "backend-dev")])); await settle();
-  expect(pane().getAttribute("aria-label")).toBe("frontend-dev activity");
+  expect(pane().getAttribute("aria-label")).toBe("Frontend dev activity");
   expect(pane().textContent).toContain("Note of frontend-dev");
   expect(root.textContent).not.toContain("This worker is not part of the task.");
   // A starts again under a new execution: what was read for the old one does not make the new one ready.

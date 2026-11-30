@@ -8,6 +8,18 @@ trap 'rm -rf -- "$fixture"' EXIT
 mkdir -p "$fixture"/{bin,scripts,home,images}
 cp "$root/scripts/qualify-dev-deb.sh" "$fixture/scripts/"
 launcher="$fixture/scripts/qualify-dev-deb.sh"
+helper="$fixture/cortex-install-local-deb"
+printf '#!/bin/bash\nexit 0\n' >"$helper"
+chmod 0755 "$helper"
+real_stat=$(command -v stat)
+cat >"$fixture/bin-stat" <<EOF
+#!/bin/bash
+if [[ \$4 == "$helper" && \$2 == %u ]]; then printf '0\\n'; exit 0; fi
+if [[ \$4 == "$helper" && \$2 == %a ]]; then printf '755\\n'; exit 0; fi
+exec "$real_stat" "\$@"
+EOF
+chmod 0755 "$fixture/bin-stat"
+sed -i "s#/usr/local/sbin/cortex-install-local-deb#$helper#g" "$launcher"
 build="$fixture/.workspace-build/local-dev/build-test0001"
 smoke="$fixture/.workspace-build/dev-evidence.test0001"
 mkdir -p "$build" "$smoke"
@@ -15,9 +27,10 @@ archive="$build/cortex-workspace-dev_1.0.6_all.deb"
 printf 'current archive fixture\n' >"$archive"
 digest=$(sha256sum <"$archive" | cut -d' ' -f1)
 other=$(printf 'different smoke archive fixture\n' | sha256sum | cut -d' ' -f1)
-for tool in awk bash basename cat cmp cp cut df dirname find flock id jq mkdir mktemp mv realpath rm sha256sum stat tee timeout; do
+for tool in awk bash basename cat cmp cp cut df dirname find flock grep id jq mkdir mktemp mv realpath rm sha256sum tee timeout; do
     ln -s "$(command -v "$tool")" "$fixture/bin/$tool"
 done
+ln -s "$fixture/bin-stat" "$fixture/bin/stat"
 for tool in Xvfb xauth mcookie xdpyinfo xdotool xprop; do
     ln -s /usr/bin/false "$fixture/bin/$tool"
 done
@@ -186,6 +199,18 @@ rm "$fixture/bin/sudo"
 cat >"$fixture/bin/sudo" <<'EOF'
 #!/bin/bash
 set -eu
+if [[ $# == 3 && $1 == -n && $2 == "$HELPER" ]]; then
+    if [[ -f $FIXTURE/helper-pass ]]; then
+        printf '%s\n' "$3" >"$FIXTURE/helper.path"
+        exit 0
+    fi
+    if [[ -f $FIXTURE/helper-file ]]; then
+        printf 'refused: file\n' >&2
+        exit 2
+    fi
+    printf 'sudo: a password is required\n' >&2
+    exit 1
+fi
 [[ $# == 7 && $1 == -n && $2 == apt-get && $3 == install && $4 == -y &&
    $5 == --no-install-recommends && $6 == -- && $7 != "$SOURCE" &&
    $(stat -c %a -- "${7%/*}") == 700 ]] || exit 1
@@ -193,9 +218,24 @@ cmp -s "$SOURCE" "$7"
 printf '%s\n' "$7" >"$FIXTURE/snapshot.path"
 EOF
 chmod 0700 "$fixture/bin/sudo"
-env -i HOME="$fixture/home" PATH="$fixture/bin" FIXTURE="$fixture" SOURCE="$archive" \
+env -i HOME="$fixture/home" PATH="$fixture/bin" FIXTURE="$fixture" HELPER="$helper" SOURCE="$archive" SUDO_ASKPASS=/tmp/unused \
     /bin/bash "$launcher" install --archive newest
 [[ -s $fixture/snapshot.path && ! -e $(<"$fixture/snapshot.path") ]]
+
+# A passwordless helper route succeeds without handing the archive to apt.
+rm -f -- "$fixture/snapshot.path"
+touch "$fixture/helper-pass"
+env -i HOME="$fixture/home" PATH="$fixture/bin" FIXTURE="$fixture" HELPER="$helper" SOURCE="$archive" \
+    /bin/bash "$launcher" install --archive newest
+[[ -s $fixture/helper.path && $(<"$fixture/helper.path") == "$archive" && ! -e $fixture/snapshot.path ]]
+
+# A non-legacy helper refusal must not be converted into an apt fallback.
+rm -f -- "$fixture/helper-pass"
+touch "$fixture/helper-file"
+rc=0
+output=$(env -i HOME="$fixture/home" PATH="$fixture/bin" FIXTURE="$fixture" HELPER="$helper" SOURCE="$archive" \
+    /bin/bash "$launcher" install --archive newest 2>&1) || rc=$?
+[[ $rc == 1 && $output == *'Passwordless helper failed unexpectedly'* && ! -e $fixture/snapshot.path ]]
 
 # The public cleanup command must classify originals even without either local copy.
 cleanup_root="$fixture/.workspace-build"

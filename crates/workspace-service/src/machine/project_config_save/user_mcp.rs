@@ -271,6 +271,11 @@ fn save_target(
     let mut override_errors = Errors::default();
     let overrides = project.map(|_| override_map(&params["value"]["overrides"], &mut override_errors));
     override_errors.finish()?;
+    if wanted.iter().any(|server| server["name"].as_str().is_some_and(crate::native_mcp::installed_builtin))
+        || overrides.as_ref().is_some_and(|map| map.keys().any(|name| crate::native_mcp::installed_builtin(name)))
+    {
+        return Err(refuse("built_in_mcp", "This server is built into Cortex Workspace."));
+    }
     // Match the machine editor's implicit removes, then ordered upserts.
     let mut names = BTreeSet::new();
     for server in wanted {
@@ -293,7 +298,9 @@ fn save_target(
         .as_array()
         .unwrap()
         .iter()
-        .filter(|v| !append_marketplace && !names.contains(&v["name"].to_string()))
+        .filter(|v| !append_marketplace
+            && !v["name"].as_str().is_some_and(crate::native_mcp::installed_builtin)
+            && !names.contains(&v["name"].to_string()))
         .map(|v| v["name"].as_str().unwrap().to_owned())
         .collect();
     if removed.is_empty()

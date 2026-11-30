@@ -67,12 +67,18 @@ export type McpDoc = { servers: McpServer[]; overrides: Record<string, boolean> 
  * project's own registry (its own servers plus its on or off choices for machine servers) instead of the machine's. `value`
  * and `set` are the server list in both, so the pages that edit servers need not know which one they edit.
  */
+export const isBuiltInMcp = (server: McpServer) =>
+  ["codebase-memory-mcp", "playwright"].includes(server.name) && server.unsupportedKeys.includes("@workspace/built-in");
+
 export function useMcp() {
   const ws = useWs(), saved = notSaved(), name = useProjectName();
   const m = () => ws.machine(), scope = () => ws.settings.scope();
+  const builtIns = () => m().config.surfaces.mcp_servers.filter(isBuiltInMcp);
+  const reserved = (name: string) => builtIns().some(s => s.name === name);
   const stored = createMemo<McpDoc>(prev => share(prev, scope()
-    ? { servers: m().config.projects[scope()!]?.mcp?.servers ?? [], overrides: m().config.projects[scope()!]?.mcp?.overrides ?? {} }
-    : { servers: m().config.surfaces.mcp_servers, overrides: {} }), { servers: [], overrides: {} });
+    ? { servers: (m().config.projects[scope()!]?.mcp?.servers ?? []).filter(s => !reserved(s.name)),
+        overrides: Object.fromEntries(Object.entries(m().config.projects[scope()!]?.mcp?.overrides ?? {}).filter(([name]) => !reserved(name))) }
+    : { servers: m().config.surfaces.mcp_servers.filter(s => !isBuiltInMcp(s)), overrides: {} }), { servers: [], overrides: {} });
   const d = useDraft<McpDoc>({
     key: () => scope() ? `${m().id}:${scope()}:mcp_servers` : `${m().id}:mcp_servers`, saved: stored, name: () => SURFACE_LABELS.mcp_servers, where: () => name(scope()) ?? m().name,
     revision: () => (scope() ? m().config.projects[scope()!]?.revisions?.mcp_servers : m().config.revisions.mcp_servers) ?? 0, onConflict: () => ws.demo?.touchConfig(m().id, "mcp_servers"),
@@ -86,7 +92,7 @@ export function useMcp() {
   /** Why nothing can be edited here: the machine is offline, or the chosen project's file cannot be changed. */
   const off = () => readOnly() ?? (!scope() ? undefined : !m().config.projects[scope()!]?.mcp ? "This project's MCP settings could not be read" : m().config.projects[scope()!]!.mcp!.problem);
   return {
-    ...d, raw: d, scope, off,
+    ...d, raw: d, scope, off, builtIns,
     value: () => d.value().servers,
     set: (servers: McpServer[]) => d.set({ ...d.value(), servers }),
     overrides: () => d.value().overrides,

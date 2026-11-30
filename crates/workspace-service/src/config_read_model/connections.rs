@@ -93,8 +93,11 @@ pub fn parse_connections(input: Option<&Value>) -> ModelResult<Value> {
         };
         if fields.iter().any(|k| !m.contains_key(*k))
             || m.keys()
-                .any(|k| !fields.contains(&k.as_str()) && k != "max_concurrent_sessions")
+                .any(|k| !fields.contains(&k.as_str()) && !matches!(k.as_str(), "max_concurrent_sessions" | "auth_observed_at_ms"))
         {
+            return Err("invalid_connection_record");
+        }
+        if m.get("auth_observed_at_ms").is_some_and(|v| v.as_u64().is_none_or(|n| n > i64::MAX as u64)) {
             return Err("invalid_connection_record");
         }
         if !matches(r"^cn_[a-f0-9]{12}$", id)

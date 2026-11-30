@@ -99,8 +99,10 @@ describe("phone shell", () => {
     });
     const waits: number[] = [];
     const notifications = createPhoneNotifications({ invoke: invoke as PhoneNative["invoke"] }, async ms => { waits.push(ms); });
+    // Notification words are product chrome: English whatever the phone's locale.
     const words = notificationWords(key => workspaceCopy(key, "ru"));
-    expect(words.ongoingTitle).toBe("На связи с компьютерами");
+    expect(words).toEqual(notificationWords(key => workspaceCopy(key)));
+    expect(words.ongoingTitle).toBe("Connected to your computers");
     await expect(notifications.set(true, words)).resolves.toEqual({ enabled: true, permission: "granted", batteryExempt: false });
     expect(invoke).toHaveBeenCalledWith("phone_notifications", { enabled: true, words });
     const seen: unknown[] = [];

@@ -2,6 +2,7 @@ import { render } from "solid-js/web";
 import { afterEach, expect, it } from "vitest";
 import { emptySession, emptyWorkspace, LOCAL_MACHINE_ID, type Decision, type Sprint, type Task, type WorkspaceCommand } from "@cortex/workspace-domain";
 import { Workspace } from "../src";
+import { taskDraftScope } from "../src/local-drafts";
 import { flush, projection, scriptedPort, withTask } from "./support";
 
 // The task screen read as a conversation: decisions and results inline, one composer, details one activation away.
@@ -25,17 +26,40 @@ function world(task: Partial<Task>, decisions: Decision[] = []) {
   state.machines[0].connection = "connected";
   return state;
 }
-async function mount(state: ReturnType<typeof world>) {
+async function mount(state: ReturnType<typeof world>, draftNamespace?: string[]) {
   const p = scriptedPort({ capabilities: { everything: true, operations: [] } });
   history.replaceState(null, "", `/m/${LOCAL_MACHINE_ID}/t/t`);
   const root = document.createElement("div"); document.body.append(root);
-  dispose = render(() => <Workspace port={p.port} />, root);
+  dispose = render(() => <Workspace port={p.port} draftNamespace={draftNamespace} />, root);
   await settle(); p.emit(projection("1", state)); await settle();
   return p;
 }
 const live = { status: "working", process: "live", executionId: "e" } as Partial<Task>;
 const typeMessage = (text: string) => { const el = $<HTMLTextAreaElement>('.dock [aria-label="Message"]')!; el.value = text; el.dispatchEvent(new Event("input", { bubbles: true })); return el; };
 const sent = (p: ReturnType<typeof scriptedPort>) => p.commands.map(c => c.payload as WorkspaceCommand).filter(c => c.type === "send_message") as Extract<WorkspaceCommand, { type: "send_message" }>[];
+
+it("persists a follow-up in the queue while a stop is still in flight", async () => {
+  const p = await mount(world({ status: "stopping", process: "live", executionId: "e" }));
+  const field = typeMessage("Please keep the migration notes after the stop.");
+  expect(field.disabled).toBe(false);
+  named("Send after stop")!.click();
+  await settle();
+  expect(sent(p)).toMatchObject([{ text: "Please keep the migration notes after the stop.", mode: "send_now", resume: true }]);
+  expect(p.commands.map(c => c.payload.type)).not.toContain("continue_task");
+});
+
+it("starts a draft and queues its guidance without losing the text", async () => {
+  const p = await mount(world({ status: "draft", process: "stopped", executionId: null }));
+  typeMessage("Start with the existing fixture and report blockers.");
+  named("Start")!.click();
+  await settle();
+  p.receipt();
+  await settle();
+  p.receipt();
+  await settle();
+  expect(p.commands.map(c => c.payload.type)).toEqual(["start_task", "send_message"]);
+  expect(sent(p)).toMatchObject([{ text: "Start with the existing fixture and report blockers.", mode: "queue" }]);
+});
 
 it("uses the header Answer as a shortcut to the only active form", async () => {
   const p = await mount(world(live, [question()]));
@@ -86,6 +110,51 @@ it("shows the result inline once nothing is pending", async () => {
   await mount(world({ status: "review", result, workspaceDigest: "d" }));
   expect($(".timeline .rcard")?.textContent).toContain("Result v1");
   expect($(".ws-prev-result")).toBeNull();
+});
+
+it("keeps the primary owner composer usable for stale results and sends a repair message", async () => {
+  const p = await mount(world({ status: "review", result, workspaceDigest: "changed" }));
+  expect($(".dock textarea")?.getAttribute("aria-label")).toBe("Message");
+  typeMessage("Continue from the current task state.");
+  named("Send and reopen")!.click();
+  await settle();
+  expect(p.commands.map(c => c.payload.type)).toContain("request_changes");
+  expect((p.commands.find(c => c.payload.type === "request_changes")!.payload as Extract<WorkspaceCommand, { type: "request_changes" }>).text)
+    .toBe("Continue from the current task state.");
+});
+
+it("keeps the primary owner composer usable after a done result", async () => {
+  const p = await mount(world({ status: "done", process: "stopped", executionId: "e", result, workspaceDigest: "d" }));
+  expect(($<HTMLTextAreaElement>(".dock textarea"))?.disabled).toBe(false);
+  typeMessage("Please continue this task.");
+  named("Send message now")!.click();
+  await settle();
+  expect(sent(p).map(c => c.text)).toEqual(["Please continue this task."]);
+});
+
+it.each(["review", "done"] as const)("shows the final coordinator reply only in the result card during %s", async status => {
+  const state = world({ status, result, workspaceDigest: "d" });
+  state.sessions[0].timeline = [
+    { id: "earlier", kind: "cortex", text: "I found the cause." },
+    { id: "final", kind: "cortex", text: "The analysis is complete. Here are the recommendations in my own words." },
+    { id: "event", kind: "line", text: "Completed", at: null, icon: "check", rule: false },
+  ];
+  await mount(state);
+  expect(all(".timeline .ai").map(el => el.textContent)).toEqual(["I found the cause."]);
+  expect($(".timeline .rcard-b")?.textContent).toBe(result!.summary);
+});
+
+it("keeps earlier replies when the result card is held or the owner has since spoken", async () => {
+  const state = world({ ...live, result, workspaceDigest: "d" }, [question()]);
+  state.sessions[0].timeline.unshift({ id: "final", kind: "cortex", text: result!.summary });
+  const port = await mount(state);
+  expect($(".timeline .ai")?.textContent).toBe(result!.summary);
+  const next = world({ status: "review", result, workspaceDigest: "d" });
+  next.sessions[0].timeline = [{ id: "final", kind: "cortex", text: "A separate update." }, { id: "owner", kind: "said", text: "Please review this separately." }];
+  port.emit(projection("2", next));
+  await settle();
+  expect($(".timeline .ai")?.textContent).toBe("A separate update.");
+  expect($(".timeline .rcard-b")?.textContent).toBe(result!.summary);
 });
 
 it("shows the actual integration action beside the composer for an Automatic different-target hold", async () => {
@@ -247,6 +316,39 @@ it("offers no Stop where nothing runs: a question waits, or the task is in revie
   expect(all("button").some(b => b.getAttribute("aria-label") === "Stop")).toBe(false);
   dispose?.(); document.body.innerHTML = "";
   await mount(world({ status: "review", result, workspaceDigest: "d" }));
+  expect(named("Send and reopen")).toBeTruthy();
+  named("Ask about result…")!.click(); await settle();
   expect(action().getAttribute("aria-label")).toBe("Ask about result v1");
   expect(action().getAttribute("aria-disabled")).toBe("true");
+});
+
+it("migrates an unsent result question to the same task's coordinator draft when it goes stale", async () => {
+  const p = await mount(world({ status: "review", result, workspaceDigest: "d" }));
+  named("Ask about result…")!.click(); await settle();
+  const questionField = $<HTMLTextAreaElement>('.dock textarea')!;
+  questionField.value = "Question that must not be lost";
+  questionField.dispatchEvent(new Event("input", { bubbles: true }));
+  const input = $<HTMLInputElement>('.dock input[type="file"]')!;
+  Object.defineProperty(input, "files", { configurable: true, value: [new File(["bytes"], "question.txt", { type: "text/plain" })] });
+  input.dispatchEvent(new Event("change", { bubbles: true })); await settle();
+  p.emit(projection("2", world({ status: "review", result, workspaceDigest: "changed" }))); await settle();
+  expect($<HTMLTextAreaElement>('.dock [aria-label="Message"]')?.value).toBe("Question that must not be lost");
+  expect($<HTMLElement>('.dock .ws-att')?.textContent).toContain("question.txt");
+});
+
+it("restores the current result's saved text on first opening a stale review", async () => {
+  const state = world({ status: "review", result, workspaceDigest: "changed" });
+  const base = taskDraftScope(state.tasks[0], state.machines[0].id);
+  const saved = (id: string, text: string) => {
+    localStorage.setItem(id, "previous");
+    localStorage.setItem(id + ":previous", text);
+  };
+  const key = (scope: readonly (string | null)[]) => "cw.unsent-text.v1:" + JSON.stringify(["upgrade", ...scope]);
+  const exact = key([...base, "result-question", "1", "d"]);
+  const other = key([...base, "result-question", "2", "another"]);
+  saved(exact, "Please continue"); saved(other, "Other result");
+  await mount(state, ["upgrade"]);
+  expect($<HTMLTextAreaElement>('.dock [aria-label="Message"]')?.value).toBe("Please continue");
+  expect(localStorage.getItem(exact + ":previous")).toBeNull();
+  expect(localStorage.getItem(other + ":previous")).toBe("Other result");
 });

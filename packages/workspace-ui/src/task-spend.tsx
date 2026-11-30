@@ -41,6 +41,7 @@ export function spendRows(spend: TaskSpend | undefined): [string, string][] {
   }
   if (spend.lastProgressAt !== null) rows.push(["Last progress", clock(spend.lastProgressAt)]);
   if (spend.lastFailures.length) rows.push(["Last attempts hit", spend.lastFailures.join("; ")]);
+  if (spend.retryNotBefore != null) rows.push(["Next retry", clock(spend.retryNotBefore)]);
   return rows;
 }
 

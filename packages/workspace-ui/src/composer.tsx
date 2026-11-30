@@ -1,6 +1,6 @@
 import { LoadingBar } from "./skeleton";
 import { currentModelId, plainChoice, classifiedPlanningFailure, stoppedPlanningComposerText } from "./selectors";
-import { createEffect, createMemo, createSignal, createUniqueId, For, on, onCleanup, onMount, Show, untrack, useContext, type Accessor, type JSX } from "solid-js";
+import { createEffect, createMemo, createRenderEffect, createSignal, createUniqueId, For, on, onCleanup, onMount, Show, untrack, useContext, type Accessor, type JSX } from "solid-js";
 import { capabilityOf, FEATURES, machineDefaults, machineEffort, orderedEfforts, resolveEffort, type Attachment, type AttachmentInput, type AttachmentRef, type Message, type SessionOptions, type TaskSettings, type WorkspaceCommand } from "@cortex/workspace-domain";
 import { attachmentFile, attachmentName, attachmentPreview, attachmentRef, keepBytes, readAttachments, wireAttachments } from "./attachments";
 import { autoGrow } from "./autogrow";
@@ -15,10 +15,10 @@ import { I, MenuItem, Pop } from "./kit";
 import { Action, Whole } from "./layout";
 import { createLocalInput, taskDraftScope } from "./local-drafts";
 import { createSuggest, SUGGEST_HINT, SuggestList, type SlashCommand, type SuggestOptions } from "./suggest";
-import { MarkdownMirror } from "./markdown-field";
+import { MarkdownMirror, fenceCompletion, onFenceLine } from "./markdown-field";
 import { acceptBlocked, changesOffered, stale } from "./review-model";
 import type { ResultQuestions } from "./result-questions";
-import { duration, REWORK_LABEL, reworkBinding, resumeState, stopLabel, taskSettings, workingNow, type ComposerMode, type SessionModel } from "./session-model";
+import { duration, reworkBinding, resumeState, stopLabel, taskSettings, workingNow, type ComposerMode, type SessionModel } from "./session-model";
 import { PlanningPlace, usePlanningSprint, useTaskRoutes } from "./task-place";
 
 /** Attached files are uploaded once, as they are added; the draft holds their references until an explicit send or queue action. */
@@ -145,8 +145,7 @@ function AttachChip(props: { file: AttachmentInput; onRemove?: (name: Attachment
     // A previous click on this mounted chip may already have fetched the body.
     const cached = attachmentFile(file);
     if (cached) { ws.open({ kind: "attachment", file: cached }); return; }
-    if (!("sha256" in file)) return;
-    if (opening()) return;
+    if (!("sha256" in file) || opening()) return;
     setOpening(true); setOpenError("");
     try { const read = await ws.store.readAttachment(file); keepBytes(file, read.data); if (mounted && active() && attachmentRef(props.file)?.sha256 === file.sha256) ws.open({ kind: "attachment", file: read }); }
     catch (e) { setOpenError(e instanceof Error ? e.message : "This file could not be opened."); }
@@ -154,13 +153,13 @@ function AttachChip(props: { file: AttachmentInput; onRemove?: (name: Attachment
   };
   // A saved row that kept only the name says so when pressed, instead of looking like a file that opens.
   const nameOnly = () => <Show when={props.open} fallback={<span class="ws-att-face">{face()}</span>}>
-    <button class="ws-att-face" aria-label={`${name()}, name only`} aria-disabled="true" data-why="Only the name of this file was kept, so it cannot be opened here.">{face()}</button>
+    <button type="button" class="ws-att-face" aria-label={`${name()}, name only`} aria-disabled="true" data-why="Only the name of this file was kept, so it cannot be opened here.">{face()}</button>
   </Show>;
   return <span class="chip ws-att">
     <Show when={openable()} fallback={nameOnly()}>
-      {file => <button class="ws-att-face ws-att-open" aria-label={`Open ${name()}`} aria-busy={opening() ? "true" : undefined} onClick={() => void open(file())}>{face()}</button>}
+      {file => <button type="button" class="ws-att-face ws-att-open" aria-label={`Open ${name()}`} aria-busy={opening() ? "true" : undefined} onClick={e => { e.currentTarget.focus({ preventScroll: true }); void open(file()); }}>{face()}</button>}
     </Show>
-    <Show when={props.onRemove}><button class="ws-att-x" aria-label={`Remove ${name()}`} onClick={() => props.onRemove!(props.file)}><I n="x" s={12} /></button></Show>
+    <Show when={props.onRemove}><button type="button" class="ws-att-x" aria-label={`Remove ${name()}`} onClick={() => props.onRemove!(props.file)}><I n="x" s={12} /></button></Show>
     <Show when={openError()}><span class="cap st-warn" role="alert">{openError()}</span></Show>
   </span>;
 }
@@ -417,10 +416,28 @@ export function MessageComposer(props: MessageComposerProps) {
   let field: HTMLTextAreaElement | undefined;
   // While an input method composes, the field draws its own text (with the composition's underline) over the Markdown layer.
   const [composing, setComposing] = createSignal(false);
+  // The focused field paints its own text and caret; the layer only previews an unfocused draft.
+  const [editing, setEditing] = createSignal(false);
   const suggest = createSuggest({ options: () => off() ? undefined : props.suggest, text: () => props.text, setText: v => props.onText(v), field: () => field });
+  // WebKit emits beforeinput for the generated edit as well; do not pair it a second time.
+  let insertingFence = false;
+  const insertFence = (complete: () => boolean) => {
+    insertingFence = true;
+    try {
+      if (!complete()) return false;
+      suggest.onCaret();
+      return true;
+    } finally { insertingFence = false; }
+  };
   const onKey = (e: KeyboardEvent) => {
+    if (e.defaultPrevented || e.isComposing || composing() || e.keyCode === 229) return;
+    if (e.key === "`" && !e.ctrlKey && !e.metaKey && !e.altKey && field) {
+      const complete = fenceCompletion(field);
+      if (complete && insertFence(complete)) { e.preventDefault(); return; }
+    }
+    // Enter writes inside a fence (including after its closing marker); explicit send still works.
+    if (e.key === "Enter" && !e.ctrlKey && !e.metaKey && !e.altKey && field && onFenceLine(field)) return;
     // An open list takes the keys it uses, so Enter picks an option instead of sending.
-    if (e.isComposing || composing() || e.keyCode === 229) return;
     if (suggest.key(e)) return;
     if (e.key === "Escape" && props.onEscape) { e.stopPropagation(); props.onEscape(); return; }
     if (e.key !== "Enter" || e.isComposing || !props.send || props.send.run) return;
@@ -434,17 +451,30 @@ export function MessageComposer(props: MessageComposerProps) {
     <Show when={props.draft?.warning}>{warning => <div class="mc-effect st-warn" role="status">{warning()}</div>}</Show>
     <AttachmentStatus a={props.files} />
     <MicBar mic={props.mic} onInsert={append} onInsertAndSend={insertAndSend()} />
-    <AttachChips files={props.files.files()} onRemove={props.files.remove} />
+    <AttachChips files={props.files.files()} onRemove={props.files.remove} open />
     <Show when={offWithDraft()}><div id={offId} class="mc-effect">{off()}</div></Show>
     {/* The field is the one source of the text; the layer under it only shows that text's Markdown (markdown-field.tsx). */}
-    <div class="mc-field" data-composing={composing() ? "" : undefined}>
+    <div class="mc-field" data-composing={composing() ? "" : undefined} data-editing={editing() ? "" : undefined}>
     <MarkdownMirror text={props.text} field={() => field} />
-    <textarea id={fieldId} aria-label={props.label} aria-describedby={offWithDraft() ? offId : undefined} placeholder={off() ?? props.placeholder} disabled={!!off()} value={props.text}
+    <textarea id={fieldId} aria-label={props.label} aria-describedby={offWithDraft() ? offId : undefined} placeholder={off() ?? props.placeholder} disabled={!!off()}
+      on:beforeinput={e => {
+        if (insertingFence || e.defaultPrevented || !e.cancelable || e.isComposing || composing() || e.inputType !== "insertText" || e.data !== "`") return;
+        const complete = fenceCompletion(e.currentTarget);
+        if (!complete) return;
+        e.preventDefault();
+        // Soft keyboards may skip keydown. WebKit cannot start another edit within beforeinput.
+        setTimeout(() => { insertFence(complete); }, 0);
+      }}
       onInput={e => { props.onText(e.currentTarget.value); suggest.onInput(); }} onKeyDown={onKey}
-      onKeyUp={e => { if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) suggest.onCaret(); }} onClick={() => suggest.onCaret()} onBlur={() => suggest.close()}
+      onKeyUp={e => { if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) suggest.onCaret(); }} onClick={() => suggest.onCaret()} onFocus={() => setEditing(true)} onBlur={() => { setEditing(false); suggest.close(); }}
       onCompositionStart={() => { setComposing(true); suggest.onCompositionStart(); }} onCompositionEnd={() => { setComposing(false); suggest.onCompositionEnd(); }}
       aria-autocomplete={props.suggest ? "list" : undefined} aria-controls={suggest.activeId() ? suggest.listId : undefined} aria-activedescendant={suggest.activeId()}
-      ref={el => { field = el; autoGrow(el, () => props.text); props.inputRef?.(el); if (props.autofocus) queueMicrotask(() => el.focus()); }} />
+      ref={el => {
+        field = el;
+        // Writing even the same value from the draft signal can interrupt native edit history.
+        createRenderEffect(() => { const value = props.text.replace(/\r\n?/g, "\n"); if (el.value !== value) el.value = value; });
+        autoGrow(el, () => props.text); props.inputRef?.(el); if (props.autofocus) queueMicrotask(() => el.focus());
+      }} />
     </div>
     <SuggestList s={suggest} field={() => field} />
     <CBar>
@@ -523,7 +553,7 @@ function Delivery(props: { value: "send_now" | "queue"; onChange: (value: "send_
  * Stop, Resume and Start stay in the task's "…" menu too. While a question waits, it folds to one line so a general message is
  * never mistaken for an answer. The dock stands below the conversation in the panel's column, never over it.
  */
-export function Composer(props: { registerChanges?: (action?: () => void) => void; discussion?: ResultQuestions; model: Accessor<SessionModel | null>; team?: JSX.Element; folded?: boolean; onUnsent?: (unsent: boolean) => void }) {
+export function Composer(props: { registerChanges?: (action?: () => void) => void; discussion?: ResultQuestions; model: Accessor<SessionModel | null>; team?: JSX.Element; folded?: boolean; onUnsent?: (unsent: boolean) => void; resultQuestion?: boolean; onExitResultQuestion?: () => void }) {
   const ws = useWs();
   const planning = usePlanningSprint();
   // A sprint owns one draft and editor even before its planner exists or after it is replaced.
@@ -531,7 +561,10 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
   const id = () => m().view.id;
   const mode = () => props.model()?.mode;
   const [rework, setRework] = createSignal(false);
-  const reviewResult = () => !rework() && !planning() && mode() === "review" && !!m().view.task.result && m().view.task.status !== "failed";
+  // Result Q&A is only for a current, trustworthy result. A stale result must
+  // fall back to the primary owner-message route so the owner can continue the
+  // task instead of being trapped in a read-only result card.
+  const reviewResult = () => !rework() && !planning() && props.resultQuestion === true && mode() === "review" && !!m().view.task.result && m().view.task.status !== "failed" && !stale(m().view.task);
   const questionLabel = () => `${ws.t("askAboutResult")} v${m().view.task.result?.version}`;
   const questionOff = () => !ws.store.resultQa || !props.discussion?.target() ? ws.t("resultQuestionsUnavailable")
     : acceptBlocked(m().view.task) ?? (m().view.task.reviewActions?.pending ? ws.t("resultQuestionsUnavailable") : undefined);
@@ -539,6 +572,10 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
   const [nextTurn, setNextTurn] = createSignal(false);
   createEffect(on(() => props.model()?.view.id, () => setNextTurn(false), { defer: true }));
   const draftKey = () => { const s = planning(); return s ? `sprint:${s.id}` : reviewResult() ? JSON.stringify(scope()) : id(); };
+  const resultScope = () => {
+    const v = props.model()?.view, result = v?.task.result;
+    return v && result ? [...taskDraftScope(v.task, v.machine.id), "result-question", result.sourceVersion ?? String(result.version), result.digest] : undefined;
+  };
   // Before the first planner is linked the sprint itself owns the input. Bind that
   // one staged edit when the matching planner row arrives, in either read order.
   let waiting: { source: string; planner?: string } | undefined;
@@ -581,7 +618,30 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
     }
     return bound;
   });
+  // A result-question draft is still the owner's unsent work. If the result
+  // becomes stale while it is open, move it to the coordinator draft only when
+  // that destination has no newer content; never overwrite a newer owner edit.
   const local = createLocalInput(ws.localDrafts, scope);
+  createEffect(() => {
+    const v = props.model()?.view, current = scope(), legacy = resultScope();
+    if (!v || !current || current[7] !== "coordinator" || !legacy || !stale(v.task)) return;
+    untrack(() => {
+      const store = ws.localDrafts;
+      if (store) {
+        const from = store.key(legacy), to = store.key(current), saved = store.read(from);
+        if (saved && !store.read(to)) {
+          store.set(to, saved.text);
+          store.confirmed(from, saved.version);
+        }
+      } else {
+        const from = JSON.stringify(legacy), saved = ws.drafts.get(from);
+        if (saved && !ws.drafts.get(v.id)) {
+          ws.drafts.set(v.id, saved);
+          ws.drafts.delete(from);
+        }
+      }
+    });
+  });
   const [ephemeral, setText] = createSignal(ws.localDrafts ? "" : ws.drafts.get(draftKey()) ?? "");
   createEffect(on(draftKey, key => { if (!ws.localDrafts) setText(ws.drafts.get(key) ?? ""); }));
   const text = () => local.enabled() ? local.text() : ephemeral();
@@ -591,11 +651,21 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
   };
   const mic = createDictation();
   const files = createAttachments(scope);
+  createEffect(() => {
+    const v = props.model()?.view, current = scope(), legacy = resultScope();
+    if (!v || !current || current[7] !== "coordinator" || !legacy || !stale(v.task)) return;
+    const stages = staged.get(ws), old = stages?.get(JSON.stringify(legacy));
+    if (old && !old.busy() && old.files().length && !files.files().length) {
+      files.set(old.files());
+      old.clear();
+    }
+  });
   const unsent = () => !!text().trim() || files.files().length > 0;
   createUnsent(unsent);
   createEffect(() => props.onUnsent?.(unsent()));
   const now = () => ws.store.clock();
   const [delivery, setDelivery] = createSignal<"send_now" | "queue">("send_now");
+  const [sending, setSending] = createSignal(false);
   const [opened, setOpened] = createSignal(false);
   // The task planning a sprint is written to through its sprint's planning: a message asks for changes to the plan and
   // continues the same task, Stop pauses planning and Resume continues it. Sending stays open while the plan waits for
@@ -604,7 +674,7 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
   const binding = () => planning() ? null : reworkBinding(m().view);
   const [reworkPending, setReworkPending] = createSignal(false);
   const [reworkError, setReworkError] = createSignal("");
-  const reworking = () => rework() && !!binding();
+  const reworking = () => !!binding();
   const routes = useTaskRoutes(() => ({ machine: m().view.machine.id, id: id() }));
   const planningOff = () => {
     const s = planning();
@@ -620,8 +690,26 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
   // The message leaves the field as it is sent and reads at once where it went; a send that does not arrive keeps it there,
   // with Retry and Edit, so its text and files are never lost.
   const done = () => { write(""); files.clear(); };
+  // A draft's text is guidance for the first run. Start first, then persist the
+  // guidance through the ordinary queue so a slow start cannot lose the draft.
+  const startWithGuidance = async () => {
+    if (sending() || files.busy()) return;
+    const value = text(), taskId = id(), attachments = files.files(), draft = local.snapshot(), clearFiles = files.clearSubmitted();
+    setSending(true);
+    try {
+      const started = await ws.run({ type: "start_task", taskId, now: now() });
+      if (!started.ok) return;
+      if (value.trim() || attachments.length) {
+        const queued = await ws.run({ type: "send_message", taskId, text: value, attachments, mode: "queue", resume: false, now: now() });
+        if (!queued.ok) return;
+      }
+      if (draft) draft.confirm();
+      else if (id() === taskId && text() === value) write("");
+      clearFiles();
+    } finally { setSending(false); }
+  };
   const send = (value: string) => {
-    if (!value.trim() || files.busy() || planning() && (planningOff() || planningPending() || mode() === "stopping")) return;
+    if (sending() || !value.trim() || files.busy() || planning() && (planningOff() || planningPending() || mode() === "stopping")) return;
     const attachments = files.files();
     if (reviewResult()) {
       const discussion = props.discussion;
@@ -674,14 +762,20 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
     // A finished result has nobody to steer: a message sends it back and reopens the task.
     const command: WorkspaceCommand = sprint ? { type: "plan_message", sprintId: sprint.id, text: value, attachments, now: now() }
       : mode() === "review" ? { type: "request_changes", taskId: id(), text: value, attachments, now: now() }
-      : { type: "send_message", taskId: id(), text: value, mode: mode() === "live" ? delivery() : "send_now", resume: mode() === "paused", now: now(), attachments };
-    if (local.enabled()) {
-      if (value !== text()) local.set(value); // Dictation Insert and send.
-      const draft = local.snapshot();
-      if (draft) ws.store.sends.trackDraft(command, draft);
-      files.clear();
-    } else done();
-    void ws.run(command);
+      : { type: "send_message", taskId: id(), text: value, mode: mode() === "live" ? delivery() : "send_now", resume: mode() === "paused" || mode() === "stopping", now: now(), attachments };
+    const draft = local.snapshot();
+    if (draft) ws.store.sends.trackDraft(command, draft);
+    const clearSubmitted = files.clearSubmitted();
+    void ws.run(command).then(receipt => {
+      if (receipt.ok) {
+        draft?.confirm();
+        clearSubmitted();
+      }
+    });
+    // The optimistic sending row is now the owner's copy while the command is
+    // in flight. A composer without persistent drafts must become free at
+    // once; refusal/failure remains recoverable from that row.
+    if (!draft) done();
   };
   const changesAvailable = () => {
     if (!reviewResult()) return false;
@@ -719,8 +813,9 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
     : reworkPending() ? "Sending and reopening…"
     : reviewResult() ? undefined
     : mode() === "archived" ? CLOSED_TEXT.archived
-    : binding() ? reworking() ? undefined : `Use ${REWORK_LABEL} to reopen this task.`
-    : rework() && mode() !== "live" ? "Rework is no longer available. Recheck the task before sending." : CLOSED_TEXT[m().mode];
+    : binding() ? undefined
+    : rework() && mode() !== "live" ? "Rework is no longer available. Recheck the task before sending."
+    : mode() === "offline" || mode() === "unconfirmed" ? CLOSED_TEXT[m().mode] : undefined;
   const empty = () => !text().trim() && files.files().length === 0;
   // Something of this task runs now: its coordinator works or a worker does. A task waiting for the owner, or held after an
   // interruption, runs nothing, so it has no Stop here.
@@ -744,8 +839,8 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
   const control = (): RunControl =>
     planning() ? planningControl()
     : reworkPending() || reworking() ? null
-    : mode() === "draft" ? { label: "Start", icon: "play", needs: "start_task", go: () => void ws.run({ type: "start_task", taskId: id(), now: now() }), effect: "Start runs this task." }
-    : mode() === "stopping" && empty() ? { label: "Stopping", icon: "loader", why: STOPPING, go: () => undefined, effect: "Stopping the task. Messages can be sent once the stop is confirmed." }
+    : mode() === "draft" ? { label: "Start", icon: "play", needs: "start_task", go: () => void startWithGuidance(), effect: text().trim() || files.files().length ? "Start runs this task, then sends your guidance." : "Start runs this task." }
+    : mode() === "stopping" && empty() ? { label: "Stopping", icon: "loader", why: STOPPING, go: () => undefined, effect: "Stopping the task. Send a follow-up to continue after the stop." }
     : running() && empty() ? { label: stopLabel(resumable()), icon: "stop", needs: "stop_task", go: () => ws.stopTask(id()),
       effect: resumable() ? "Stop pauses the task and keeps everything; Resume continues it. Write a message to send it instead." : "End run stops this task. Write a message to send it instead." }
     : (mode() === "paused" || automaticPause()) && empty() ? resumeState(m().view)?.action === "continue_task"
@@ -759,6 +854,7 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
     : mode() === "review" ? { label: "Send and reopen", needs: "request_changes" }
     : mode() === "paused" ? { label: "Send and resume", needs: "send_message" }
     : delivery() === "queue" && mode() === "live" ? { label: "Queue message", needs: "send_message" }
+    : mode() === "stopping" ? { label: "Send after stop", needs: "send_message" }
     : { label: "Send message now", needs: "send_message" };
   const planningPending = () => {
     const s = planning();
@@ -767,13 +863,13 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
   };
   const sendWhy = () => reviewResult() && (questionOff() || props.discussion?.pending() || files.files().length || [...text()].length > 4000)
     ? questionOff() ?? (props.discussion?.pending() ? ws.t("sendingResultQuestion") : files.files().length ? ws.t("resultQuestionFiles") : ws.t("resultQuestionLimit"))
-    : mode() === "stopping" ? STOPPING : planningPending() ?? (files.busy() ? "Attachments are still loading" : text().trim() ? reworking() && [...text()].length > 32_000 ? "Write no more than 32,000 characters" : undefined : "Write a message first");
+    : mode() === "stopping" ? (text().trim() ? undefined : "Write a message first") : planningPending() ?? (files.busy() ? "Attachments are still loading" : text().trim() ? reworking() && [...text()].length > 32_000 ? "Write no more than 32,000 characters" : undefined : "Write a message first");
   const planningEffect = () => control()?.effect ?? (changingRequest() ? (classifiedPlanningFailure(planning()!) ? "Sending your amendment starts planning again." : "Sending your changes resumes planning.") : props.folded ? "To the planner, not an answer to the question."
     : planning()!.planning === "ready" ? "Sending asks for changes to the plan. Create tasks waits for the revised plan." : undefined);
   const effect = () => reviewResult() ? ws.t("resultQuestionEffect") : planning() ? planningEffect() : reworking() ? "Sending reopens this task for rework" : control()?.effect ?? (mode() === "review" ? "Sending requests changes and reopens this task. Acceptance of this result is cleared."
     : mode() === "paused" ? "Sending resumes the task."
     : props.folded ? "To the coordinator, not an answer to the question." : undefined);
-  const placeholder = () => reviewResult() ? questionLabel() : mode() === "stopping" ? "Sending returns once the stop is confirmed" : SUGGEST_HINT;
+  const placeholder = () => reviewResult() ? questionLabel() : mode() === "stopping" ? "Send instructions to continue after the stop" : SUGGEST_HINT;
   // `/` runs what this screen already offers: the title band's Stop or Resume, the delivery choice, the task's areas and New task.
   const commands = (): SlashCommand[] => {
     if (!props.model()) return [];
@@ -836,7 +932,7 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
       <Show when={reworkError()}><div class="mc-effect st-bad" role="alert">{reworkError()}</div></Show>
       <Show when={reviewResult() && props.discussion?.error()}><div class="mc-effect st-bad" role="alert">{props.discussion?.error()} <button type="button" class="lnk" onClick={() => props.discussion?.retry()}>{ws.t("resultQuestionsRefresh")}</button></div></Show>
       <MessageComposer group="Task composer" label={planning() ? "Message the planner" : reviewResult() ? questionLabel() : "Message"}
-        extra={<Show when={changesAvailable() && unsent()}><button type="button" class="btn btn-line btn-sm" {...ws.needs("request_changes")} disabled={files.busy() || props.discussion?.pending()} onClick={changeRequest}>{ws.t("resultRequestChanges")}…</button></Show>} inputId={planning() ? "ws-plan-input" : undefined} placeholder={placeholder()} text={text()} onText={write} files={files} mic={mic}
+        extra={<><Show when={reviewResult() && props.onExitResultQuestion}><button type="button" class="btn btn-line btn-sm" onClick={props.onExitResultQuestion}>{ws.t("sendTaskMessage")}…</button></Show><Show when={changesAvailable() && unsent()}><button type="button" class="btn btn-line btn-sm" {...ws.needs("request_changes")} disabled={files.busy() || props.discussion?.pending()} onClick={changeRequest}>{ws.t("resultRequestChanges")}…</button></Show></>} inputId={planning() ? "ws-plan-input" : undefined} placeholder={placeholder()} text={text()} onText={write} files={files} mic={mic}
         suggest={reviewResult() ? undefined : { projectId: planning()?.projectId ?? m().view.project.id, taskId: props.model()?.view.id, commands: props.model() ? commands : undefined, skills: true }}
         effect={effect()} off={readOnly()} attachOff={mode() === "stopping" ? STOPPING : undefined} voiceOff={mode() === "stopping" ? STOPPING : undefined}
         draft={{ shown: local.hasDraft(), warning: local.warning() ? ws.t("textDraftStorageUnavailable") : undefined, discard: () => local.set("") }}

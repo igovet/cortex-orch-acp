@@ -32,7 +32,7 @@ fn outcome(
             json!({"state":if known {"exited"} else {"incomplete"},
             "tool_call_ref":reference,"operation":operation,"complete":receipt["complete"],"settled":true,
             "exit_code":receipt["exit_code"],"signal":receipt["signal"],"failure":receipt["failure"],
-            "large_output_id":receipt["large_output_id"],"retained_truncated":receipt["retained_truncated"]}),
+            "output_complete":receipt["output_complete"],"large_output_id":receipt["large_output_id"],"retained_truncated":receipt["retained_truncated"]}),
         ));
     }
     let unknown: bool = db.query_row(

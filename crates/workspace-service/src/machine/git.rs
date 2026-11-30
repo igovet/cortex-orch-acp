@@ -52,6 +52,73 @@ struct Output {
     text: String,
     error: String,
 }
+/// Git configuration (including remote URL rewrites) must agree between
+/// inspection and mutation. Do not substitute Dev's Cortex config for Git's
+/// user config. Only explicit network commands get desktop auth endpoints.
+async fn git_user_environment(
+    cmd: &mut Command,
+    remote_operation: bool,
+    read: impl Fn(&str) -> Option<std::ffi::OsString>,
+) {
+    let mut keep = |key| match read(key) {
+        Some(value) => {
+            cmd.env(key, value);
+        }
+        None => {
+            cmd.env_remove(key);
+        }
+    };
+    keep("XDG_CONFIG_HOME");
+    if !remote_operation {
+        return;
+    }
+    for key in [
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "GH_CONFIG_DIR",
+    ] {
+        keep(key);
+    }
+    let uid = unsafe { libc::geteuid() };
+    let runtime = read("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")));
+    if let Some(socket) = git_ssh_socket(read("SSH_AUTH_SOCK").map(PathBuf::from), &runtime, uid).await {
+        cmd.env("SSH_AUTH_SOCK", socket);
+    } else {
+        cmd.env_remove("SSH_AUTH_SOCK");
+    }
+}
+
+async fn git_ssh_socket(inherited: Option<PathBuf>, runtime: &Path, uid: u32) -> Option<PathBuf> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let candidates = inherited
+        .into_iter()
+        .chain(
+            ["ssh-agent.socket", "openssh_agent", "keyring/ssh", "gcr/ssh", "gnupg/S.gpg-agent.ssh"]
+                .map(|name| runtime.join(name)),
+        );
+    for path in candidates {
+        if !path.is_absolute()
+            || !fs::metadata(&path).is_ok_and(|m| m.file_type().is_socket() && m.uid() == uid)
+        {
+            continue;
+        }
+        // A stopped agent can leave a valid-looking socket inode. Check the
+        // endpoint before launching Git, without sending it any agent request.
+        if tokio::time::timeout(Duration::from_millis(100), tokio::net::UnixStream::connect(&path))
+            .await
+            .is_ok_and(|result| result.is_ok())
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
 fn too_large() -> Refused {
     refuse(
         "git_output_too_large",
@@ -326,6 +393,12 @@ impl Git {
         if let Some(config) = &self.runtime_config {
             crate::launch::runtime_environment(&mut cmd, config)?;
         }
+        git_user_environment(
+            &mut cmd,
+            !self.local_only
+                && argv.first().is_some_and(|verb| matches!(verb.as_str(), "push" | "pull" | "fetch")),
+            |key| std::env::var_os(key),
+        ).await;
         if self.local_only {
             cmd.env("GIT_NO_LAZY_FETCH", "1").env("GIT_ALLOW_PROTOCOL", "");
         }
@@ -2645,6 +2718,81 @@ mod tests {
             .status
             .success());
     }
+    #[tokio::test]
+    async fn git_user_environment_keeps_owner_git_config_and_scopes_auth() {
+        use std::{
+            ffi::OsStr,
+            os::unix::{fs::DirBuilderExt, net::UnixListener},
+        };
+
+        struct Scratch(PathBuf);
+        impl Scratch {
+            fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        // The command runner’s TMPDIR can exceed sockaddr_un’s path limit.
+        let path = Path::new("/tmp").join(format!("cw-agent-{}", settings::unique()));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let dir = Scratch(path);
+        let agent = dir.path().join("openssh_agent");
+        let _agent = UnixListener::bind(&agent).unwrap();
+        let stale = dir.path().join("old-agent");
+        drop(UnixListener::bind(&stale).unwrap());
+        assert!(git_ssh_socket(Some(stale.clone()), Path::new("/nonexistent"), unsafe { libc::geteuid() }).await.is_none());
+        let read = |key: &str| match key {
+            "XDG_RUNTIME_DIR" => Some(dir.path().as_os_str().to_owned()),
+            "SSH_AUTH_SOCK" => Some(stale.as_os_str().to_owned()),
+            "XDG_CACHE_HOME" => Some("/owner/cache".into()),
+            "DBUS_SESSION_BUS_ADDRESS" => Some("unix:path=/session/bus".into()),
+            "GH_CONFIG_DIR" => Some("/owner/gh".into()),
+            "GH_TOKEN" | "GIT_ASKPASS" | "GIT_SSH_COMMAND" | "GIT_CONFIG_GLOBAL" => {
+                Some("do-not-forward".into())
+            }
+            _ => None,
+        };
+        for network in [false, true] {
+            let mut cmd = Command::new("git");
+            cmd.env_clear()
+                .env("XDG_CONFIG_HOME", "/dev/config")
+                .env("XDG_RUNTIME_DIR", "/dev/runtime")
+                .env("GIT_TERMINAL_PROMPT", "0");
+            git_user_environment(&mut cmd, network, read).await;
+            let env: BTreeMap<_, _> = cmd.as_std().get_envs().collect();
+            assert!(!env.contains_key(OsStr::new("XDG_CONFIG_HOME")));
+            assert_eq!(env[OsStr::new("GIT_TERMINAL_PROMPT")], Some(OsStr::new("0")));
+            assert_eq!(
+                env.get(OsStr::new("SSH_AUTH_SOCK")).copied().flatten(),
+                network.then_some(agent.as_os_str())
+            );
+            let runtime = if network { dir.path() } else { Path::new("/dev/runtime") };
+            assert_eq!(env[OsStr::new("XDG_RUNTIME_DIR")], Some(runtime.as_os_str()));
+            for key in ["DBUS_SESSION_BUS_ADDRESS", "GH_CONFIG_DIR", "XDG_CACHE_HOME"] {
+                assert_eq!(env.contains_key(OsStr::new(key)), network);
+            }
+            for key in ["GH_TOKEN", "GIT_ASKPASS", "GIT_SSH_COMMAND", "GIT_CONFIG_GLOBAL"] {
+                assert!(!env.contains_key(OsStr::new(key)));
+            }
+        }
+
+        let preferred = dir.path().join("preferred-agent");
+        let _preferred = UnixListener::bind(&preferred).unwrap();
+        let uid = unsafe { libc::geteuid() };
+        assert_eq!(git_ssh_socket(Some(preferred.clone()), dir.path(), uid).await, Some(preferred));
+        assert_eq!(git_ssh_socket(Some(stale), dir.path(), uid.wrapping_add(1)).await, None);
+        let mut cmd = Command::new("git");
+        git_user_environment(&mut cmd, false, |key| {
+            (key == "XDG_CONFIG_HOME").then(|| "/owner/config".into())
+        }).await;
+        let config = cmd.as_std().get_envs().find(|(key, _)| *key == "XDG_CONFIG_HOME");
+        assert_eq!(config.and_then(|(_, value)| value), Some(OsStr::new("/owner/config")));
+    }
+
     /// A failing Git command's stderr, as the service runs Git (C locale, no prompts).
     fn refused_stderr(root: &Path, a: &[&str]) -> String {
         let out = std::process::Command::new("git")

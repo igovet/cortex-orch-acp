@@ -94,7 +94,7 @@ it("shows a worker's role and actual state without claiming it is unassigned", a
   const worker: Worker = { id: "w", taskId: "t", executionId: "e", role: "frontend-dev", status: "completed", lane: "execution", goal: "Implement UI", now: null, waitsFor: null, scope: [], route: null, attempt: null, elapsedMs: null, runningSince: null, context: null, usage: null, activity: [], result: null };
   s.workers = [worker];
   await mount(s, taskPath + "/workers/w");
-  expect(document.body.textContent).toContain("frontend-dev");
+  expect(document.body.textContent).toContain("Frontend dev");
   expect(document.body.textContent).not.toMatch(/not assigned/i);
 });
 

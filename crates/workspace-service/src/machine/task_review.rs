@@ -440,6 +440,14 @@ pub async fn accept(
     accept_inner(root, project, task, state, product, p, git, false).await
 }
 
+pub(super) fn finish_branch(value: &Value) -> Option<&str> {
+    value.as_str().filter(|branch| !branch.trim().is_empty())
+}
+
+pub(super) fn finish_sprint<'a>(product: &'a Value, id: &str) -> Option<&'a Value> {
+    product["sprints"].as_array()?.iter().find(|s| s["id"] == id)
+}
+
 /// Validate the separate owner consent that lets an Automatic sprint finish this
 /// exact result after acceptance.  This is deliberately narrower than ordinary
 /// Accept: it is only valid for the currently paused Automatic settlement hold,
@@ -452,7 +460,7 @@ fn automatic_finish_consent(product: &Value, task: &str, p: &Value) -> Result<Op
         return Ok(None);
     }
     let sprint_id = consent["sprintId"].as_str().filter(|s| !s.is_empty());
-    let target = consent["targetBranch"].as_str().filter(|s| !s.is_empty());
+    let target = finish_branch(&consent["targetBranch"]);
     let Some((sprint_id, target)) = sprint_id.zip(target) else {
         return Err(refuse(
             "invalid_request",
@@ -461,18 +469,14 @@ fn automatic_finish_consent(product: &Value, task: &str, p: &Value) -> Result<Op
     };
     let record = &product["tasks"][task];
     if record["sprintId"] != sprint_id
-        || (record["targetBranch"].is_string() && record["targetBranch"] != target)
+        || finish_branch(&record["targetBranch"]).is_some_and(|branch| branch != target)
     {
         return Err(refuse(
             "stale_result",
             "The Automatic target changed. Refresh the task before allowing it to finish.",
         ));
     }
-    let sprint = product["sprints"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|s| s["id"] == sprint_id)
+    let sprint = finish_sprint(product, sprint_id)
         .ok_or_else(|| refuse("stale_result", "The Automatic sprint no longer exists."))?;
     if !super::product::automatic_sprint(sprint)
         || !sprint["taskIds"]
@@ -480,7 +484,7 @@ fn automatic_finish_consent(product: &Value, task: &str, p: &Value) -> Result<Op
             .is_some_and(|ids| ids.iter().any(|id| id == task))
         || record["purged"] == true
         || !record["archive"].is_null()
-        || (sprint["targetBranch"].is_string() && sprint["targetBranch"] != target)
+        || finish_branch(&sprint["targetBranch"]).is_some_and(|branch| branch != target)
         || sprint["queueState"] != "paused"
         || !matches!(
             (
@@ -582,11 +586,9 @@ async fn accept_inner(
     let finish_consent = automatic_finish_consent(product, task, p)?;
     if let Some(consent) = finish_consent.as_ref() {
         let current_branch = git.out(&path, &["branch", "--show-current"]).await?;
-        let effective = match record["targetBranch"].as_str().filter(|s| !s.is_empty()) {
-            Some(branch) => branch.to_owned(),
-            None => git.default_branch(root).await?,
-        };
-        if current_branch.trim() != effective || consent["targetBranch"] != effective {
+        // Without a saved target, consent names the working branch, not the
+        // repository default (which may be a different branch).
+        if consent["targetBranch"] != current_branch.trim() {
             return Err(refuse(
                 "automatic_finish_unavailable",
                 "The project folder is no longer on the requested target branch. Refresh before approving finish.",

@@ -564,6 +564,7 @@ async fn engine_connection_preserves_complete_offline_replies_and_effects() {
                     .unwrap()["observations"][0]["reply"]
                     .clone();
             }
+            let started = std::time::SystemTime::now();
             let expected = &observation;
             let wire = f
                 .wire(
@@ -590,7 +591,21 @@ async fn engine_connection_preserves_complete_offline_replies_and_effects() {
                 "reply bytes: {}",
                 case["name"]
             );
-            assert_eq!(f.snapshot(), expected["files"], "files: {}", case["name"]);
+            let snapshot = f.snapshot();
+            let mut expected_files = expected["files"].clone();
+            if params["action"] == "recheck" && reply["ok"] == true {
+                // The legacy capture predates the native connection health timestamp.
+                let path = "config/cortex/connections.json";
+                let observed: Value = serde_json::from_str(snapshot[path]["content"].as_str().unwrap()).unwrap();
+                let mut registry: Value = serde_json::from_str(expected_files[path]["content"].as_str().unwrap()).unwrap();
+                let id = reply["result"]["connectionId"].as_str().unwrap();
+                let stamp = observed["connections"][id]["auth_observed_at_ms"].as_u64().unwrap();
+                let millis = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+                assert!((millis(started)..=millis(std::time::SystemTime::now())).contains(&u128::from(stamp)));
+                registry["connections"][id]["auth_observed_at_ms"] = json!(stamp);
+                expected_files[path]["content"] = json!(registry.to_string());
+            }
+            assert_eq!(snapshot, expected_files, "files: {}", case["name"]);
             assert_eq!(
                 f.lines("status-called"),
                 expected["statusCalls"],
@@ -623,10 +638,13 @@ async fn engine_connection_preserves_complete_offline_replies_and_effects() {
             )
             .unwrap();
             assert_eq!(reply, case["observations"][0]["reply"]);
-            assert_eq!(
-                fs::read(f.config().join("cortex/connections.json")).unwrap(),
-                bytes
-            );
+            let mut previous: Value = serde_json::from_slice(&bytes).unwrap();
+            let current: Value = serde_json::from_slice(&fs::read(f.config().join("cortex/connections.json")).unwrap()).unwrap();
+            let id = wire["result"]["result"]["connectionId"].as_str().unwrap();
+            let latest = current["connections"][id]["auth_observed_at_ms"].as_u64().unwrap();
+            assert!(latest >= previous["connections"][id]["auth_observed_at_ms"].as_u64().unwrap());
+            previous["connections"][id]["auth_observed_at_ms"] = json!(latest);
+            assert_eq!(current, previous);
             let expected_args = if case["requests"][0]["engine"] == "codex-acp" {
                 "login status"
             } else {

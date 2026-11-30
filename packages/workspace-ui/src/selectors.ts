@@ -63,13 +63,20 @@ export function ownerHold(view: ReviewHoldView): OwnerHold | null {
   return null;
 }
 
+/** Automatic finish can authorize only the named branch checked out in the project folder.
+ * A saved task or sprint target constrains it; a repository default does not. */
+export function automaticFinishBranch({ sprint, task, project }: TaskView): string | null {
+  const branch = task.checkout.branch;
+  if (!sprint || task.checkout.kind !== "main" || project.hasGit === false || !branch?.trim()) return null;
+  return [task.targetBranch, sprint.targetBranch].every(target => !target?.trim() || target === branch) ? branch : null;
+}
+
 /** One authorization applies to a displayed service result on its own local branch. */
 export function automaticFinishOffer(view: TaskView) {
-  const { sprint, task, target } = view;
+  const { sprint, task } = view, target = automaticFinishBranch(view);
   if (!sprint || sprint.queueState !== "paused" || !automaticAcceptanceHold(view) || automaticStaleResultHold(view) ||
       !task.result?.sourceVersion || staleResult(task) || task.acceptance?.automatic || task.conflict !== "none" ||
-      task.integration || task.checkout.kind !== "main" || !sameBranch(task, target) || view.project.hasGit === false ||
-      (sprint.targetBranch && sprint.targetBranch !== target) || task.reviewActions?.pending || !task.reviewActions?.accept) return null;
+      task.integration || !target || task.reviewActions?.pending || !task.reviewActions?.accept) return null;
   return { sprintId: sprint.id, targetBranch: target, sourceVersion: task.result.sourceVersion, digest: task.result.digest };
 }
 
@@ -366,6 +373,7 @@ function statusFact(task: Task, filesWait: TaskView["filesWait"], ctx: { target:
   // The runtime's own notice while the coordinator's engine has not opened: a retry, or giving up.
   if (task.warnings?.includes("engine_launch_failed")) return { text: humanStatus(task.issue, "The engine could not start"), tone: "st-bad", icon: "alert" };
   if (task.warnings?.includes("engine_launch_retrying")) return { text: humanStatus(task.issue, "Starting the engine again"), tone: "st-warn", icon: "hourglass" };
+  if (task.spend?.retryNotBefore != null) return { text: "Waiting to retry after an engine connection failure", tone: "st-warn", icon: "hourglass" };
   // A step queued behind another task's files waits for that task and starts on its own once they are released.
   if (filesWait && task.status === "working") return { text: filesWait.text, tone: "st-warn", icon: "hourglass" };
   if (task.observedPhase === "recovery" && task.process === "live") return { text: interruptedTurn(task.issue) ? "Turn interrupted; waiting for your message" : "Stopped; waiting for your message", tone: "st-warn", icon: "pause" };

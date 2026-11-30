@@ -77,7 +77,8 @@ fn record(v: &mut Value) -> Result<()> {
         "created_at",
         "updated_at",
     ];
-    if !shape(v, &required, &["max_concurrent_sessions"]) {
+    if !shape(v, &required, &["max_concurrent_sessions", "auth_observed_at_ms"])
+        || v.get("auth_observed_at_ms").is_some_and(|v| v.as_u64().is_none_or(|n| n > i64::MAX as u64)) {
         return Err(fail(
             "invalid_connection_record",
             "A connection record has an unexpected or missing field set.",

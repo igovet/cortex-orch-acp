@@ -281,7 +281,7 @@ impl CorePolicy {
                             .ok_or(CoreError::Refused("stale_worker_authority"))?,
                     )?;
                     let (_, revision) = domain::task_tx(db, &current.task)?;
-                    Ok((None, Some((revision, route_selection(db, &current.task)?))))
+                    Ok((None, Some(revision)))
                 })
                 .map_err(tool_error)?,
         )
@@ -290,16 +290,7 @@ impl CorePolicy {
         if let Some(receipt) = receipt {
             return Ok(receipt);
         }
-        let (revision, selection) = mediation.ok_or(Error::Refused(MEDIATION_FAILED))?;
-        let route = selection
-            .coordinator(
-                self.routes
-                    .as_deref()
-                    .ok_or(Error::Refused(MEDIATION_FAILED))?,
-                &self.logical,
-                None,
-            )
-            .map_err(|_| Error::Refused(MEDIATION_FAILED))?;
+        let revision = mediation.ok_or(Error::Refused(MEDIATION_FAILED))?;
         let source = forms
             .iter()
             .enumerate()
@@ -324,13 +315,20 @@ impl CorePolicy {
         if prompt.len() > 24 * 1024 {
             return Err(Error::Refused("worker_question_mediation_too_large"));
         }
+        let route = self.routes
+            .as_deref()
+            .ok_or(Error::Refused(MEDIATION_FAILED))?
+            .question_translation_route(&self.logical)
+            .map_err(|_| Error::Refused(MEDIATION_FAILED))?;
+        let launch = route.session_launch(&self.logical)
+            .map_err(|_| Error::Refused(MEDIATION_FAILED))?;
         let translated = crate::short_text_engine::result_answer(
-            route.launch,
-            &route.model,
+            launch,
+            route.model(),
             &route.parameters,
             MEDIATION_SYSTEM,
             &prompt,
-            route.deadline.min(Duration::from_secs(60)),
+            Duration::from_secs(30),
         )
         .await
         .map_err(|_| Error::Refused(MEDIATION_FAILED))?;

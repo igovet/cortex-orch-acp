@@ -184,12 +184,15 @@ pub(super) struct Chosen {
 /// The route for one short text on this machine and its hardened ACP launch
 /// ([`crate::native_routes::SelectedRoute::session_launch`]), run through
 /// [`crate::short_text_engine::complete`], or why there is none.
-fn choose(config: &crate::Config, root: &Path) -> std::result::Result<Chosen, &'static str> {
+fn choose(config: &crate::Config, root: &Path, purpose: &str) -> std::result::Result<Chosen, &'static str> {
     let environment = super::config_read::environment(config).map_err(|_| "no_settings")?;
     let directory = context::directory(root).map_err(|_| "no_project_store")?;
     let resolver = crate::native_routes::RouteResolver::load(root, &directory, environment)
         .map_err(|_| "no_routing")?;
-    let (route, selected) = resolver.short_text_route().ok_or("no_route")?;
+    let choices = resolver.auxiliary_overrides().map_err(|_| "invalid_auxiliary_models")?;
+    let choice = &choices[purpose];
+    let (route, selected) = resolver.short_text_route(choice)
+        .ok_or(if choice.is_null() { "no_route" } else { "configured_route_unavailable" })?;
     let launch = selected
         .session_launch(root)
         .map_err(|_| "engine_unavailable")?;
@@ -618,7 +621,7 @@ pub(super) fn start_sprint_title(
             root.to_owned(), project.to_owned(), state.to_owned(), config.clone(), sprint.to_owned(),
         );
         spawn(id.clone(), move || {
-            let chosen = choose(&config, &root);
+            let chosen = choose(&config, &root, "sprint_title");
             sprint_title_job(&state, &project, &sprint, &description, chosen, RUN_BUDGET)
         })?;
     }
@@ -958,6 +961,10 @@ pub(super) fn confirmed_push_body(text: &str) -> Result<String> {
     Ok(body)
 }
 
+fn commit_purpose(method: &str) -> &'static str {
+    if method == "squash" { "squash" } else { "commit" }
+}
+
 fn integration_job(
     state: &Path,
     method: &str,
@@ -968,19 +975,19 @@ fn integration_job(
         Ok(changes) if method == "pr" => json!({"state":"done","source":"template","reason":null,
             "text":integration_text(method, &changes),"route":null}),
         Ok(changes) if changes.files.is_empty() && changes.untracked.is_empty() => {
-            log(state, "short_text_fallback", json!({"purpose":"commit","outcome":"no_changes"}));
+            log(state, "short_text_fallback", json!({"purpose":commit_purpose(method),"outcome":"no_changes"}));
             json!({"state":"done","source":"fallback","reason":"no_changes","text":{},"route":null})
         }
         Ok(changes) => model_reply(
             state,
-            "commit",
+            commit_purpose(method),
             &commit_prompt(&changes),
             chosen,
             |answer| commit_message(answer).map(|message| json!({"message":message})),
             integration_text(method, &changes),
         ),
         Err(error) => {
-            let purpose = if method == "pr" { "pull_request" } else { "commit" };
+            let purpose = if method == "pr" { "pull_request" } else { commit_purpose(method) };
             log(state, "short_text_fallback",
                 json!({"purpose":purpose,"outcome":"changes_unreadable","code":error.code}));
             json!({"state":"done","source":"fallback","reason":"changes_unreadable",
@@ -1082,14 +1089,14 @@ async fn git_inputs<T>(read: impl std::future::Future<Output = Result<T>>) -> Re
         .map_err(|_| refuse("git_timeout", "Git did not answer in time."))?
 }
 
-fn choose_git(config: &crate::Config, root: &Path) -> std::result::Result<Chosen, &'static str> {
+fn choose_git(config: &crate::Config, root: &Path, purpose: &str) -> std::result::Result<Chosen, &'static str> {
     #[cfg(test)]
     {
-        let _ = config;
+        let _ = (config, purpose);
         tests::git_route(root).unwrap_or(Err("no_route"))
     }
     #[cfg(not(test))]
-    choose(config, root)
+    choose(config, root, purpose)
 }
 
 // ---------------------------------------------------------------- actions
@@ -1158,17 +1165,16 @@ pub(super) async fn run(
             );
             spawn(id.clone(), move || {
                 let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
-                let chosen = || choose_git(&config, &root);
                 if action == "draft_checkout_commit" {
                     let read = runtime.map_err(Refused::from).and_then(|rt| {
                         rt.block_on(git_inputs(changes(&path, "checkout_commit", "", &[], &mut git)))
                     });
-                    integration_job(&state, "commit", read, chosen)
+                    integration_job(&state, "commit", read, || choose_git(&config, &root, "commit"))
                 } else {
                     let read = runtime.map_err(Refused::from).and_then(|rt| {
                         rt.block_on(git_inputs(outgoing(&mut git, &path, &remote, &branch)))
                     });
-                    push_job(&state, read, chosen)
+                    push_job(&state, read, || choose_git(&config, &root, "push"))
                 }
             })?;
         }
@@ -1219,9 +1225,9 @@ pub(super) async fn run(
                 );
                 spawn(id.clone(), move || {
                     #[cfg(test)]
-                    let chosen = tests::held_route(&root).unwrap_or_else(|| choose(&config, &root));
+                    let chosen = tests::held_route(&root).unwrap_or_else(|| choose(&config, &root, "title"));
                     #[cfg(not(test))]
-                    let chosen = choose(&config, &root);
+                    let chosen = choose(&config, &root, "title");
                     let owner = || {
                         super::task_actions::require_consistent_records(
                             &root,
@@ -1296,7 +1302,7 @@ pub(super) async fn run(
                         log(&state, "short_text_saved_push", json!({"purpose":"pull_request"}));
                         return saved_pr(read.as_ref().ok(), body);
                     }
-                    integration_job(&state, &method, read, || choose_git(&config, &root))
+                    integration_job(&state, &method, read, || choose_git(&config, &root, commit_purpose(&method)))
                 })?;
             }
             Ok(json!({"jobId":id}))

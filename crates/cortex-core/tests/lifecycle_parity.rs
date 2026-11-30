@@ -764,6 +764,34 @@ fn replans_and_coordinator_returns_are_durable_and_user_bounded() {
         "replan"
     );
 }
+
+#[test]
+fn redundant_replan_after_confirmed_coordinator_continuation_is_refused() {
+    let (_p, s, _) = setup();
+    s.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'", [])?;
+        propose_replan_tx(db, "t", "runtime", "first", "replan_request", &json!({"reason":"change approach"}))?;
+        db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'", [])?;
+        event_tx(db, "t", "NATIVE_COORDINATOR_CONTINUED", json!({"state":"PLANNING"}))?;
+        let error = propose_replan_tx(db, "t", "runtime", "duplicate", "replan_request", &json!({"reason":"repeat"})).unwrap_err();
+        assert_eq!(error.code(), "replan_already_pending");
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn redundant_replan_after_recovery_returns_to_planning_is_refused() {
+    let (_p, s, _) = setup();
+    s.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'", [])?;
+        propose_replan_tx(db, "t", "runtime", "first", "replan_request", &json!({"reason":"change approach"}))?;
+        db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'", [])?;
+        event_tx(db, "t", "NATIVE_COORDINATOR_CONTINUED", json!({"state":"PLANNING"}))?;
+        let error = propose_replan_tx(db, "t", "runtime", "duplicate", "replan_request", &json!({"reason":"repeat"})).unwrap_err();
+        assert_eq!(error.code(), "replan_already_pending");
+        Ok(())
+    }).unwrap();
+}
 // Mirrors tests/test_runtime_task_machine.py::test_plan_atomic_and_idempotent,\n// additionally exercising stale task owner fencing through the writer executor.
 #[test]
 fn executor_commits_request_state_outbox_once_and_rejects_stale_owner() {

@@ -33,14 +33,22 @@ batchable reads with `read_batch_supported: true`.
 `command_status` (workers) and `task_get_context` and `list_route_options`
 (coordinator), and only those the calling channel is itself offered. Each
 catalogue advertises its own item enum (the consultant's lists no project, Git or
-command tool). The advertised item schema refuses any other tool name (`-32602`
+command tool). The same schema includes each member's exact argument contract,
+derived from the effective direct tool after role and stage narrowing. For
+example, discover `read_batch` by name and look under
+`inputSchema.properties.calls.items.allOf`: the `if` selects the tool and
+`then.properties.arguments` supplies its exact schema. In Codex code mode the
+generated cheat sheet points to these branches and includes a valid example.
+The advertised item schema refuses any other tool name (`-32602`
 `invalid_arguments` at `arguments.calls[i].tool`, reason `invalid_enum`), and the
 runtime refuses the whole batch before any member executes, as a tool error
 naming the exact location, when the request exceeds its byte or depth bound
 (`request_too_large`, `invalid_arguments` at `calls`), an id repeats
 (`calls[i].id`), a member is not offered to the channel (`tool_not_available` at
 `calls[i].tool`) or a member's arguments do not match that tool's own schema
-(`calls[i].arguments`). Each member uses the same guards, path rules, paging and size bounds as its
+(`tool`, `reason` and the precise field path, for example
+`calls[4].arguments.limit`). No member runs after this refusal, and invalid
+argument values are not echoed. Each member uses the same guards, path rules, paging and size bounds as its
 direct call. Independent reads may overlap. The returned items always follow
 the original request order. An inline `project_read` adds channel
 read coverage just like a direct read; `project_git` retains its snapshot under
@@ -93,6 +101,11 @@ response not an error, so a real report above the inline bound is read through
 (`isError: true` with the full envelope); successful siblings are
 still usable evidence, never proof of the failed item. Complete describes batch
 delivery, not complete document coverage or successful underlying command output.
+The Workspace activity row shows pages with a continuation and deferred results
+as more to read, not as failures. If other members failed or did not run, the
+expanded row names those members separately. Follow each member's continuation
+or retained-output reference in the tool response; the activity preview is not
+a continuation receipt.
 A deferred `project_read` adds no coverage and omits the coverage fields from
 the retained page, which also carries `coverage_recorded: false`. A batched read of a binary file
 (returned by identity only) records hash-bound coverage like a direct one. Fetching that page with `read_large_output` does not change
@@ -115,8 +128,8 @@ not replay or batch resumption.
 
 Read-only describes the requested operation: deferred items write retained
 output. The native runtime keeps no per-read delivery observation for reports,
-for a batch or a direct call, and emits no batch audit events. Display history
-keeps metadata/status rather than returned discovery/batch bodies.
+for a batch or a direct call, and emits no batch audit events. Display history summaries keep paging and status separate from the bounded,
+redacted Input and Output previews; they are not the full tool response.
 
 ## Examples and measurement
 
@@ -124,7 +137,7 @@ First recover the current schema, then submit only independent, already-known
 references. The names below are literal fixtures, not actual retained identities:
 
 ```json
-{"name":"read_report"}
+{"name":"read_batch"}
 ```
 
 ```json
@@ -189,6 +202,15 @@ started through `outside_command` can opt into this behavior with `allow_wait`.
 The original host permission applies to the foreground process. A failed exit,
 cancellation or lost outcome stays visible. An execution with an unknown
 outcome is never automatically run a second time to obtain a receipt. If a pause or restart ends the worker session, recovery retires its open or undelivered command wait. A replacement worker for the same node and revision receives the original command reference and recorded outcome in its recovery context.
+
+If a detached descendant keeps stdout or stderr open after the immutable receipt
+is settled, the receipt remains explicitly `output_complete:false`. The runtime
+retains a separate, bounded `late_output_id` diagnostic (at most 1 MiB); it is
+not part of the receipt and cannot establish completion or verification. While
+the producer is still draining, reading that ID returns `late_output_pending`.
+Once both pipes close, the diagnostic is hash-bound and can be read with
+`read_large_output`; a bounded diagnostic reports `late_output_truncated` and
+still never changes the original receipt.
 
 The no-paid native service probes cover completion of the foreground process
 and recovery after a service restart. They require the command backend on the

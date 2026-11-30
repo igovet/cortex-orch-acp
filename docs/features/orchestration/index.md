@@ -9,6 +9,8 @@ results. The runtime chooses what executes and whether the task can complete.
 See [verification status](../../project/verification.md) for retained test evidence
 and its automated evidence limits.
 
+For defect work the coordinator carries the observed failure and expected behavior into the assignment. Investigators trace the cause, implementers repair the responsible component, and independent reviewers check whether the original trigger can recur and whether neighboring valid behavior is preserved. A temporary mitigation is reported as such. An unsuccessful attempt supplies evidence for the next diagnosis.
+
 ## Adaptive orchestration
 
 A bounded informational answer uses Direct, including a comparison of known
@@ -233,6 +235,8 @@ mandatory verification and synthesis gates are unchanged. No storage-format or
 permission change is introduced. Implemented in `crates/cortex-core/src/lifecycle` and the `workspace-service` native host.
 
 ## Plan submission and coordinator polling
+
+When an owner answers a coordinator question, the service records the answer and the need to resume planning in one transaction. The service checks pending resumptions again after a restart. A question with several required answers becomes eligible once all of its answers are recorded.
 
 A coordinator turn that only reads, repeats a refused submission or goes silent is ended by the runtime's per-turn bounds and counts toward the three-turn no-progress limit; see [what bounds every wait](../failures-and-cancellation/index.md#what-bounds-every-wait).
 
@@ -1496,9 +1500,10 @@ is observed. A task waiting for another task's capacity remains pending with a
 bounded wait. Runtime-detected plan risk and an accepted senior escalation can insert a
 read-only consultant routed automatically by the runtime. The runtime builds that
 consultant's packet from the reports the escalation names and the escalated revision's
-reports; a plan that names the consultant is refused. Three accepted automatic replans since the latest user message or
-answer and the risk-specific review cycle budget bound the respective loops; exhausted limits require
-user input or a new plan, and any user message or completed question answer restores
+reports; a plan that names the consultant is refused. Three accepted automatic replans for one
+unresolved coordinator handoff since the latest user message or answer and the risk-specific
+review cycle budget bound the respective loops; a changed handoff is new evidence, while an
+exhausted limit requires user input. Any user message or completed question answer restores
 the replan budget. Worker-local answers emit `WORKER_USER_ANSWER_RECEIVED` in the
 answer transaction; a batch resets the budget only once all its answers are
 recorded. Runtime access decisions never count as user input.
@@ -1538,7 +1543,9 @@ Automatic sprint and waits for the owner's Apply or Reject in a Hybrid or Manual
 sprint; cancellation proposals are only shown. Drafts a pending revision changes
 do not start (`sprint_revision_pending`); Workspace shows them as **Waits for a sprint revision**
 with Start off, from the revision itself even when the order was read before it, and the owner's
-card shows each change as before and after with Apply and Reject. Started, finished or archived tasks
+card shows each change as before and after with Apply and Reject. If a confirmed
+draft version no longer matches an unapplied owner proposal, that proposal is
+inapplicable and releases its holds. Started, finished or archived tasks
 and the approved plan are never written. Details:
 [re-checking the sprint after an owner change](../../cortex-workspace/local-task-execution.md#re-checking-the-sprint-after-an-owner-change).
 

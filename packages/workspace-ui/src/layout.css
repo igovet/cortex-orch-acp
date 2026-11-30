@@ -42,8 +42,8 @@
     .l-bar:has(> .l-bar-start:empty) { grid-template-columns: minmax(0, 1fr) auto; }
   }
 
-  /* 4. Action: inside a bar every control has one height in every state, and nothing can grow it. */
-  :is(.l-toolbar, .l-bar) :is(.btn, .ib, .chip, .pick, .sel, .ptab, .tab, .scope-btn), .l-action { height: var(--ctl-h) !important; flex: none !important; white-space: nowrap !important; flex-wrap: nowrap !important; }
+  /* 4. Action: bars keep controls fixed unless a notification action explicitly allows a multiline label. */
+  :is(.l-toolbar, .l-bar) :is(.btn, .ib, .chip, .pick, .sel, .ptab, .tab, .scope-btn), .l-action { height: var(--action-height, var(--ctl-h)) !important; flex: none !important; white-space: var(--action-white-space, nowrap) !important; flex-wrap: nowrap !important; }
   :is(.l-toolbar, .l-bar) .ib, .ib.l-action { width: var(--ctl-h) !important; }
   :is(.l-toolbar, .l-bar) .seg { height: var(--ctl-h) !important; flex: none !important; white-space: nowrap !important; }
   :is(.l-toolbar, .l-bar) .seg > * { height: 100% !important; flex: none !important; white-space: nowrap !important; }

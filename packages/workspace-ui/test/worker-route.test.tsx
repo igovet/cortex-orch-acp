@@ -64,6 +64,11 @@ async function open(worker: string) {
   document.body.append(root);
   dispose = render(() => <Workspace port={createRealPort({ transport: machine().transport, actorId: "owner", registry: true })} />, root);
   await settled();
+  // The block under the worker's title (model, goal, usage) is folded until asked for.
+  for (let i = 0; i < 3; i++) {
+    const toggle = document.querySelector<HTMLButtonElement>(".livepane .ws-head-toggle");
+    if (toggle?.getAttribute("aria-expanded") === "false") { toggle.click(); await settled(); }
+  }
 }
 const text = (selector: string) => document.querySelector(selector)?.textContent ?? "";
 const card = (role: string) => [...document.querySelectorAll(".wcard")].find(c => c.textContent?.includes(role))?.textContent ?? "";
@@ -94,17 +99,17 @@ describe("a worker's own route", () => {
 
   it("shows each of two workers on different routes their own engine and model, and the coordinator's model only for the coordinator", async () => {
     await open("w1");
-    expect(text(".livepane .d-title")).toContain("backend-dev");
+    expect(text(".livepane .d-title")).toContain("Backend dev");
     expect(text(".livepane .d-grid")).toContain("Codex · Sol, Medium");
     expect(text(".livepane .d-grid")).not.toContain("Fable");
     expect(selectedWorker()).toContain("ModelCodex · Sol, Medium");
     expect(selectedWorker()).not.toContain("Fable");
     // The task's route is named as the coordinator's, never as the selected worker's model.
     expect(text(".inspector")).toContain("Coordinator modelFable 5.2, High");
-    expect(card("backend-dev")).toContain("Codex · Sol, Medium");
-    expect(card("code-reviewer")).toContain("Claude · Sonnet, High");
+    expect(card("Backend dev")).toContain("Codex · Sol, Medium");
+    expect(card("Code reviewer")).toContain("Claude · Sonnet, High");
     expect(card("Coordinator")).toContain("Fable 5.2, High");
-    for (const role of ["backend-dev", "code-reviewer", "docs-writer", "test-engineer"]) expect(card(role)).not.toContain("Fable");
+    for (const role of ["Backend dev", "Code reviewer", "Docs writer", "Test engineer"]) expect(card(role)).not.toContain("Fable");
     dispose?.(); document.body.innerHTML = "";
 
     await open("w2");

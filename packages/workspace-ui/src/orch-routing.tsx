@@ -16,19 +16,21 @@ function PinEditor(props: { role: string; label: string; c: Ctx; done: () => voi
   const r = () => props.c.rules(), pin = () => r().pins[props.role];
   const cat = () => ws.machine().config.catalogue;
   const on = (e: EngineKey) => r().engines[e].enabled;
+  const unavailable = () => "Enable a model under Engines and models first.";
   const first = () => ENGINE_KEYS.find(e => on(e).length) ?? "claude-agent-acp";
   const cur = (): RoutePin => pin() ?? { engine: first(), model: on(first())[0] ?? "", effort: null };
   const set = (p: RoutePin) => props.c.set(setPin(r(), props.role, p));
-  const efforts = () => cat()[cur().engine].models.find(m => m.id === cur().model)?.efforts ?? [];
+  const model = () => on(cur().engine).includes(cur().model) ? cur().model : "";
+  const efforts = () => cat()[cur().engine].models.find(m => m.id === model())?.efforts ?? [];
   const key = slug(props.role);
   return <div class="ws-pin">
     <div class="row ws-gap4">
-      <Pick id={`m-pin-e-${key}`} label={`${props.label} pin engine`} width="110px" value={cur().engine} disabled={props.c.off()} options={ENGINES.filter(e => on(e.id).length).map(e => ({ id: e.id, label: e.label }))} onPick={engine => set({ engine: engine as EngineKey, model: on(engine as EngineKey)[0], effort: null })} />
-      <Pick id={`m-pin-m-${key}`} label={`${props.label} pin model`} width="170px" value={cur().model} disabled={props.c.off()} options={on(cur().engine).map(id => ({ id, label: modelLabel(cat(), cur().engine, id), sub: id }))} onPick={model => set({ ...cur(), model, effort: null })} />
-      <Pick id={`m-pin-f-${key}`} label={`${props.label} pin effort`} width="130px" value={cur().effort ?? ""} disabled={props.c.off()} options={[{ id: "", label: "Engine default" }, ...efforts().map(e => ({ id: e, label: effortLabel(e) }))]} onPick={effort => set({ ...cur(), effort: effort || null })} />
+      <Pick id={`m-pin-e-${key}`} label={`${props.label} pin engine`} width="110px" value={on(cur().engine).length ? cur().engine : ""} empty="Choose an engine" disabled={props.c.off() ?? (ENGINE_KEYS.some(e => on(e).length) ? undefined : unavailable())} options={ENGINES.filter(e => on(e.id).length).map(e => ({ id: e.id, label: e.label }))} onPick={engine => set({ engine: engine as EngineKey, model: on(engine as EngineKey)[0], effort: null })} />
+      <Pick id={`m-pin-m-${key}`} label={`${props.label} pin model`} width="170px" value={model()} empty="Choose a model" disabled={props.c.off() ?? (on(cur().engine).length ? undefined : unavailable())} options={on(cur().engine).map(id => ({ id, label: modelLabel(cat(), cur().engine, id), sub: id }))} onPick={model => set({ ...cur(), model, effort: null })} />
+      <Pick id={`m-pin-f-${key}`} label={`${props.label} pin effort`} width="130px" value={model() ? cur().effort ?? "" : ""} disabled={props.c.off() ?? (model() ? undefined : "Choose an enabled model first.")} options={[{ id: "", label: "Engine default" }, ...efforts().map(e => ({ id: e, label: effortLabel(e) }))]} onPick={effort => set({ ...cur(), effort: effort || null })} />
       <span class="ws-push"></span>
       <Show when={pin()}><button class="btn btn-sm" aria-disabled={props.c.off() ? "true" : undefined} data-why={props.c.off()} onClick={() => { if (!props.c.off()) { props.c.set(setPin(r(), props.role, null)); props.done(); } }}>Remove pin</button></Show>
-      <button class="btn btn-line btn-sm" onClick={() => { if (!pin() && !props.c.off()) set(cur()); props.done(); }}>Done</button>
+      <button class="btn btn-line btn-sm" onClick={() => { if (!pin() && !props.c.off() && model()) set(cur()); props.done(); }}>Done</button>
     </div>
     <div class="cap st-warn">Strict. If this route is unavailable the work is refused, not moved.</div>
   </div>;
@@ -49,7 +51,7 @@ function Roles(props: { c: Ctx }) {
         <span class="trunc"><span class="w500">{name}</span><span class="sub trunc">{sub}</span></span>
         <span class="cap muted trunc">{kind ?? ""}</span>
         <span class="cap muted ws-wrap">{tier ?? ""}</span>
-        <span class="trunc"><Show when={!reserved} fallback={<span class="cap muted">Built in</span>}><span class={pin() ? "cap" : "cap muted"}>{pin() ? pinText(pin()!, modelLabel(ws.machine().config.catalogue, pin()!.engine, pin()!.model)) : "Automatic"}</span></Show>
+        <span class="trunc"><Show when={!reserved} fallback={<span class="cap muted">Built in</span>}><span class={pin() ? "cap" : "cap muted"}>{pin() ? props.c.rules().engines[pin()!.engine].enabled.includes(pin()!.model) ? pinText(pin()!, modelLabel(ws.machine().config.catalogue, pin()!.engine, pin()!.model)) : "Pinned model is disabled" : "Automatic"}</span></Show>
           <Err problems={props.c.problems()} path={`pin.${id}`} /></span>
         <Show when={!reserved} fallback={<span></span>}><button class="btn btn-line btn-sm" aria-label={`${pin() ? "Edit pin" : "Pin"}: ${name}`} aria-expanded={open() === id} aria-disabled={props.c.off() ? "true" : undefined} data-why={props.c.off()} onClick={() => { if (!props.c.off()) setOpen(open() === id ? null : id); }}>{pin() ? "Edit pin" : "Pin…"}</button></Show>
       </div>
@@ -126,10 +128,19 @@ function Quota(props: { c: Ctx }) {
             <div class="gr oqrow th"><span>Window</span><span>Applies to</span><span>Used now</span><span></span></div>
             <For each={rows()}>{(q, i) => {
               const mode = () => q.models === null ? "all" : q.models.length ? "exact" : "none", used = () => percent(e.id, q.window);
+              const enabled = () => r().engines[e.id].enabled;
+              const mapped = () => (q.models ?? []).filter(id => enabled().includes(id));
+              const hidden = () => (q.models?.length ?? 0) - mapped().length;
+              const setModels = (models: string[]) => edit(e.id, list => list.map((w, n) => n === i() ? { ...w, models } : w));
+              const choices = () => enabled().filter(id => !mapped().includes(id)).map(id => ({ id, label: modelLabel(m().config.catalogue, e.id, id), sub: id }));
               return <div class="gr oqrow">
                 <span><input class="inp mono" aria-label={`${e.label} window ${i() + 1}`} value={q.window} disabled={!!props.c.off()} onChange={ev => { const window = ev.currentTarget.value; edit(e.id, list => list.map((x, n) => n === i() ? { ...x, window } : x)); }} /><Err problems={props.c.problems()} path={`quota_windows.${e.id}[${i()}].window`} /></span>
                 <span class="ws-quota"><Seg label={`${q.window} applies to`} value={mode()} disabled={props.c.off()} options={[{ id: "all", label: "All models" }, { id: "exact", label: "Exact models" }, { id: "none", label: "No models" }] as const} onChange={x => edit(e.id, list => list.map((w, n) => n === i() ? { ...w, models: x === "all" ? null : x === "none" ? [] : (w.models?.length ? w.models : r().engines[e.id].enabled.slice(0, 1)) } : w))} />
-                  <Show when={mode() === "exact"}><Tags label={`${q.window} models`} mono items={q.models ?? []} disabled={props.c.off()} onChange={items => edit(e.id, list => list.map((w, n) => n === i() ? { ...w, models: items } : w))} /></Show></span>
+                  <Show when={mode() === "exact"}><div class="ws-tags"><For each={mapped()}>{id => {
+                    const label = () => modelLabel(m().config.catalogue, e.id, id);
+                    return <span class="chip ws-static">{label()}<Show when={!props.c.off()}><button class="ws-att-x" aria-label={`Remove ${label()} from ${q.window}`} onClick={() => setModels(q.models!.filter(x => x !== id))}><I n="x" s={12} /></button></Show></span>;
+                  }}</For></div><Show when={hidden()}><span class="cap muted">Also applies to disabled models if re-enabled.</span></Show>
+                    <Pick id={`m-quota-${e.id}-${i()}`} label={`${q.window} models`} value="" empty="Add an enabled model" options={choices()} disabled={props.c.off() ?? (choices().length ? undefined : "No other enabled models")} onPick={id => setModels([...q.models!, id])} /></Show></span>
                 <span class="u-used"><Show when={used() !== undefined}><span class="bar"><i style={{ width: `${used()}%` }}></i></span><span class="tnum">{used()}%</span></Show></span>
                 <button data-tooltip="" class="ib ws-ib" aria-label={`Remove window ${q.window}`} aria-disabled={props.c.off() ? "true" : undefined} data-why={props.c.off()} onClick={() => { if (!props.c.off()) edit(e.id, list => list.filter((_, n) => n !== i())); }}><I n="x" s={14} /></button>
               </div>;
@@ -187,9 +198,10 @@ function RoutingFiles() {
 function ModelPolicies(props: { c: Ctx }) {
   const ws = useWs();
   const cat = () => ws.machine().config.catalogue;
-  return <For each={ENGINES.filter(e => cat()[e.id].models.length > 0)}>{e => <div class="ws-pol-eng">
+  const models = (e: EngineKey) => cat()[e].models.filter(x => props.c.rules().engines[e].enabled.includes(x.id));
+  return <For each={ENGINES.filter(e => models(e.id).length > 0)} fallback={<div class="surface ws-empty">No enabled models with known details. Enable or refresh models under Engines and models.</div>}>{e => <div class="ws-pol-eng">
     <h3 class="set-sub">{e.label}</h3>
-    <For each={cat()[e.id].models}>{x => {
+    <For each={models(e.id)}>{x => {
       const key = `${e.id}:${x.id}`, tiers = () => props.c.rules().engines[e.id].tiers[x.id] ?? [];
       const errors = () => props.c.problems().some(p => p.path.startsWith(`models.${e.id}.policy.${x.id}.`) || p.path === `models.${e.id}.tiers.${x.id}`);
       return <div class="surface ws-pol" id={`set-policy-${slug(key)}`}>
@@ -235,7 +247,7 @@ export function Routing(props: { tab?: string }) {
     <Group id="set-files" title="Routing files"><RoutingFiles /></Group>
     <Group id="set-policy" title="Model policy" hint={[HELP.modelPolicy, "model policy"]}>
       <Rec>Most owners only need Engines and models; set these for models that work badly at low effort or that you call by a short name.</Rec>
-      <Show when={ENGINES.some(e => m().config.catalogue[e.id].models.length > 0)} fallback={<div class="surface ws-empty">No models known yet: refresh the model lists under Models.</div>}><ModelPolicies c={c} /></Show>
+      <ModelPolicies c={c} />
     </Group>
     <Group id="set-roles" title="Roles and pins" hint={[HELP.pins, "role pins"]}>
       <Rec>General and Explorer are routing identities. Plan and worker cards use competency-based display labels; pins still apply to the routing identity. Review, verification and consultation use runtime-assigned roles. A pin on an earlier role applies to nodes that retain that role.</Rec>
@@ -252,7 +264,8 @@ export function Routing(props: { tab?: string }) {
           const scope = () => {
             const models = r().engines[e.id].quota.find(q => q.window === w.window)?.models;
             if (!models) return `All ${e.label} models`;
-            return models.map(id => modelLabel(m().config.catalogue, e.id, id)).join(", ") || "No models";
+            const enabled = models.filter(id => r().engines[e.id].enabled.includes(id));
+            return enabled.map(id => modelLabel(m().config.catalogue, e.id, id)).join(", ") || "No enabled models";
           };
           const period = () => {
             if (w.windowMinutes === 10080 || w.window === "seven_day" || w.window.startsWith("seven_day_")) return "Weekly usage";

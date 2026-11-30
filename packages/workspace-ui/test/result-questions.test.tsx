@@ -27,12 +27,13 @@ async function mount(port?: ResultQaPort) {
 const field = () => [...document.querySelectorAll<HTMLTextAreaElement>('.dock textarea')].find(el => !el.closest("[hidden],[data-parked]"))!;
 const write = (value: string) => { field().value = value; field().dispatchEvent(new Event("input", { bubbles:true })); };
 const enter = () => field().dispatchEvent(new KeyboardEvent("keydown", { key:"Enter", bubbles:true, cancelable:true }));
-const button = (name: string) => [...document.querySelectorAll<HTMLButtonElement>("button")].find(b=> b.textContent?.trim()===name || b.getAttribute("aria-label")===name);
+const button = (name: string) => [...document.querySelectorAll<HTMLButtonElement>("button")].find(b=> !b.closest("[hidden],[data-parked]") && (b.textContent?.trim()===name || b.getAttribute("aria-label")===name));
+const enableQuestions = async () => { button("Ask about result…")!.click(); await settle(); };
 it("routes Enter to the exact saved result and restores both sides of the exchange on remount", async () => {
   const rows: SideChatEntry[] = [];
   const ask = vi.fn<ResultQaPort["ask"]>(async ({question}) => { const e=entry(question);rows.push(e);return {ok:true,entry:e}; });
   const port = { ask,history:async()=>rows,poll:async()=>null };
-  const {p}=await mount(port);write("What changed?");enter();enter();await settle();
+  const {p}=await mount(port);await enableQuestions();write("What changed?");enter();enter();await settle();
   expect(ask).toHaveBeenCalledTimes(1);
   expect(ask.mock.calls[0][0]).toMatchObject({taskId:"t",sourceVersion:"17",digest:"digest",question:"What changed?"});
   expect(p.commands).toHaveLength(0);expect(field().value).toBe("");
@@ -48,7 +49,7 @@ it("offers a bound one-click rework only when the owner clicks the suggestion",a
 });
 it("preserves a new version's draft when an old acknowledgement arrives",async()=>{
  let release!:(r:{ok:true;entry:SideChatEntry})=>void;
- const {p,state}=await mount({history:async()=>[],ask:()=>new Promise(r=>{release=r}),poll:async()=>null});
+ const {p,state}=await mount({history:async()=>[],ask:()=>new Promise(r=>{release=r}),poll:async()=>null}); await enableQuestions();
  write("Question one");enter();await settle();
  const next={...state.tasks[0],workspaceDigest:"new",result:{...state.tasks[0].result!,version:2,sourceVersion:"21",digest:"new"}};
  p.emit(projection("2",{...state,tasks:[next]}));await settle();expect(field().value).toBe("");
@@ -69,9 +70,10 @@ it("an in-flight question belongs to its original task through navigation and a 
     window.dispatchEvent(new PopStateEvent("popstate"));
     await settle();
   };
-  write("Original task question"); enter(); await go("other");
+  await enableQuestions(); write("Original task question"); enter(); await settle();
+  expect(ask).toHaveBeenCalledTimes(1); await go("other");
   expect(field().value).toBe("");
-  write("Keep the other draft"); await go("t"); enter(); await settle();
+  write("Keep the other draft"); await go("t"); await enableQuestions(); enter(); await settle();
   expect(ask).toHaveBeenCalledTimes(1);
   await go("other"); finish(); await settle();
   expect(field().value).toBe("Keep the other draft");
@@ -80,11 +82,11 @@ it("an in-flight question belongs to its original task through navigation and a 
 });
 it("keeps an unanswered draft and retries with the identical request identity",async()=>{
  const ask=vi.fn<ResultQaPort["ask"]>(async()=>({ok:false,code:"offline",message:"No confirmation"}));
- const {p}=await mount({ask,history:async()=>[],poll:async()=>null});write("Why?");enter();await settle();expect(field().value).toBe("Why?");
+ const {p}=await mount({ask,history:async()=>[],poll:async()=>null});await enableQuestions();write("Why?");enter();await settle();expect(field().value).toBe("Why?");
  enter();await settle();expect(ask).toHaveBeenCalledTimes(2);expect(ask.mock.calls[0]).toEqual(ask.mock.calls[1]);expect(p.commands).toHaveLength(0);
 });
 it("a machine without Q&A cannot silently request changes",async()=>{
- const {p}=await mount();write("Change the button");enter();await settle();expect(p.commands).toHaveLength(0);expect(field().value).toBe("Change the button");
+ const {p}=await mount();await enableQuestions();write("Change the button");enter();await settle();expect(p.commands).toHaveLength(0);expect(field().value).toBe("Change the button");
  button("Request changes…")!.click();await settle();expect(document.querySelector<HTMLTextAreaElement>('dialog[open] textarea')!.value).toBe("Change the button");
 });
 it("never interprets a possible edit as permission to act",()=>{

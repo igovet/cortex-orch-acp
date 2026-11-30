@@ -1,4 +1,4 @@
-import { createMemo, createSignal, For, onMount, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, on, onMount, Show } from "solid-js";
 import { ACCESS_MODES, CONNECTION_ENGINE, configIssues, coordinatorAllowed, coordinatorEfforts, coordinatorResolution, denyTokens, effortLabel, engineLabel, ENGINE_KEYS, LANGUAGES, modelLabel, resolveEffort, routeIdOf, TIERS, type CommandReceipt, type EngineKey } from "@cortex/workspace-domain";
 import { workspaceCopy } from "./copy";
 import { CATEGORY_LABELS } from "./orch-coordinator";
@@ -23,8 +23,62 @@ function Preset() {
     kind: "prompt", title: "Reset to the default preset?", label: "Type reset to confirm", action: "Reset", hint: `Replaces routing.json and defaults.json: all routing rules, the coordinator, the language and the machine ceiling. Each replaced file is kept beside it as <name>.json.cortex-backup-<time>. Project routing and the environment override are not changed.${simulated()}`,
     go: text => text.trim().toLowerCase() === "reset" ? ws.run({ type: "reset_preset", machineId: m().id, confirmed: true }).then(take("Routing and defaults now match the default preset. The replaced files are kept as backups.")) : false,
   });
+  const review = () => m().config.presetReview, entries = () => review()?.entries ?? [];
+  const problem = () => review()?.problem || ((review()?.total ?? 0) > entries().length || entries().some(e => e.truncated)
+    ? "The machine did not return the complete preset differences. Nothing was changed." : "");
+  const basis = () => {
+    const r = review();
+    if (!r?.shippedRevision || !r.revisions?.routing || !r.revisions.user_defaults || problem()) return null;
+    return { machineId: m().id, shippedRevision: r.shippedRevision, revisions: { routing: r.revisions.routing, user_defaults: r.revisions.user_defaults } };
+  };
+  const keyOf = (value: ReturnType<typeof basis>) => value ? JSON.stringify(value) : null;
+  const basisKey = createMemo(() => keyOf(basis()));
+  const [shown, setShown] = createSignal<NonNullable<ReturnType<typeof basis>> | null>(null);
+  const [picked, setPicked] = createSignal<string[]>([]);
+  const reviewing = () => shown() !== null && keyOf(shown()) === basisKey();
+  const closeReview = () => { setShown(null); setPicked([]); };
+  createEffect(on(basisKey, closeReview, { defer: true }));
+  const openReview = () => { setPicked([]); setShown(basis()); };
+  const toggle = (id: string) => setPicked(p => p.includes(id) ? p.filter(x => x !== id) : [...p, id]);
+  const takeSelected = () => {
+    const r = shown(), ids = picked();
+    if (off() || !reviewing() || !r || !ids.length) return;
+    ws.run({ type: "apply_preset_differences", ...r, ids }).then(take(`Took ${ids.length} ${ids.length === 1 ? "difference" : "differences"} from the default preset. The replaced files are kept as backups.`)).then(ok => { if (ok && shown() === r) setPicked([]); });
+  };
+  const dismissRest = () => {
+    const r = shown();
+    if (off() || !reviewing() || !r) return;
+    ws.run({ type: "dismiss_preset_review", ...r }).then(take("The remaining differences are dismissed. Your settings were not changed.")).then(ok => { if (ok && shown() === r) closeReview(); });
+  };
   return <section class="set-grp" aria-labelledby="set-preset-h">
     <SetH title={<span id="set-preset-h">Default preset</span>}><Hint text={HELP.defaultPreset} label="default preset" /></SetH>
+    <Show when={problem()}>{message => <div class="note-box" role="status">{message()}</div>}</Show>
+    <Show when={basis() && review()?.state === "review"}>
+      <div class="note-box" role="status" id="preset-review-banner"><I n="alert" s={14} /><span>The default preset changed with this update. {review()!.total} {review()!.total === 1 ? "setting differs" : "settings differ"} from yours. Nothing was changed.</span><span class="ws-push"></span><button class="btn btn-line btn-sm" onClick={openReview}>Review changes</button></div>
+    </Show>
+    <Show when={basis() && ["comparison", "reviewed"].includes(review()?.state ?? "") && !reviewing()}>
+      <div class="surface"><Srow t="Differences from the default preset" d={`${review()!.total} ${review()!.total === 1 ? "setting differs" : "settings differ"} from the preset shipped with this version.${review()?.state === "reviewed" ? " You dismissed the comparison; you can still take differences." : ""}`}><button class="btn btn-line btn-sm" onClick={openReview}>Review changes</button></Srow></div>
+    </Show>
+    <Show when={!problem() && reviewing() && entries().length > 0}>
+      <div class="surface preset-diff" role="group" aria-label="Differences from the default preset">
+        <p class="d ws-pad">Pick the differences to take. Each taken setting replaces yours; the replaced file is kept as a private backup. Settings only you have are never listed.</p>
+        <For each={entries()}>{e => <label class="preset-diff-row">
+          <input type="checkbox" checked={picked().includes(e.id)} disabled={!!off()} aria-label={`Take ${e.path} from ${e.file}`} onChange={() => toggle(e.id)} />
+          <span class="preset-diff-body">
+            <span class="t">{e.path}<span class="faint"> · {e.file}</span></span>
+            <span class="d">Yours: <code class="mono">{e.kind === "added" ? "not set" : e.yours}</code></span>
+            <span class="d">Default preset: <code class="mono">{e.shipped}</code></span>
+          </span>
+        </label>}</For>
+        <div class="preset-diff-actions">
+          <button class="btn btn-line btn-sm" onClick={() => setPicked(entries().map(e => e.id))}>Select all</button>
+          <button class="btn btn-line btn-sm" onClick={() => setPicked([])}>Clear</button>
+          <span class="ws-push"></span>
+          <button class="btn btn-line btn-sm" aria-disabled={off() ? "true" : undefined} data-why={off()} {...ws.needs("dismiss_preset_review")} onClick={dismissRest}>Dismiss the rest</button>
+          <button class="btn btn-sm" aria-disabled={picked().length && !off() ? undefined : "true"} data-why={off() ?? (picked().length ? undefined : "Pick at least one difference")} {...ws.needs("apply_preset_differences")} onClick={takeSelected}>Take selected</button>
+        </div>
+      </div>
+    </Show>
     <div class="surface">
       <Srow t="Apply preset" d={f().missing.length ? `Creates only the files that are missing: ${f().missing.join(", ")}. It never replaces one.` : "Creates only the files that are missing. It never replaces one."}>
         <button class="btn btn-line btn-sm" aria-disabled={f().missing.length && !off() ? undefined : "true"} data-why={off() ?? (f().missing.length ? undefined : "Every file exists, so there is nothing to create")} {...ws.needs("apply_preset")} onClick={apply}>Apply preset</button>

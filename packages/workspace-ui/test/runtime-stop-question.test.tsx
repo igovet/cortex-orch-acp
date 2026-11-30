@@ -63,7 +63,7 @@ it("shows each answer's consequence and the recommendation, and opens the review
   expect(location.pathname).toBe(`/m/${LOCAL_MACHINE_ID}/t/t2`);
 });
 
-it.each([["en", "ru-RU", "Recommended", ""], ["ru", "en-US", "Рекомендую", "fullstack-dev"], [undefined, "ru-RU", "Recommended", ""]])(
+it.each([["en", "ru-RU", "Recommended", ""], ["ru", "en-US", "Recommended", "fullstack-dev"], [undefined, "ru-RU", "Recommended", ""]])(
   "marks but does not select the recommendation for language %s in a %s browser",
   async (language, locale, badge, askedBy) => {
     vi.spyOn(navigator, "language", "get").mockReturnValue(locale);

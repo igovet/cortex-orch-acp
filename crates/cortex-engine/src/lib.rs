@@ -40,6 +40,8 @@ pub enum Error {
     Io,
     #[error("engine_rpc_error:{0}")]
     Rpc(i64),
+    #[error("engine_authentication_required")]
+    PromptAuthenticationRequired { before_work: bool },
     #[error("engine_rpc_error:{code}")]
     ProviderLimit { code: i64, limit: ProviderLimit, before_work: bool },
 }

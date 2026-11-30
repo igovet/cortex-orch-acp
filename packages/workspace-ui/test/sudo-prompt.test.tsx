@@ -71,6 +71,18 @@ describe("sudo password prompt", () => {
     expect(JSON.stringify({ ...sessionStorage })).not.toContain(SECRET);
   });
 
+  it("keeps the password field and its focus while polling the same prompt", async () => {
+    const s = machine();
+    await desktop(s);
+    const input = field()!;
+    input.value = SECRET;
+    input.focus();
+    await new Promise(resolve => setTimeout(resolve, 2_100));
+    expect(field()).toBe(input);
+    expect(field()!.value).toBe(SECRET);
+    expect(document.activeElement).toBe(input);
+  });
+
   it("on the desktop: Cancel sends a cancel and no password", async () => {
     const s = machine();
     await desktop(s);

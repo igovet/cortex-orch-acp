@@ -17,10 +17,17 @@ const ws = { route: () => null, needs: () => ({}), gate: () => undefined, can: (
   ok: () => undefined, run: async () => ({ ok: true }), store: { receipt: () => null, sends: { returned: () => null, shown: () => [] } } } as unknown as Ws;
 const mount = (view: () => any) => { const root = document.createElement("div"); document.body.append(root); dispose = render(() => <WsContext.Provider value={ws}>{view()}</WsContext.Provider>, root); };
 const toggle = () => document.querySelector<HTMLButtonElement>(".ws-goal-toggle")!;
+const head = () => document.querySelector<HTMLButtonElement>(".ws-head-toggle")!;
 
 it("keeps a worker's expanded goal open when a background refresh replaces its record, and folds it for another worker", async () => {
   const [w, setW] = createSignal(worker());
   mount(() => <Head w={w()} now={0} />);
+  // The block under the title is folded by default.
+  expect(head().getAttribute("aria-expanded")).toBe("false");
+  expect(document.querySelector(".d-goal")).toBeNull();
+  head().click();
+  await flush();
+  expect(head().textContent).toBe("Hide details");
   expect(toggle().getAttribute("aria-expanded")).toBe("false");
   toggle().click();
   await flush();
@@ -30,6 +37,9 @@ it("keeps a worker's expanded goal open when a background refresh replaces its r
   expect(toggle().getAttribute("aria-expanded")).toBe("true");
   expect(document.querySelector(".d-goal")?.className).toContain("ws-goal-open");
   setW(worker({ id: "w2" }));
+  await flush();
+  expect(head().getAttribute("aria-expanded")).toBe("false");
+  head().click();
   await flush();
   expect(toggle().getAttribute("aria-expanded")).toBe("false");
 });

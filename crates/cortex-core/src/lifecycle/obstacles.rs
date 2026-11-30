@@ -1014,6 +1014,18 @@ pub fn owner_access_detail(service: &str, detail: &str, ru: bool) -> String {
     detail.to_owned()
 }
 
+/// The English form of a stored missing-access reason: a detail the runtime wrote in Russian
+/// (`access_detail(.., true)`) is rendered back to English, anything else (retained quotes) is kept.
+pub fn owner_access_detail_en(service: &str, detail: &str) -> String {
+    let russian = access_detail(service, true);
+    match detail.strip_prefix(&russian) {
+        Some(suffix) if suffix.is_empty() || suffix.starts_with(": ") => {
+            format!("{}{suffix}", access_detail(service, false))
+        }
+        _ => detail.to_owned(),
+    }
+}
+
 /// Record (or reuse) the obstacle a classification calls for. Returns its id, or
 /// `None` for `technical`. One open owner action per task and service; one open
 /// external wait per task and host; one open owner decision per node.

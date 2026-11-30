@@ -415,12 +415,13 @@ The stamp must reproduce byte-identically in the real checkout.
 
 ## In-app desktop package qualification
 
-On a machine that offers release verification, choose **Workspace Dev package**
-or **Workspace release package** under **Release verification** when creating
-work. The designation is explicit. The supported profile is the Cortex
-Workspace desktop Debian package configuration (`cortex_desktop_deb_v1`).
-Ordinary work keeps its normal completion rules. The designation is retained
-from the owner’s draft at Start.
+The task-creation form no longer asks the owner to choose a **Release
+verification** level. During planning the coordinator records the first Dev or
+release designation when the work requires desktop package qualification. It
+asks the owner only if the level is unclear. Ordinary tasks carry no
+designation. Existing designations are not changed by the coordinator. The
+supported profile is the Cortex Workspace desktop Debian package configuration
+(`cortex_desktop_deb_v1`); designated tasks show a **Release verification** card.
 
 When the designated execution reaches reconciliation, the local owner invokes
 `releaseQualification.run` for that execution, with its current source digest
@@ -559,14 +560,16 @@ rendered Desktop evidence.
 
 ## Paid live verification on request
 
-Default verification is no-paid. Run a paid live check only on an explicit
-owner request for the current work naming the mode (`cli` or `desktop`) and
-the surface. Record an approval reference naming that request. Otherwise,
-report each applicable live check as not run with the blocker "paid live check
-not requested by the owner". Authorization is not transferable between
-surfaces or modes. Use only the owner-selected engine/model route supported
-by current settings and observed host/catalog capabilities; do not substitute
-or automatically escalate. Heavy models remain prohibited in routine live
+Default automated verification is no-paid. The standing exception is one short
+light-model standalone Workspace Dev desktop scenario per Cortex code-changing
+task (see [the desktop procedure](#standalone-cortex-workspace-desktop)).
+For all other paid live checks, require an explicit owner request for the current
+work naming the mode (`cli` or `desktop`) and surface. Record an approval
+reference naming that request. Otherwise, report each applicable live check as
+not run with the blocker "paid live check not requested by the owner".
+Authorization is not transferable between surfaces or modes. Use only the
+owner-selected engine/model route supported by current settings and observed
+host/catalog capabilities; do not substitute or automatically escalate. Heavy models remain prohibited in routine live
 qualification. Use existing production native accounts, check native login
 status without printing credentials, and do not copy credentials, create test
 accounts or log in.
@@ -649,26 +652,42 @@ must be handed to the Desktop QA owner after final stamping.
 
 ### Standalone Cortex Workspace desktop
 
-This is the explicit-owner-approved `desktop` route for the 1.0.6 app. It runs
-the **Dev channel** package in the owner's real environment, as the owner: real
-HOME, session bus and keyring, the existing native Codex/Claude logins and the
-existing GitHub CLI login. There is no nested sandbox lab, no RootlessKit or
-namespace prerequisite and no owner preparation. Never install, modify or
-restart the release package or service, never touch production `~/.paseo`, and
-never use or change the owner's projects, settings, registrations or stores.
-Use a separate disposable Git project.
+After every task that changes Cortex code, build one fresh Dev desktop archive,
+qualify that exact archive, install it on the owner's computer without requiring
+a typed sudo password, and leave the Dev package installed for inspection. The standing
+owner approval `owner-answer-2026-11-29-dev-deb` covers exactly one short paid
+standalone Workspace Dev `desktop` scenario on the owner-selected light-tier
+model per code-changing task. It does not cover Paseo, additional scenarios or
+any release-channel installation.
 
-From the checkout, run via the host outside-command route:
+Smoke and drive run the extracted **Dev channel** package as the owner: real
+HOME, session bus and keyring, the existing native Codex/Claude logins and the
+existing GitHub CLI login. Use private Dev XDG roots, private authenticated Xvfb
+and a disposable Git project. There is no nested sandbox lab. Never install,
+modify or restart the release package or service, touch production `~/.paseo`,
+or use or change the owner's projects, settings, registrations or stores during
+qualification.
+
+Run from the checkout. Use the host outside-command route for qualification and
+an authorized full-host route for installation. Stamp first if the payload
+changed. Set `archive` to the absolute path printed by the builder and reuse it
+throughout; set `SMOKE_DIR` to the evidence directory printed by the successful
+smoke of that archive. The installed-package gate remains required before
+placing the archive on the owner's host. An explicitly authorized Dev clean-only check can omit upgrade testing; this does not waive the clean installed checks or replace the smoke, paid desktop scenario or separate host installation.
 
 ```bash
 bash scripts/qualify-dev-deb.sh probe
-bash scripts/qualify-dev-deb.sh smoke
-bash scripts/qualify-dev-deb.sh smoke --archive newest
-bash scripts/qualify-dev-deb.sh smoke --archive /absolute/path/to/cortex-workspace-dev_...deb
-bash scripts/qualify-dev-deb.sh drive --archive newest --smoke-evidence .workspace-build/dev-evidence.XXXXXXXX -- /absolute/path/to/foreground-scenario-driver
-bash scripts/qualify-dev-deb.sh install --archive newest
-bash scripts/qualify-dev-deb.sh cleanup build-XXXXXXXX
+(umask 022; bash scripts/build-dev-deb.sh)
+bash scripts/qualify-dev-deb.sh smoke --xvfb --archive "$archive"
+# After the installed desktop real-input gate passes for this archive:
+env -u SUDO_ASKPASS bash scripts/qualify-dev-deb.sh install --archive "$archive"
+bash scripts/qualify-dev-deb.sh drive --archive "$archive" --smoke-evidence "$SMOKE_DIR" -- /absolute/path/to/foreground-scenario-driver
 ```
+
+See the [installed desktop real-input gate](#installed-desktop-real-input-gate)
+for the separate disposable installation check. Retain the archive SHA-256,
+installation evidence, the smoke and drive evidence directories, and the paid
+approval reference with the qualification result.
 
 - `probe` prints host facts and never fails on a gap: tools, display and
   session variables, exit codes of `gh auth status`, `codex login status`,
@@ -677,8 +696,8 @@ bash scripts/qualify-dev-deb.sh cleanup build-XXXXXXXX
   same kind of facts for every task at start (see the
   [environment section of the capsule](../features/recovery-capsules/index.md#native-retained-state-capsule-current-rust-runtime)),
   so plans start from them instead of discovering them hours later.
-- `smoke` and `drive` use the exact archive: a fresh build without `--archive`,
-  the newest local Dev archive with `--archive newest`, or a given path. Reuse an
+- `smoke` and `drive` use the exact archive: both accept a given path or
+  `--archive newest`; only `smoke` can build without `--archive`. Reuse an
   archive instead of rebuilding: every build is retained (the newest two per
   channel; see [build hygiene](packaging.md#build-output-hygiene)). The launcher
   checks that the package is `cortex-workspace-dev` and that its SHA-256 matches
@@ -693,10 +712,11 @@ bash scripts/qualify-dev-deb.sh cleanup build-XXXXXXXX
   an installed unit, and `CORTEX_ROUTING` is unset. `GH_CONFIG_DIR` and
   `DBUS_SESSION_BUS_ADDRESS` point at the owner's real gh configuration and
   session bus, so logins and the keyring stay visible without copying anything.
-- The display is a private Xvfb by default (authenticated with an X cookie when
-  `xauth` exists), or the owner's display with `--real-display`. The service, Xvfb
-  and desktop each run in their own process group, which teardown stops; the
-  per-run scratch directory is removed and the archive and evidence are retained.
+- Required smoke and drive both use private authenticated Xvfb. An ad hoc smoke
+  may use the owner's display with `--real-display`, but cannot qualify drive.
+  The service, Xvfb and desktop each run in their own process group, which
+  teardown stops; the per-run scratch directory is removed and the archive and
+  evidence are retained.
 - `smoke` writes private smoke settings (Codex `gpt-6-luna` as the only enabled
   route and a matching portable coordinator default with `high` effort), waits for
   the real adapter's observed catalog and reads back the route, effort and
@@ -716,20 +736,32 @@ bash scripts/qualify-dev-deb.sh cleanup build-XXXXXXXX
   answer path. Count all authorizations and replies for the task: a duplicate,
   owner question, pending reply or a nonterminal answer fails the cell. Require
   the [exact-arguments digest](../features/mcp-marketplace/index.md#verification),
-  matching call and answer channel, and durable `COMPLETED` state. Never answer
+  matching call and answer channel, and durable `COMPLETED` state. The direct-answer observer rejects a missing or different answer actor: the persisted `ANSWER_SUBMITTED` payload actor must match the exact settled coordinator channel. Never answer
   a question or launch a second task to make a failing cell pass.
   `--capture-opener` puts an `xdg-open` recorder first on the desktop's
   PATH: it records one SHA-256 per HTTPS argument in `opener.sha256` (compare them
   with an independent GitHub URL readback) and proves handoff, not navigation; an
   opener that bypasses PATH is not captured. Without it, external openers may open
   in the owner's browser.
-- `install` installs the exact Dev archive with `sudo apt-get install` when a
-  scenario needs installed-package behavior (desktop entry, the Dev user unit). It
-  refuses any package other than `cortex-workspace-dev`. With `SUDO_ASKPASS` set
-  (the owner password prompt) it uses `sudo -A`; otherwise `sudo -n`. Package
-  installation never touches Dev or release user data.
-- `cleanup` removes explicitly named local Dev build pairs; `cortex-xtask
-  clean-builds` keeps the newest per channel.
+- `install` validates and snapshots the exact `cortex-workspace-dev` archive.
+  It first tries the machine's root-owned `/usr/local/sbin/cortex-install-local-deb`
+  with `sudo -n`. Where that route is unavailable or only supports Release,
+  the launcher uses `sudo -n apt-get install -y --no-install-recommends` on the
+  verified snapshot. Both routes require existing host authorization. A generic
+  `sudo -n true` probe cannot establish permission for either one. Routine
+  qualification keeps both routes noninteractive even inside a Workspace command
+  with `SUDO_ASKPASS`. For a separately requested interactive installation the
+  launcher accepts `install --askpass --archive PATH`. On a machine provisioned
+  for signed Dev archives, sign the exact gated archive with the existing
+  `scripts/cortex-xtask.sh update-sign "$archive"` command before installing
+  it. Keep the resulting checksum and signature beside the archive. If host
+  access or noninteractive authorization is unavailable, retain the failed or
+  unrun installation and its reason; an extraction is not an installation.
+  The host installation is for owner inspection; smoke and drive never launch
+  the installed service or use its data.
+- `bash scripts/qualify-dev-deb.sh cleanup build-XXXXXXXX` removes explicitly named
+  local Dev build pairs; `cortex-xtask clean-builds` keeps the newest per channel.
+  Neither should be used to uninstall the Dev package.
 
 **Environment problems are facts, not stops.** A missing display, tool or login
 does not end the run: the launcher records it as an unobserved step, continues
@@ -963,11 +995,13 @@ archive, sequentially, never on the owner's session:
 
 ```sh
 scripts/cortex-xtask.sh installed-gate --archive /absolute/path/to/candidate.deb --prior-archive /absolute/path/to/previous-owner.deb --evidence .workspace-build/installed-new
+# Dev only, when the owner explicitly directs skipping upgrade testing:
+scripts/cortex-xtask.sh installed-gate --archive /absolute/path/to/candidate.deb --upgrade skip --evidence .workspace-build/installed-dev-clean
 # For a release-channel archive and the exact previous release archive:
 scripts/cortex-xtask.sh installed-gate --channel release --archive /absolute/path/to/candidate-release.deb --prior-archive /absolute/path/to/previous-release.deb --evidence .workspace-build/installed-release-new
 ```
 
-The gate options are `--channel dev|release` (default `dev`), `--display both|x11|wayland` (default `both`), `--close-cycles N` (1-10), `--native-engine FILE` and `--evidence DIR` (required, with `--archive` and `--prior-archive`); it runs through Docker only, and `scripts/cortex-xtask.sh check-real-input`, `check-install`, `check-systemd` and `check-bundled-engines` are its individually runnable container-side stages. The gate container has no `python3`, and the gate fails if one is present (after the image and after the install) unless the archive's `Depends` names `python3`; the evidence records `python_required_by_archive_depends`. The shipped archive depends on no Python. The same container build emits `native-fake-engine` beside the archive. The
+The gate options are `--channel dev|release` (default `dev`), `--display both|x11|wayland` (default `both`), `--close-cycles N` (1-10), `--native-engine FILE` and `--evidence DIR` (required, with `--archive` and either the exact `--prior-archive` or the expressly authorized Dev-only `--upgrade skip`); it runs through Docker only, and `scripts/cortex-xtask.sh check-real-input`, `check-install`, `check-systemd` and `check-bundled-engines` are its individually runnable container-side stages. The gate container has no `python3`, and the gate fails if one is present (after the image and after the install) unless the archive's `Depends` names `python3`; the evidence records `python_required_by_archive_depends`. The shipped archive depends on no Python. The same container build emits `native-fake-engine` beside the archive. The
 gate requires that no-paid Rust peer (or an explicit `--native-engine` path),
 retains its hash, and adds a native task journey in each clean/upgrade display
 scenario: real-input create/Start to runtime-certified completion, then a second
@@ -991,8 +1025,7 @@ display, bus, cgroup filesystem or daemon socket is mounted. Container privilege
 is not hostile-code isolation. Image preparation downloads runtime libraries;
 the installed runs have no network and no real engine accounts.
 
-Each display is checked after plain apt clean install and plain apt upgrade from
-the supplied prior archive (no forced downgrade or same-version reinstall).
+Each display is checked after plain apt clean install and, unless explicitly skipped for Dev, plain apt upgrade from the supplied prior archive (no forced downgrade or same-version reinstall).
 Three project identities, including an unreadable-store fixture, are seeded under
 the prior archive before its user-manager restart; upgrade must preserve their registry bytes and display
 all three without re-registration. Clean install seeds the same visibility fixture.
@@ -1074,7 +1107,7 @@ unit override are confined to the container; shipped payload files are not patch
 
 Keep the new evidence directory: complete per-scenario output, fixture-only
 application/compositor logs, failure accessibility tree and an archive-SHA-bound
-`result.json`. Only a complete four-scenario `accepted: true` permits handoff. Do not combine
+`result.json`. Full handoff evidence requires a complete four-scenario `accepted: true`. For an explicitly authorized Dev clean-only check, require both clean scenarios and `clean_only_accepted: true`; upgrade remains unverified. Do not combine
 successful pieces of different runs, retry away an unexplained failure, or treat
 the presence of this harness as package qualification.
 The Linux task window leaves WebKit compositing available; it no longer forces

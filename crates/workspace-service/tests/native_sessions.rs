@@ -229,6 +229,456 @@ async fn close(host: NativeHost) {
         .await
         .unwrap();
 }
+async fn approved_workspace_drafts_through_engine_and_relay() {
+    use cortex_core::workspace::{self, control, edits::Change};
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    use workspace_service::{Config, LaunchSpec, Service};
+
+    let home = Project::new();
+    let current = Project::new_at(&home.0, "workspace");
+    let state = home.0.join("state");
+    let service = Service::bind_native(Config {
+        runtime_dir: home.0.join("socket"), state_dir: state.clone(), allowed_root: home.0.clone(),
+        launch: LaunchSpec::bare(), request_timeout: Duration::from_secs(2),
+        shutdown_timeout: Duration::from_millis(150), event_capacity: 32,
+    }, std::sync::Arc::new(workspace_service::native_runtime::UnqualifiedRoutes)).await.unwrap();
+    let registered = service.register(&current.0, "Proposal fixture").await.unwrap();
+    let project = registered["projectId"].as_str().unwrap();
+    let other = Project::new_at(&home.0, "other");
+    let foreign = service.register(&other.0, "Other fixture").await.unwrap();
+    let channel = if workspace_protocol::channel::current().is_dev() { StoreChannel::Dev } else { StoreChannel::Release };
+    let key = ProjectKey::new(&current.0, channel).unwrap();
+    let mut route = current.route();
+    route.broker_parent = key.anchor_directory();
+    let host = |key: ProjectKey, state: PathBuf| async move {
+        tokio::task::spawn_blocking(move || NativeHost::open_workspace(key, Default::default(), state))
+            .await.unwrap().unwrap()
+    };
+    let h = host(key.clone(), state.clone()).await;
+    let s = Store::open(key.clone(), OpenMode::RuntimeValidate).unwrap();
+    let actor = format!("uid:{}", unsafe { libc::geteuid() });
+    let owner = h.create("t".into(), "Propose drafts".into(), "owner".into()).await.unwrap();
+    s.write(|db| {
+        let root = current.0.to_str().unwrap();
+        db.execute("INSERT INTO workspace_projects VALUES (?, ?, ?, 'now',1)", (project, root, &actor))?;
+        db.execute("INSERT INTO workspace_tasks(task_id,project_id,description,execution_id,created_at) VALUES ('wt_source',?,'Source','we','now')", [project])?;
+        db.execute("INSERT INTO acp_host_sessions VALUES ('host',?,'t','{\"name\":\"cortex-native\"}','{}','[]','now',NULL)", [root])?;
+        db.execute("INSERT INTO workspace_executions VALUES ('we','wt_source','t','host',?,1,'now')", [owner.epoch])?;
+        cortex_core::access::switch_tx(db, "t", "auto", "fixture", "acp_set_mode")
+    }).unwrap();
+    let drafts = || s.read(|db| {
+        let mut q = db.prepare("SELECT task_id,description,version FROM workspace_tasks WHERE project_id=? AND execution_id IS NULL ORDER BY sequence")?;
+        let rows = q.query_map([project], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }).unwrap();
+    let pending = || async {
+        tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                let page = control::decisions(&s, project, &actor,
+                    &json!({"operation":"decisions.list","target":"we","limit":100})).unwrap();
+                workspace_protocol::validate("DecisionPage", &page).unwrap();
+                if let Some(row) = page["items"].as_array().unwrap().iter().find(|d| {
+                    d["kind"] == "permission" && d["status"] == "pending"
+                }) {
+                    return row.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("owner card did not open")
+    };
+    let answer = |d: &Value, label: &str, serial: &str| {
+        let option = d["options"].as_array().unwrap().iter().find(|o| o["label"] == label).unwrap();
+        control::answer(&s, project, &actor, &json!({"protocol":{"major":1,"minor":12},
+            "projectId":project,"actorId":actor,"requestId":serial,"operation":"decisions.answer",
+            "target":d["decisionId"],"expectedVersion":d["version"],"ownerEpoch":d["ownerEpoch"],
+            "payload":{"executionId":"we","acpSessionId":"host","batchId":null,"answers":[{
+                "decisionId":d["decisionId"],"questionId":d["questionId"],"expectedVersion":d["version"],
+                "optionId":option["optionId"],"text":null}]}})).unwrap()
+    };
+    let preview = |d: &Value| -> Value {
+        serde_json::from_str(d["permission"]["why"].as_str().unwrap()).unwrap()
+    };
+    async fn check(
+        d: &workspace_service::native_sessions::SessionDriver,
+        name: &str,
+        args: Value,
+        expected: Value,
+    ) {
+        let prompt = format!(
+            "call:{}",
+            json!({"name":name,"arguments":args,"__fixture_expect":expected})
+        );
+        assert_eq!(d.prompt(&prompt).await.unwrap().stop_reason, "end_turn", "{name}");
+    }
+    let create = "workspace_task_create_propose";
+    let edit = "workspace_task_edit_propose";
+    let denied = json!({"/result/isError":true,"/result/structuredContent/code":"task_proposal_not_approved"});
+    let recorded = json!({"/result/isError":false,"/result/structuredContent/outcome":"recorded"});
+    let used = || json!({"/result/isError":true,"/result/structuredContent/code":"task_proposal_request_used"});
+    let no_target = || json!({"/result/isError":true,"/result/structuredContent/code":"task_proposal_target_unavailable"});
+    let stale = || json!({"/result/isError":true,"/result/structuredContent/code":"task_proposal_stale"});
+    let d = h.dispatch("t".into(), owner.clone(), SessionRole::Coordinator, route.clone()).await.unwrap();
+    check(&d, "tools_discover", json!({"name":create}), json!({"/result/structuredContent/tool/name":create})).await;
+    check(&d, create, json!({"project_id":foreign["projectId"],"request_key":"foreign","title":"Foreign","description":"No effect"}), no_target()).await;
+
+    eprintln!("proposal fixture: coordinator discovery and foreign target checked");
+    let initial = json!({"request_key":"standalone","title":"Local draft","description":"Full request\nSecond line"});
+    let (_, first) = tokio::join!(check(&d, create, initial.clone(), recorded.clone()), async {
+        let card = pending().await;
+        assert_eq!(card["permission"]["operation"], create);
+        let snapshot = preview(&card);
+        assert_eq!(snapshot["proposed"]["description"], initial["description"]);
+        assert_eq!(snapshot["project"]["id"], project);
+        assert_eq!(snapshot["version"], "1");
+        assert!(snapshot["sprint"].is_null());
+        assert!(drafts().is_empty());
+        assert_eq!(answer(&card, "Allow once", "answer-create")["outcome"], "recorded");
+        card
+    });
+    let local = &drafts()[0].0.clone();
+    assert_eq!(preview(&first)["task_id"], *local);
+    assert_eq!(drafts().len(), 1);
+    assert_eq!(answer(&first, "Allow once", "answer-create")["outcome"], "recorded");
+    check(&d, create, initial.clone(), used()).await;
+    assert_eq!(drafts().len(), 1);
+
+    eprintln!("proposal fixture: approved standalone creation and replay checked");
+    // No permission grant is inherited from an earlier approval or Auto mode.
+    let reject = json!({"request_key":"deny","task_id":local,"expected_version":"1","description":"Denied change"});
+    tokio::join!(check(&d, edit, reject.clone(), denied.clone()), async {
+        let card = pending().await;
+        assert_eq!(preview(&card)["proposed"]["description"], "Denied change");
+        assert_eq!(answer(&card, "Deny", "answer-deny")["outcome"], "recorded");
+    });
+    check(&d, edit, reject, used()).await;
+    assert_eq!(drafts()[0].1, initial["description"]);
+
+    let standalone_edit = json!({"request_key":"rename","task_id":local,"expected_version":"1","title":"Renamed draft"});
+    tokio::join!(check(&d, edit, standalone_edit, recorded.clone()), async {
+        let card = pending().await;
+        let shown = preview(&card);
+        assert_eq!(shown["before"]["title"], "Local draft");
+        assert_eq!(shown["proposed"], json!({"title":"Renamed draft"}));
+        assert_eq!(answer(&card, "Allow once", "answer-rename")["outcome"], "recorded");
+    });
+    assert_eq!(drafts()[0], (local.clone(), initial["description"].as_str().unwrap().into(), 2));
+
+    let conflict = json!({"request_key":"race","task_id":local,"expected_version":"2","description":"Proposed before the competing edit"});
+    tokio::join!(check(&d, edit, conflict, stale()), async {
+        let card = pending().await;
+        workspace::edits::change(&s, project, local, Change::Rename("Owner edit")).unwrap();
+        assert_eq!(answer(&card, "Allow once", "answer-stale")["outcome"], "recorded");
+    });
+    assert_eq!(drafts()[0].2, 3);
+    assert_eq!(drafts()[0].1, initial["description"]);
+    d.shutdown().await.unwrap();
+    eprintln!("proposal fixture: denial, standalone edit and stale edit checked");
+    // Enable a worker and seed a single already-created, idle sprint.
+    let saved = state.join("product").join(format!("{project}.json"));
+    std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .open(&saved)
+        .unwrap()
+        .write_all(
+            json!({"sprints":[{"id":"sp_fixture","projectId":project,"title":"Sprint",
+            "taskIds":[],"planning":"created","targetBranch":"main","queueState":"complete",
+            "checkout":{"kind":"main"},"runMode":"manual"}],"tasks":{}}).to_string().as_bytes()).unwrap();
+    s.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'", [])?;
+        db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'n','worker-general','Work','[]','[]','execution','running','a',NULL)", [])?;
+        Ok(())
+    }).unwrap();
+    let w = h.dispatch("t".into(), owner.clone(), SessionRole::Worker {assignment:"a".into()}, route.clone()).await.unwrap();
+    let sprint_create = json!({"request_key":"sprint","sprint_id":"sp_fixture","title":"Sprint draft","description":"Sprint draft v1"});
+    tokio::join!(check(&w, create, sprint_create, recorded.clone()), async {
+        let card = pending().await;
+        let shown = preview(&card);
+        assert_eq!(shown["sprint"]["id"], "sp_fixture");
+        assert_eq!(shown["proposed"]["checkout"]["kind"], "main");
+        assert_eq!(drafts().len(), 1);
+        assert_eq!(answer(&card, "Allow once", "answer-sprint")["outcome"], "recorded");
+    });
+    let sprint_task = drafts()[1].0.clone();
+    let product = || serde_json::from_slice::<Value>(&std::fs::read(&saved).unwrap()).unwrap();
+    assert_eq!(product()["sprints"][0]["taskIds"], json!([sprint_task]));
+    assert_eq!(product()["sprints"][0]["queueState"], "paused");
+    assert_eq!(product()["tasks"][&sprint_task]["dependencies"], json!([]));
+
+    let update = json!({"request_key":"sprint-edit","task_id":sprint_task,"expected_version":"1","description":"Sprint draft v2"});
+    tokio::join!(check(&w, edit, update, recorded.clone()), async {
+        let card = pending().await;
+        assert_eq!(preview(&card)["sprint"]["id"], "sp_fixture");
+        assert_eq!(answer(&card, "Allow once", "answer-sprint-edit")["outcome"], "recorded");
+    });
+    assert_eq!(drafts()[1], (sprint_task.clone(), "Sprint draft v2".into(), 2));
+    assert_eq!(product()["sprints"][0]["taskIds"], json!([sprint_task]));
+    check(&w, edit, json!({"request_key":"started-settings","task_id":"wt_source","expected_version":"1","settings":{"model":"fixture","effort":"","mode":"auto","language":"auto"}}), no_target()).await;
+    w.shutdown().await.unwrap();
+    close(h).await;
+
+    eprintln!("proposal fixture: worker in-sprint changes and started-task refusal checked");
+    // Reopen the real host on the same store. An orphaned owner card is withdrawn;
+    // the earlier durable proposal keys still cannot create another task.
+    let orphan = s.write(|db| cortex_core::permission_decisions::open_tx(db, "t", None,
+        "closed-channel","orphan","A pending task proposal",&json!({"operation":create}))).unwrap();
+    let h = host(key, state.clone()).await;
+    assert_eq!(s.read(|db| cortex_core::permission_decisions::state_tx(db, &orphan)).unwrap().unwrap().0, "withdrawn");
+    s.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'", [])?;
+        Ok(())
+    }).unwrap();
+    let d = h.dispatch("t".into(), owner, SessionRole::Coordinator, route).await.unwrap();
+    check(&d, create, initial, used()).await;
+    assert_eq!(drafts().len(), 2);
+    d.shutdown().await.unwrap();
+    drop(s);
+    close(h).await;
+    service.stop().await.unwrap();
+}
+
+/// Focused owner-card coverage for task draft attachments. This deliberately
+/// uses a standalone draft so sprint scheduling cannot mask attachment state.
+async fn approved_task_proposal_attachments() {
+    use cortex_core::workspace::control;
+    use rusqlite::OptionalExtension;
+    use sha2::Digest;
+    use workspace_service::{Config, LaunchSpec, Service};
+    let home = Project::new();
+    let current = Project::new_at(&home.0, "attachment-workspace");
+    let state = home.0.join("state");
+    let service = Service::bind_native(Config {
+        runtime_dir: home.0.join("socket"), state_dir: state.clone(), allowed_root: home.0.clone(),
+        launch: LaunchSpec::bare(), request_timeout: Duration::from_secs(2),
+        shutdown_timeout: Duration::from_millis(150), event_capacity: 32,
+    }, std::sync::Arc::new(workspace_service::native_runtime::UnqualifiedRoutes)).await.unwrap();
+    let registered = service.register(&current.0, "Attachment fixture").await.unwrap();
+    let project = registered["projectId"].as_str().unwrap().to_owned();
+    let channel = if workspace_protocol::channel::current().is_dev() { StoreChannel::Dev } else { StoreChannel::Release };
+    let key = ProjectKey::new(&current.0, channel).unwrap();
+    let mut route = current.route(); route.broker_parent = key.anchor_directory();
+    let host = tokio::task::spawn_blocking({ let key = key.clone(); let state = state.clone(); move || NativeHost::open_workspace(key, Default::default(), state) }).await.unwrap().unwrap();
+    let store = Store::open(key, OpenMode::RuntimeValidate).unwrap();
+    let actor = format!("uid:{}", unsafe { libc::geteuid() });
+    let owner = host.create("t".into(), "Attachment proposal".into(), "owner".into()).await.unwrap();
+    store.write(|db| {
+        let root = current.0.to_str().unwrap();
+        db.execute("INSERT INTO workspace_projects VALUES (?, ?, ?, 'now',1)", (&project, root, &actor))?;
+        db.execute("INSERT INTO workspace_tasks(task_id,project_id,description,execution_id,created_at) VALUES ('wt_source',?,'Source','we','now')", [&project])?;
+        db.execute("INSERT INTO acp_host_sessions VALUES ('host',?,'t','{\"name\":\"cortex-native\"}','{}','[]','now',NULL)", [root])?;
+        db.execute("INSERT INTO workspace_executions VALUES ('we','wt_source','t','host',?,1,'now')", [owner.epoch])?;
+        cortex_core::access::switch_tx(db, "t", "auto", "fixture", "acp_set_mode")
+    }).unwrap();
+    let draft = |task: &str| store.read(|db| {
+        let row: Option<(String, i64)> = db.query_row("SELECT o.options_json,w.version FROM workspace_task_options o JOIN workspace_tasks w USING(task_id) WHERE w.task_id=?", [task], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        Ok(row.map(|(raw, version)| (serde_json::from_str::<Value>(&raw).unwrap(), version)))
+    }).unwrap();
+    let saved_attachments = |task: &str| cortex_core::workspace::draft_attachments(&store, &project, &actor, task).unwrap();
+    let pending = || async {
+        tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                let page = control::decisions(&store, &project, &actor, &json!({"operation":"decisions.list","target":"we","limit":100})).unwrap();
+                if let Some(row) = page["items"].as_array().unwrap().iter().find(|d| d["kind"] == "permission" && d["status"] == "pending") { return row.clone(); }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("attachment owner card did not open")
+    };
+    let answer = |card: &Value, label: &str, request: &str| {
+        let option = card["options"].as_array().unwrap().iter().find(|o| o["label"] == label).unwrap()["optionId"].clone();
+        control::answer(&store, &project, &actor, &json!({"protocol":{"major":1,"minor":12},"projectId":project,"actorId":actor,"requestId":request,"operation":"decisions.answer","target":card["decisionId"],"expectedVersion":card["version"],"ownerEpoch":card["ownerEpoch"],"payload":{"executionId":"we","acpSessionId":"host","batchId":null,"answers":[{"decisionId":card["decisionId"],"questionId":card["questionId"],"expectedVersion":card["version"],"optionId":option,"text":null}]}})).unwrap()
+    };
+    let product_path = state.join("product").join(format!("{project}.json"));
+    std::fs::create_dir_all(product_path.parent().unwrap()).unwrap();
+    {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        let mut f = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&product_path).unwrap();
+        write!(f, "{}", json!({"tasks":{"wt_source":{"title":"Source"}},"sprints":[]})).unwrap();
+    }
+    let driver = host.dispatch("t".into(), owner, SessionRole::Coordinator, route).await.unwrap();
+    let epoch = store.read(|db| Ok(db.query_row("SELECT owner_epoch FROM workspace_executions WHERE execution_id='we'", [], |row| row.get::<_,i64>(0))?)).unwrap();
+    let version = cortex_core::workspace::edits::started_rename_version("we", epoch, 0);
+    let lookup = format!("call:{}", json!({"name":"read_workspace_item","arguments":{"project_id":project,"task_id":"wt_source"},"__fixture_expect":{"/result/isError":false,"/result/structuredContent/rename_version":version}}));
+    assert_eq!(driver.prompt(&lookup).await.unwrap().stop_reason, "end_turn");
+    let rename = format!("call:{}", json!({"name":"workspace_task_edit_propose","arguments":{"request_key":"rename-live","task_id":"wt_source","expected_version":version.to_string(),"title":"Owner-approved title"},"__fixture_expect":{"/result/isError":false,"/result/structuredContent/outcome":"recorded"}}));
+    let (reply, ()) = tokio::join!(driver.prompt(&rename), async {
+        let card = pending().await;
+        let preview: Value = serde_json::from_str(card["permission"]["why"].as_str().unwrap()).unwrap();
+        assert_eq!(preview["before"]["title"], "Source");
+        assert_eq!(preview["action"], "Rename started Workspace task");
+        assert_eq!(answer(&card, "Allow once", "allow-rename")["outcome"], "recorded");
+    });
+    assert_eq!(reply.unwrap().stop_reason, "end_turn");
+    let readback: Value = serde_json::from_slice(&std::fs::read(&product_path).unwrap()).unwrap();
+    assert_eq!(readback["tasks"]["wt_source"]["title"], "Owner-approved title");
+    assert_eq!(draft("wt_source").unwrap().0["draftTitle"], "Owner-approved title");
+    let file = json!({"name":"brief.txt","mimeType":"text/plain","data":"aGk="});
+    let create = format!("call:{}", json!({"name":"workspace_task_create_propose","arguments":{"request_key":"with-file","title":"With file","description":"Request","attachments":[file.clone()]},"__fixture_expect":{"/result/isError":false,"/result/structuredContent/outcome":"recorded"}}));
+    let task = format!("wt_{}", &format!("{:x}", sha2::Sha256::digest(json!(["t","with-file"]).to_string().as_bytes()))[..32]);
+    let (_, _card) = tokio::join!(driver.prompt(&create), async {
+        let card = pending().await;
+        assert!(draft(&task).is_none(), "draft became visible before approval");
+        assert_eq!(card["permission"]["operation"], "workspace_task_create_propose");
+        let why = card["permission"]["why"].as_str().unwrap();
+        assert!(why.contains("brief.txt"));
+        assert!(!why.contains("aGk="));
+        assert_eq!(answer(&card, "Allow once", "allow-create")["outcome"], "recorded");
+        card
+    });
+    let (_, version) = draft(&task).expect("approved draft missing");
+    assert_eq!(version, 1); assert_eq!(saved_attachments(&task), json!([file.clone()]));
+
+    let edit = |key: &str, expected: &str, extra: Value| call("workspace_task_edit_propose", json!({"request_key":key,"task_id":task,"expected_version":expected,"attachments":extra}));
+    let omitted = call("workspace_task_edit_propose", json!({"request_key":"omit","task_id":task,"expected_version":"1","description":"Updated"}));
+    let (_, _card) = tokio::join!(driver.prompt(&omitted), async { let card = pending().await; assert_eq!(answer(&card, "Allow once", "allow-omit")["outcome"], "recorded"); card });
+    assert_eq!(saved_attachments(&task), json!([file.clone()]));
+    let clear = edit("clear", "2", json!([]));
+    let (_, _card) = tokio::join!(driver.prompt(&clear), async { let card = pending().await; assert_eq!(answer(&card, "Allow once", "allow-clear")["outcome"], "recorded"); card });
+    assert_eq!(saved_attachments(&task), json!([]));
+    let denied = edit("denied", "3", json!([file]));
+    let (_, _card) = tokio::join!(driver.prompt(&denied), async { let card = pending().await; assert_eq!(answer(&card, "Deny", "deny-file")["outcome"], "recorded"); card });
+    assert_eq!(saved_attachments(&task), json!([]));
+    driver.shutdown().await.unwrap(); close(host).await; service.stop().await.unwrap();
+    println!("approved task proposal attachments: held-before-approval, create, omitted edit, clear, and deny passed");
+}
+
+async fn related_reports_through_engine_and_relay() {
+    use cortex_core::store::documents::{Publication, Publisher};
+    use workspace_service::{Config, LaunchSpec, Service};
+
+    let home = Project::new();
+    let current = Project::new_at(&home.0, "current");
+    let other = Project::new_at(&home.0, "other");
+    let state = home.0.join("state");
+    let service = Service::bind_native(Config {
+        runtime_dir: home.0.join("socket"), state_dir: state.clone(), allowed_root: home.0.clone(),
+        launch: LaunchSpec::bare(), request_timeout: Duration::from_secs(2),
+        shutdown_timeout: Duration::from_millis(150), event_capacity: 32,
+    }, std::sync::Arc::new(workspace_service::native_runtime::UnqualifiedRoutes)).await.unwrap();
+    let source = service.register(&current.0, "Current").await.unwrap();
+    let registered = service.register(&other.0, "Related").await.unwrap();
+    let project = registered["projectId"].as_str().unwrap();
+    let channel = if workspace_protocol::channel::current().is_dev() { StoreChannel::Dev } else { StoreChannel::Release };
+    let kind = |p: &Project| ProjectKey::new(&p.0, channel).unwrap();
+    let key = kind(&current);
+    let broker_parent = key.anchor_directory();
+    let h = tokio::task::spawn_blocking(move || {
+        NativeHost::open_workspace(key, Default::default(), state)
+    }).await.unwrap().unwrap();
+    let s = Store::open(kind(&current), OpenMode::RuntimeValidate).unwrap();
+    let target = Store::open(kind(&other), OpenMode::Initialize).unwrap();
+    let uid = format!("uid:{}", unsafe { libc::geteuid() });
+    let bind_project = |store: &Store, id: &str, p: &Project| store.write(|db| {
+        db.execute("INSERT INTO workspace_projects VALUES (?, ?, ?, 'now',1)",
+            (id, p.0.to_str().unwrap(), &uid))?;
+        Ok(())
+    }).unwrap();
+    bind_project(&s, source["projectId"].as_str().unwrap(), &current);
+    bind_project(&target, project, &other);
+
+    let task = "t_related";
+    cortex_core::lifecycle::TaskMachine::new(&target).create(task, "Related task", "fixture").unwrap();
+    let api = Publisher::new(&target);
+    let draft = api.create_draft(task, "fixture", "general", "draft").unwrap();
+    let body = format!("{}\n\n# Background\n\n{}", draft.markdown.lines().next().unwrap(), "line\n".repeat(100));
+    api.write_draft(task, "fixture", &draft.draft_id, &body).unwrap();
+    let report = api.publish(task, "fixture", &draft.draft_id, "publish", Publication {
+        title: "Background", summary: "context", author: "fixture",
+        source_revision: 0, artifacts: json!([]),
+    }).unwrap();
+    let report_id = report.report_id.as_str();
+    let owner = h.create("t".into(), "Related lookup fixture".into(), "owner".into()).await.unwrap();
+    let mut route = current.route();
+    route.broker_parent = broker_parent;
+
+    async fn check(d: &workspace_service::native_sessions::SessionDriver, name: &str, args: Value, expected: Value) {
+        let prompt = format!("call:{}", json!({"name":name,"arguments":args,"__fixture_expect":expected}));
+        assert_eq!(d.prompt(&prompt).await.unwrap().stop_reason, "end_turn", "{name}");
+    }
+    let d = h.dispatch("t".into(), owner.clone(), SessionRole::Coordinator, route.clone()).await.unwrap();
+    check(&d, "tools_discover", json!({"name":"read_workspace_item"}),
+        json!({"/result/structuredContent/tool/name":"read_workspace_item"})).await;
+    check(&d, "read_workspace_item", json!({"project_id":project}),
+        json!({"/result/isError":false,"/result/structuredContent/project_id":project,
+        "/result/structuredContent/kind":"project"})).await;
+    check(&d, "read_report", json!({"report_id":report_id,"limit":17}),
+        json!({"/result/isError":false,"/result/structuredContent/report_id":report_id,
+        "/result/structuredContent/markdown":body[..17]})).await;
+    d.shutdown().await.unwrap();
+    s.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1,plan_json=? WHERE task_id='t'",
+            [json!({"tasks":[{"id":"n","competencies":["backend"]}]}).to_string()])?;
+        db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'n','worker-general','Work','[]','[\"src\"]','execution','running','a',NULL)",[])?;
+        Ok(())
+    }).unwrap();
+    let w = h.dispatch("t".into(), owner, SessionRole::Worker { assignment: "a".into() }, route).await.unwrap();
+    s.write(|db| {
+        cortex_core::lifecycle::event_tx(db, "t", "USER_STEERING",
+            json!({"text":format!("Read project `{project}` and task `{task}` for background.")}))?;
+        Ok(())
+    }).unwrap();
+    check(&w, "read_workspace_item", json!({"project_id":project}),
+        json!({"/result/isError":false,"/result/structuredContent/project_id":project,
+        "/result/structuredContent/kind":"project"})).await;
+    check(&w, "read_report", json!({"project_id":project,"report_id":report_id,"limit":19}),
+        json!({"/result/isError":false,"/result/structuredContent/report_id":report_id,
+        "/result/structuredContent/markdown":body[..19]})).await;
+    w.shutdown().await.unwrap();
+    let receipts: u32 = s.read(|db| Ok(db.query_row(
+        "SELECT count(*) FROM runtime_events WHERE type='REPORT_PAGE_READ' AND task_id='t'", [], |r| r.get(0)
+    )?)).unwrap();
+    assert_eq!(receipts, 0);
+    drop(target);
+    drop(s);
+    close(h).await;
+    service.stop().await.unwrap();
+}
+
+async fn release_verification_through_engine_and_relay() {
+    use cortex_core::lifecycle::release_qualification::{self, Channel, Policy, Profile};
+
+    let project = Project::new();
+    let host = project.host().await;
+    let store = project.store();
+    let owner = host.create("level".into(), "Change the desktop package".into(), "owner".into()).await.unwrap();
+    let route = project.route();
+    let policy = |task: &str| store.read(|db| release_qualification::policy_for(db, task)).unwrap();
+
+    let call = |name: &str, args: Value, expected: Value| {
+        format!("call:{}", json!({"name":name,"arguments":args,"__fixture_expect":expected}))
+    };
+    let set = |channel: &str| json!({"channel":channel,"reason":"Changes the Dev package payload."});
+    let d = host.dispatch("level".into(), owner.clone(), SessionRole::Coordinator, route.clone()).await.unwrap();
+    d.prompt(&call("tools_discover", json!({"name":"release_verification_set"}),
+        json!({"/result/structuredContent/tool/name":"release_verification_set"}))).await.unwrap();
+    d.prompt(&call("release_verification_set", json!({"channel":"dev","reason":" "}),
+        json!({"/result/isError":true,"/result/structuredContent/code":"invalid_arguments"}))).await.unwrap();
+    assert_eq!(policy("level"), None);
+    d.prompt(&call("release_verification_set", set("dev"),
+        json!({"/result/isError":false,"/result/structuredContent/channel":"dev"}))).await.unwrap();
+    d.prompt(&call("release_verification_set", set("release"),
+        json!({"/result/isError":true,"/result/structuredContent/code":"release_qualification_already_bound"}))).await.unwrap();
+    assert_eq!(policy("level"), Some(Policy { channel: Channel::Dev, profile: Profile::CortexDesktopDebV1 }));
+    d.shutdown().await.unwrap();
+
+    let owner = host.create("running".into(), "Ordinary running task".into(), "owner".into()).await.unwrap();
+    store.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1,plan_json=? WHERE task_id='running'",
+            [json!({"tasks":[{"id":"n","competencies":["testing"]}]}).to_string()])?;
+        db.execute("INSERT INTO runtime_nodes VALUES ('running',1,'n','worker-general','Work','[]','[\"src\"]','execution','running','a',NULL)",[])?;
+        Ok(())
+    }).unwrap();
+    let w = host.dispatch("running".into(), owner, SessionRole::Worker { assignment:"a".into() }, route).await.unwrap();
+    w.prompt(&call("release_verification_set", set("release"),
+        json!({"/error/data/code":"tool_not_offered"}))).await.unwrap();
+    w.shutdown().await.unwrap();
+    assert_eq!(policy("running"), None);
+    drop(store);
+    close(host).await;
+}
+
 async fn document_tools_through_engine_and_relay() {
     let p = Project::new();
     let h = p.host().await;
@@ -2035,6 +2485,91 @@ async fn sudo_prompts_and_host_reroute() {
         );
     }
 }
+/// Exercises the hardened askpass caller checks against the real setuid sudo
+/// binary. It never supplies a password. The prompt is cancelled and the
+/// receipt must retain the cancelled outcome.
+async fn real_sudo_prompt_cancel() {
+    use workspace_service::native_askpass as askpass;
+    let p = Project::new();
+    let h = p.host().await;
+    let o = h
+        .create("t".into(), "Real sudo prompt fixture".into(), "owner".into())
+        .await
+        .unwrap();
+    let s = p.store();
+    s.write(|db| {
+        db.execute(
+            "UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO runtime_nodes VALUES ('t',1,'n','worker-backend-dev','Work','[]','[\"src\"]','execution','running','a',NULL)",
+            [],
+        )?;
+        cortex_core::access::switch_tx(db, "t", "auto", "fixture", "acp_set_mode")
+    })
+    .unwrap();
+    let d = h
+        .dispatch(
+            "t".into(),
+            o,
+            SessionRole::Worker {
+                assignment: "a".into(),
+            },
+            p.legacy_route(),
+        )
+        .await
+        .unwrap();
+    let cancel = tokio::spawn(async {
+        for _ in 0..450 {
+            if let Some(prompt) = askpass::pending()
+                .into_iter()
+                .find(|p| p["taskId"] == "t")
+            {
+                assert_eq!(prompt["title"], "Password for sudo");
+                assert!(prompt["command"].as_str().unwrap().contains("/usr/bin/true"));
+                let id = prompt["promptId"].as_str().unwrap().to_owned();
+                askpass::answer(&id, askpass::Answer::Cancel).unwrap();
+                return prompt;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("real sudo did not open an askpass prompt");
+    });
+    let reply = tokio::time::timeout(
+        Duration::from_secs(90),
+        d.prompt(&call(
+            "command_run",
+            json!({
+                "argv": ["/usr/bin/sudo", "-A", "-k", "/usr/bin/true"],
+                "request_key": "real-sudo-cancel"
+            }),
+        )),
+    )
+    .await
+    .expect("real sudo command exceeded deadline")
+    .unwrap();
+    let prompt = cancel.await.unwrap();
+    assert_eq!(reply.stop_reason, "end_turn");
+    let stored: Value = s
+        .read(|db| {
+            let raw: String = db.query_row(
+                "SELECT result_json FROM runtime_requests WHERE task_id='t' AND request_key='real-sudo-cancel.host'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(serde_json::from_str(&raw)?)
+        })
+        .unwrap();
+    let receipt = stored["reply"]["structuredContent"].clone();
+    assert_eq!(receipt["sudo_prompts"][0], "cancelled", "{receipt}");
+    assert_eq!(receipt["exit_code"], 1, "{receipt}");
+    assert!(prompt.get("password").is_none(), "prompt leaked a secret field");
+    d.shutdown().await.unwrap();
+    drop(s);
+    close(h).await;
+}
+
 async fn access_modes_and_outside_routes() {
     // A writing worker keeps the same asking/workspace-write mode in every access
     // mode: no session runs in bypassPermissions or agent-full-access.
@@ -4054,6 +4589,7 @@ async fn claude_update_behind_session_new_reply_never_fails_configure() {
             });
         d.shutdown().await.unwrap();
     }
+
     let s = p.store();
     s.read(|db| {
         let failed: i64 = db.query_row(
@@ -7949,6 +8485,11 @@ async fn recovery_project_operations_and_structured_tool_errors() {
         "refusal",
     )
     .await;
+    checked(&d, "tools_discover", json!({"name":"read_batch"}), json!({
+        "/result/isError":false,
+        "/result/structuredContent/tool/inputSchema/properties/calls/items/allOf/0/if/properties/tool/enum/0":"list_reports",
+        "/result/structuredContent/tool/inputSchema/properties/calls/items/allOf/0/then/properties/arguments/properties/limit/type":"integer"
+    }), "end_turn").await;
     // read_batch: evidence reads run in order through the same handlers as direct calls;
     // one failing item leaves the others and makes the batch result incomplete.
     let direct = cortex_core::store::documents::Publisher::new(&s)
@@ -8016,6 +8557,19 @@ async fn recovery_project_operations_and_structured_tool_errors() {
     // An inline batched project_read leaves the same coverage as a direct read.
     checked(&d, "read_batch", json!({"calls":[{"id":"file","tool":"project_read","arguments":{"path":"notes.txt"}}]}),
         json!({"/result/isError":false,"/result/structuredContent/results/0/result/read_coverage_complete":true}), "end_turn").await;
+    // Pagination alone is a successful delivery. Consume the exact native cursor
+    // without inventing a batch-level continuation.
+    std::fs::write(p.0.join("paged.txt"), "first\nsecond\n").unwrap();
+    checked(&d, "read_batch", json!({"calls":[
+        {"id":"page","tool":"project_read","arguments":{"path":"paged.txt","limit":1}}
+    ]}), json!({"/result/isError":false,"/result/structuredContent/outcome":"complete",
+        "/result/structuredContent/results/0/status":"ok",
+        "/result/structuredContent/results/0/result/complete":false,
+        "/result/structuredContent/results/0/result/next_offset":2}), "end_turn").await;
+    checked(&d, "read_batch", json!({"calls":[
+        {"id":"page","tool":"project_read","arguments":{"path":"paged.txt","offset":2,"limit":1}}
+    ]}), json!({"/result/isError":false,"/result/structuredContent/results/0/result/content":"2\tsecond\n",
+        "/result/structuredContent/results/0/result/next_offset":null}), "end_turn").await;
     // At most eight items, unique ids, member arguments valid for that member.
     let nine: Vec<_> = (0..9)
         .map(|n| json!({"id":format!("i{n}"),"tool":"list_reports","arguments":{}}))
@@ -8034,7 +8588,8 @@ async fn recovery_project_operations_and_structured_tool_errors() {
         &d,
         "read_batch",
         json!({"calls":[{"id":"a","tool":"read_report","arguments":{"report_id":"bad"}}]}),
-        json!({"/result/isError":true,"/result/structuredContent/field":"calls[0].arguments"}),
+        json!({"/result/isError":true,"/result/structuredContent/field":"calls[0].arguments.report_id",
+            "/result/structuredContent/tool":"read_report","/result/structuredContent/reason":"string_length"}),
         "end_turn",
     )
     .await;
@@ -8954,6 +9509,29 @@ fn main() {
             verification_drift_blocks_the_pass().await;
             return;
         }
+        if mode == "release-verification-choice" || mode.is_empty() {
+            tokio::time::timeout(Duration::from_secs(20), release_verification_through_engine_and_relay())
+                .await.expect("release verification choice exceeded deadline");
+            println!("release verification choice: first bind, second choice refusal, and worker fence passed");
+            if !mode.is_empty() { return; }
+        }
+        if mode == "approved-task-proposals" || mode.is_empty() {
+            tokio::time::timeout(Duration::from_secs(45), approved_workspace_drafts_through_engine_and_relay())
+                .await.expect("approved task proposals exceeded deadline");
+            println!("approved proposals: owner decisions, stale edits, sprint roster, and restart passed");
+            if !mode.is_empty() { return; }
+        }
+        if mode == "approved-task-proposals-attachments" {
+            tokio::time::timeout(Duration::from_secs(30), approved_task_proposal_attachments())
+                .await.expect("attachment proposal coverage exceeded deadline");
+            return;
+        }
+        if mode == "workspace-reads" || mode.is_empty() {
+            tokio::time::timeout(Duration::from_secs(30), related_reports_through_engine_and_relay())
+                .await.expect("related read scenario exceeded deadline");
+            println!("workspace reads: coordinator, worker and cross-project report isolation passed");
+            if !mode.is_empty() { return; }
+        }
         if mode == "skill-receipts" {
             tokio::time::timeout(Duration::from_secs(45), async {
                 project_skills_read_through_the_channel().await;
@@ -9041,6 +9619,13 @@ fn main() {
             println!("sudo password prompts and host reroute passed");
             return;
         }
+        if mode == "real-sudo-prompt-cancel" {
+            tokio::time::timeout(Duration::from_secs(90), real_sudo_prompt_cancel())
+                .await
+                .expect("real sudo prompt scenario exceeded deadline");
+            println!("real sudo askpass cancellation passed");
+            return;
+        }
         // `engine-modes`: only the native permission and engine-mode scenarios.
         if mode == "engine-modes" {
             tokio::time::timeout(Duration::from_secs(90), async {
@@ -9110,16 +9695,31 @@ fn main() {
                     .unwrap_or_else(|_| panic!("native session case exceeded {}s: {name}", $seconds));
             }};
         }
-        tokio::time::timeout(Duration::from_secs(180), async {
+        macro_rules! run_group {
+            ($name:expr, $body:block) => {{
+                eprintln!("native session group: {name}", name = $name);
+                tokio::time::timeout(Duration::from_secs(180), async $body)
+                    .await
+                    .unwrap_or_else(|_| panic!("native session group exceeded 180s: {}", $name));
+            }};
+        }
+        // Keep groups sequential. The aggregate suite is intentionally split so a
+        // slow but healthy group cannot consume the deadline for later cases.
+        tokio::time::timeout(Duration::from_secs(900), async {
+            run_group!("project-basics", {
             run_case!(channel_source_project_and_commands(), 90);
             run_case!(attachments_reach_the_engine_as_readable_blocks());
             run_case!(claude_permission_requests_follow_runtime_policy());
             run_case!(owner_cards_stay_pending_and_record_the_owner());
             run_case!(desktop_permission_decisions());
+            });
+            run_group!("access-and-host", {
             run_case!(read_only_channels_start_restricted_in_every_access_mode());
             run_case!(reopened_synthesis_feedback());
             run_case!(access_modes_and_outside_routes());
             run_case!(sudo_prompts_and_host_reroute(), 90);
+            });
+            run_group!("sessions-and-relays", {
             run_case!(route_effort_starts_codex_and_claude_coordinators());
             run_case!(document_tools_through_engine_and_relay());
             run_case!(configured_external_worker_grants(), 90);
@@ -9130,6 +9730,8 @@ fn main() {
             run_case!(project_skills_read_through_the_channel());
             run_case!(skill_delivery_receipts_bind_exact_responses_and_attempts());
             run_case!(recovery_project_operations_and_structured_tool_errors());
+            });
+            run_group!("lifecycle-controls", {
             run_case!(legacy_task_admission_and_session_lifetime_fence());
             run_case!(coordinator_tools_not_chat_and_lease());
             run_case!(engine_model_name_is_recorded_with_the_configured_session());
@@ -9142,6 +9744,8 @@ fn main() {
             run_case!(claude_update_behind_session_new_reply_never_fails_configure());
             run_case!(configure_transport_loss_starts_once_more_and_records_both_attempts());
             run_case!(repeated_configure_transport_loss_stops_with_the_roles_blocker());
+            });
+            run_group!("publication-and-review", {
             run_case!(inline_result_is_published_once_bound_to_attempt_and_reconciled_after_restart());
             run_case!(result_failure_and_review_refusal_are_not_acceptance());
             run_case!(timing_records_native_launch_and_dispatched_planning_turn());
@@ -9151,12 +9755,15 @@ fn main() {
             run_case!(native_plan_review_verification_journey(false, true, false, false, None));
             run_case!(native_plan_review_verification_journey(false, false, true, false, None));
             run_case!(native_plan_review_verification_journey(false, false, false, true, None));
+            });
+            run_group!("completion", {
             run_case!(plain_folder_task_runs_its_whole_lifecycle());
             run_case!(shared_checkout_writer_waits_until_review_and_both_verify());
             run_case!(verification_drift_blocks_the_pass());
+            });
         })
         .await
-        .expect("native session scenarios exceeded deadline");
+        .expect("native session scenario groups exceeded deadline");
     });
     if ![
         "prompt-usage",
@@ -9169,6 +9776,7 @@ fn main() {
         "plain-folder",
         "external-worker-grants",
         "sudo-host-route",
+        "real-sudo-prompt-cancel",
         "project-command-tools",
         "outside-command-consent",
         "broker-command-acceptance",

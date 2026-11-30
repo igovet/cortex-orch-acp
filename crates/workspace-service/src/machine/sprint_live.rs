@@ -32,7 +32,7 @@ fn id_param<'a>(p: &'a Value, key: &str) -> Result<&'a str> {
     Ok(id)
 }
 
-pub(super) fn sprint_index(product: &Value, project: &str, id: &str) -> Result<usize> {
+pub(crate) fn sprint_index(product: &Value, project: &str, id: &str) -> Result<usize> {
     let rows = product["sprints"].as_array().ok_or_else(invalid_members)?;
     let mut matches = rows.iter().enumerate().filter(|(_, s)| s["id"] == id);
     let (index, sprint) = matches
@@ -60,7 +60,7 @@ fn over_budget() -> Refused {
     )
 }
 
-pub(super) fn open_sprint(sprint: &Value) -> bool {
+pub(crate) fn open_sprint(sprint: &Value) -> bool {
     sprint["archivedAt"].is_null() && (sprint["deleting"].is_null() || sprint["deleting"] == false)
 }
 
@@ -192,7 +192,7 @@ pub(super) fn load(
     let mut tasks = HashMap::new();
     let mut graph_facts = Vec::new();
     let mut queue_facts = Vec::new();
-    store.read(|db| {
+    let mut revisions = store.read(|db| {
         let authorized: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM workspace_projects
              WHERE project_id=? AND project_root=? AND activated_by=?)",
@@ -318,13 +318,31 @@ pub(super) fn load(
                 }
             }
         }
-        Ok(())
+        super::sprint_revision::sprint_revisions(db, id)
     }).map_err(context::core)?;
-    // A draft that a proposed sprint revision still holds back (`sprint_impact`)
-    // does not start; independent drafts continue.
-    let revisions = store
-        .read(|db| super::sprint_revision::sprint_revisions(db, id))
-        .map_err(context::core)?;
+    for revision in &mut revisions {
+        if revision["status"] != "awaiting_owner" || revision["applied"] != false {
+            continue;
+        }
+        // An owner card is atomic: one provably stale update makes the whole
+        // proposal inapplicable. Never let it hold the other drafts indefinitely.
+        // Missing or ambiguous member facts are not proof that a hold is stale.
+        let stale = revision["changes"].as_array().into_iter().flatten().any(|change| {
+            change["op"] == "update" && change["member_id"].as_str().is_some_and(|id| {
+                members.iter().any(|m| m.id == id && m.status == "confirmed")
+                    && tasks.get(id).is_some_and(|task| {
+                        super::sprint_revision::version_text(&task["version"])
+                            .zip(change["expected_version"].as_str())
+                            .is_some_and(|(current, expected)| current != expected)
+                    })
+            })
+        });
+        if stale {
+            revision["status"] = json!("apply_refused");
+            revision["code"] = json!("stale_version");
+            revision["held"] = json!([]);
+        }
+    }
     for held in revisions.iter().flat_map(|r| r["held"].as_array().into_iter().flatten()) {
         if let Some(record) = held.as_str().and_then(|h| projected["tasks"].get_mut(h)).filter(|r| r.is_object()) {
             record["revisionPending"] = json!(true);

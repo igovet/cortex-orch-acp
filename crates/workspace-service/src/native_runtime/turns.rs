@@ -135,6 +135,9 @@ impl Runtime {
             Ok(route) => route,
             Err(_) => return Ok(None),
         };
+        if reason == "authentication" && route.connection == current.connection {
+            return Ok(None);
+        }
         let t = task.to_owned();
         let record = json!({"pin":pin,"reason":reason,"from":{"connection":current.connection,"model":current.model},
             "to":{"connection":route.connection,"model":route.model}});
@@ -281,6 +284,7 @@ impl Runtime {
             }
         }
         let order = launch.as_ref().map(LaunchTicket::order);
+        let mut tried_alternate_account = false;
         loop {
             let mut attempt = RouteAttempt::new(
                 self.host.route_holds.clone(),
@@ -290,6 +294,26 @@ impl Runtime {
                 task, owner, role.clone(), route.clone(), &prompt, cancelled.clone(),
                 launch.take(), &mut attempt, merge_handoff, steering,
             ).await;
+            if coordinator && matches!(&result, Err(e) if matches!(e.code(),
+                "engine_authentication_required" | "engine_authentication_required_before_work")) {
+                let t = task.to_owned();
+                let incident = json!({"connection":route.connection,"engine":route.launch.engine.name()});
+                self.host.executor.write(move |db| {
+                    cortex_core::lifecycle::event_tx(db, &t, "NATIVE_AUTOMATIC_AUTH_BLOCKED", incident)?;
+                    Ok(())
+                })?.await.map_err(|_| CoreError::Refused("native_host_closed"))??;
+                if matches!(role, SessionRole::Coordinator) && merge_handoff.is_none()
+                    && !tried_alternate_account && !*self.stop.borrow() && !*cancelled.borrow()
+                    && matches!(&result, Err(e) if e.code() == "engine_authentication_required_before_work")
+                {
+                    if let Some(alternate) = self.escalate_coordinator(task, &route, "authentication").await? {
+                        route = alternate;
+                        tried_alternate_account = true;
+                        continue;
+                    }
+                }
+                return Err(CoreError::Refused("engine_authentication_required"));
+            }
             if active_steering || owner_decision || merge_handoff.is_some() || !matches!(&result, Err(error) if error.code() == LIMITED) {
                 return result;
             }
@@ -418,7 +442,8 @@ impl Runtime {
                     } else {
                         TurnOutcome::Ordinary
                     }),
-                    "native_worker_stopped_before_launch" => {
+                    "engine_authentication_required_before_work" if !is_worker => return Err(error),
+                    "native_worker_stopped_before_launch" | "engine_authentication_required_before_work" => {
                         worker_done.send_replace(true);
                         return Ok(TurnOutcome::Ordinary);
                     }
@@ -626,7 +651,7 @@ impl Runtime {
         // interruption instead reaches the task driver, unless the turn committed
         // a checkpoint (checked by `keep_committed_turn`).
         if let Err(e) = turn {
-            if !is_worker || e.code() != "native_turn_outcome_unknown" {
+            if !is_worker || !matches!(e.code(), "native_turn_outcome_unknown" | "engine_authentication_required_before_work") {
                 return Err(e);
             }
         }
@@ -679,7 +704,8 @@ impl Runtime {
                 if !open {
                     return Ok(());
                 }
-                let facts = worker_ending_facts(db, &t, &ch, &attempt)?;
+                let mut facts = worker_ending_facts(db, &t, &ch, &attempt)?;
+                facts["auth_replay_safe"] = json!(cause == "engine_authentication_required_before_work");
                 let class = worker_ending_class(&cause, &facts);
                 let mut ending = facts;
                 ending["cause"] = json!(cause);

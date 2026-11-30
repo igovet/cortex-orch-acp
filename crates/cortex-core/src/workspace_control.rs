@@ -45,6 +45,49 @@ mod coordinator_card_tests {
     }
 
     #[test]
+    fn coordinator_answer_records_relaunch_obligation_before_planning_state() {
+        let root = std::env::temp_dir().join(format!("answer-relaunch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let store = Store::open(
+            crate::ProjectKey::new(&root, crate::StoreChannel::Dev).unwrap(),
+            crate::OpenMode::Initialize,
+        )
+        .unwrap();
+        let machine = lifecycle::TaskMachine::new(&store);
+        let owner = machine.create("t", "g", "o").unwrap();
+        machine
+            .transition("t", &owner, "plan", TaskState::Planning, None, &lifecycle::FoundationGuards)
+            .unwrap();
+        store
+            .write(|db| {
+                let question = lifecycle::skill_proposals::request(
+                    db,
+                    &root,
+                    "t",
+                    "c",
+                    "ask",
+                    &json!({"question":"Continue?","recommended":1,"options":["Yes","No"]}),
+                )?;
+                let id = question["question_id"].as_str().unwrap();
+                assert_eq!(domain::task_tx(db, "t")?.0, TaskState::WaitingUser);
+                assert!(waits::answer_tx(db, "t", id, "Yes", "text", None)?);
+                let rows: Vec<(String, String)> = db
+                    .prepare("SELECT type,payload_json FROM runtime_events WHERE task_id='t' ORDER BY id")?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<_, _>>()?;
+                let answer = rows.iter().position(|(kind, _)| kind == "USER_ANSWER_RECEIVED").unwrap();
+                let obligation = rows.iter().position(|(kind, _)| kind == "NATIVE_COORDINATOR_RELAUNCH_REQUIRED").unwrap();
+                let state = rows.iter().rposition(|(kind, _)| kind == "TASK_STATE_CHANGED").unwrap();
+                assert!(answer < obligation && obligation < state);
+                assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Planning);
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn activity_does_not_stale_a_pending_coordinator_card() {
         let root = std::env::temp_dir().join(format!("coordinator-card-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
@@ -365,6 +408,37 @@ mod coordinator_card_tests {
                 .unwrap(),
             0
         );
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    /// A withdrawn permission decision is Workspace-authored status: it reads in English in a Russian-language task.
+    #[test]
+    fn a_withdrawn_permission_headline_stays_english_in_a_russian_task() {
+        let root = std::env::temp_dir().join(format!("withdrawn-en-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let store = Store::open(
+            crate::ProjectKey::new(&root, crate::StoreChannel::Dev).unwrap(),
+            crate::OpenMode::Initialize,
+        )
+        .unwrap();
+        let owner = lifecycle::TaskMachine::new(&store).create("t", "g", "o").unwrap();
+        store.write(|db| {
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'", [])?;
+            lifecycle::event_tx(db, "t", "NATIVE_TASK_SETTINGS", json!({"settings":{"language":"ru"}}))?;
+            let id = crate::permission_decisions::open_tx(
+                db, "t", None, "c", "r", "Owner decision: read a file",
+                &json!({"role":"worker-code-reviewer","operation":"read","paths":["/x"],"reason":"outside_project"}),
+            )?;
+            assert!(crate::permission_decisions::withdraw_tx(db, "t", &id, "task_paused")?);
+            let b = Binding { task: "t".into(), draft: "d".into(), session: "s".into(), owner: owner.clone(), version: 1, execution_version: 1, goal: "g".into() };
+            let cards = decisions_tx(db, &b)?;
+            let card = cards.iter().find(|c| c["kind"] == "permission").expect("permission card");
+            assert_eq!(card["status"], "superseded");
+            assert_eq!(card["headline"], "The task was paused before you answered.");
+            // The wire identity stays; the interface formats it for display.
+            assert_eq!(card["askedBy"], "code-reviewer");
+            Ok(())
+        }).unwrap();
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1281,8 +1355,9 @@ fn permission_item(
         value["askedBy"] = json!(role);
     }
     if shown == "superseded" {
-        let ru = domain::task_language_tx(db, &b.task)? == "ru";
-        value["headline"] = json!(pd::withdrawn_sentence(reason.as_deref(), status, ru));
+        // Workspace-authored status stays English whatever language the coordinator replies in; this also
+        // covers decisions withdrawn before this rule, because the sentence is built on read.
+        value["headline"] = json!(pd::withdrawn_sentence(reason.as_deref(), status, false));
     }
     Ok(value)
 }

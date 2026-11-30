@@ -27,7 +27,12 @@ rewrite the change summary, or raise style preferences without observable impact
 4. Validate each suspected defect against exact source and executable evidence;
    check whether existing tests would fail under that defect. Run only tests
    covering the reviewed change; the runtime runs the whole suite afterwards.
-5. Rank confirmed findings by user or operational impact.
+5. For project changes, assess documentation impact against the actual diff and
+   relevant project guidance. Check materially affected claims, examples, commands
+   and links, including omissions even if no documentation file changed. Report
+   a confirmed missing or stale update as a finding. Do not demand an edit when
+   existing guidance remains accurate and complete for the changed surface.
+6. Rank confirmed findings by user or operational impact.
 
 ## Quality criteria
 

@@ -45,10 +45,6 @@ const fill = async () => {
   const box = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Describe the task"]')!;
   box.value = "Prepare this release"; box.dispatchEvent(new Event("input", { bubbles: true })); await settle();
 };
-const choosePolicy = async () => {
-  const s = document.querySelector<HTMLSelectElement>("select:has(option[value=project])")!;
-  s.value = "project"; s.dispatchEvent(new Event("change", { bubbles: true })); await settle();
-};
 
 it("shows discovered jobs, artifacts and uncovered rules before one explicit revision-bound approval", async () => {
   const api = backend();
@@ -66,24 +62,17 @@ it("shows discovered jobs, artifacts and uncovered rules before one explicit rev
   expect(document.body.textContent).toContain("These checks are already approved");
 });
 
-it("records only the saved designation and never reapproves it during task creation", async () => {
+it("offers no release verification choice and creates the task without any designation", async () => {
   const api = backend({ approved, changed: false, proposal: candidate });
   const store = await mount("/m/local/new?kind=task&project=p", api);
-  expect(api.show).not.toHaveBeenCalled();
-  await choosePolicy(); await fill();
+  expect(document.body.textContent).not.toContain("Release verification");
+  expect(document.querySelector("label.fld select")).toBeNull();
+  await fill();
   document.querySelector<HTMLButtonElement>('button[aria-label="Save draft"]')!.click(); await settle();
-  expect(store.commands[0].payload).toMatchObject({ type: "create_task", projectReleaseQualification: designation });
+  expect(store.commands[0].payload).toMatchObject({ type: "create_task" });
+  expect(store.commands[0].payload).not.toHaveProperty("projectReleaseQualification");
   expect(store.commands[0].payload).not.toHaveProperty("releaseQualification");
-  expect(api.approve).not.toHaveBeenCalled(); expect(api.observe).not.toHaveBeenCalled();
-});
-
-it("refuses stale policy reuse and does not silently save an ordinary draft", async () => {
-  const api = backend({ approved, changed: true, proposal: candidate });
-  const store = await mount("/m/local/new?kind=task&project=p", api);
-  await choosePolicy(); await fill();
-  document.querySelector<HTMLButtonElement>('button[aria-label="Save draft"]')!.click(); await settle();
-  expect(document.body.textContent).toContain("Review the latest proposal");
-  expect(store.commands).toHaveLength(0);
+  expect(api.show).not.toHaveBeenCalled(); expect(api.approve).not.toHaveBeenCalled(); expect(api.observe).not.toHaveBeenCalled();
 });
 
 it("reads evidence only for designated tasks, naming the exact run, attempt, job and artifact", async () => {

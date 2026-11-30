@@ -9,6 +9,7 @@ import { Action } from "./layout";
 import { createLocalInput, questionDraftScope } from "./local-drafts";
 import { createInlineResultText, InlineResultText, ResultText } from "./result-text";
 import { clock } from "./selectors";
+import { humanRole } from "./session-model";
 
 /** `optionsOnly`: its options act by themselves (the runtime's stop question, a skill proposal), so an option takes no added words. */
 export type Ask = { id: string; draftBinding?: Decision["draftBinding"]; text: string; from: string; language?: "ru" | "en"; at: number | null; unavailable?: string; topic?: string; optionsOnly?: true; options: { label: string; sub?: string; optionId?: string; recommended?: true }[]; answer: { text: string } | null };
@@ -72,9 +73,9 @@ function Question(props: Shared & { ask: Accessor<Ask>; n: number; of: number; h
   return <div class="dc-panel" hidden={props.hidden} id={`decision-${ask().id}`} role={many() ? "group" : undefined} lang={ask().language ?? "en"} aria-label={many() ? copy().position(props.n, props.of) : undefined}>
     {/* A batch member may carry a short topic label naming its subject. */}
     <Show when={many()}><div class="dc-n cap muted">{copy().position(props.n, props.of)}<Show when={ask().topic}> · <span class="ws-dc-topic">{ask().topic}</span></Show></div></Show>
-    {/* Only the fixed question-source tokens are translated; worker roles stay as received. */}
+    {/* The fixed question-source tokens have their own words; a worker role reads as a name (code-reviewer -> Code reviewer). */}
     <Show when={ask().from} keyed>{from =>
-      <div class="dc-n cap muted ws-dc-from">{from === "runtime" ? copy().askedAutomatically : copy().askedBy(from === "coordinator" ? copy().coordinator : from)}</div>
+      <div class="dc-n cap muted ws-dc-from">{from === "runtime" ? copy().askedAutomatically : copy().askedBy(from === "coordinator" ? copy().coordinator : humanRole(from.replace(/^worker-/, "")))}</div>
     }</Show>
     <div class="dc-q"><ResultText breaks text={ask().text} /></div>
     <Show when={ask().unavailable}><div class="cap st-warn ws-dc-note">{ask().unavailable}</div></Show>

@@ -1,4 +1,7 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { render } from "solid-js/web";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mountPhone, Workspace, type PhoneShell, type PhoneState } from "../src";
@@ -93,7 +96,7 @@ describe("owner action cards", () => {
     expect(button("Sign in to GitHub", "Open sign-in in terminal")).toBeTruthy();
     expect(button("Sign in to GitHub", "I've signed in, check again")).toBeTruthy();
     expect(button("Sign in to GitHub", "Sign in with token")).toBeTruthy();
-    expect(button("Sign in to GitHub", "Dismiss")).toBeTruthy();
+    expect(button("Sign in to GitHub", "Hide details")).toBeTruthy();
     const field = gh.querySelector<HTMLInputElement>('input[aria-label="GitHub token"]')!;
     expect(field.type).toBe("password");
     expect(field.autocomplete).toBe("off");
@@ -104,10 +107,33 @@ describe("owner action cards", () => {
       expect(card(title)!.querySelector("input")).toBeNull();
     }
     const sudo = card("sudo needs your password")!;
-    expect(sudo.textContent).toContain("Password for sudo prompt opens here");
+    expect(sudo.textContent).toContain("without a password prompt");
     expect(sudo.querySelector("input")).toBeNull();
     expect(button("sudo needs your password", "Open sign-in in terminal")).toBeUndefined();
     expect(button("sudo needs your password", "Check again")).toBeTruthy();
+  });
+
+  it("keeps every control and hint in English when the coordinator replies in Russian, and wraps its actions", async () => {
+    await desktop(machine([{ ...SUDO, language: "ru" }]));
+    const sudo = card(SUDO.title)!;
+    expect([...sudo.querySelectorAll("button")].map(b => b.textContent?.trim())).toEqual(["Open task", "Hide details", "Retry blocked work", "Check again"]);
+    expect(sudo.textContent).toContain("The operation reported missing administrator access. Checking access runs sudo without a password prompt.");
+    expect(sudo.textContent).not.toMatch(/[Ѐ-ӿ]/);
+    // The card's action row wraps instead of clipping at the card width, at phone width and at zoom.
+    const css = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../src/owner-actions.css"), "utf8");
+    expect(css).toMatch(/\.owner-card \.l-bar\[data-bar="card"\] \.l-bar-actions \{[^}]*flex-wrap: wrap/);
+    expect(css).toMatch(/\.owner-card \.l-bar\[data-bar="card"\] \{[^}]*height: auto;[^}]*overflow: visible/);
+    expect(css).toMatch(/\.owner-card \.l-bar\[data-bar="card"\] \.l-bar-actions > button \{[^}]*--action-height: auto;[^}]*--action-white-space: normal;[^}]*max-inline-size: 100%;[^}]*overflow-wrap: anywhere/);
+  });
+
+  it("collapses locally and retries only on the explicit action", async () => {
+    const s = machine([SUDO]);
+    await desktop(s);
+    button(SUDO.title, "Hide details")!.click(); await settle();
+    expect(acts(s)).toEqual([]);
+    button(SUDO.title, "Show details")!.click();
+    button(SUDO.title, "Retry blocked work")!.click(); await settle();
+    expect(acts(s)).toEqual([{ projectId: "p1", actionId: SUDO.actionId, action: "dismiss" }]);
   });
 
   it("on the desktop: the terminal sign-in marks the action, opens the task's terminal and queues the command", async () => {

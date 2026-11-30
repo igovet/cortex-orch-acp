@@ -895,8 +895,13 @@ pub fn create_drafts_tx(
             return refuse("invalid_workspace_request");
         }
         fields.insert("description".into(), json!(draft.description));
-        // The sprint worktree marker is a host-side option, not part of the wire payload.
+        // Host-side options do not form part of the wire payload.
         if let Some(fields) = payload.as_object_mut() {
+            if let Some(title) = fields.remove("draftTitle") {
+                if !title.as_str().is_some_and(|t| !t.trim().is_empty() && t.chars().count() <= 200) {
+                    return refuse("invalid_workspace_request");
+                }
+            }
             fields.remove("sprintWorktree");
             fields.remove("sprintDeliverables");
             fields.remove("sprintChatLanguage");

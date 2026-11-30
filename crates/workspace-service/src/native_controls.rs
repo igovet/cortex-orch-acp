@@ -445,6 +445,7 @@ mod stop_continuation_tests {
         drop(runtime);
         std::fs::remove_dir_all(root).unwrap();
     }
+
 }
 
 /// Pause/Resume, bounded unknown outcomes and route ownership, without a paid engine.
@@ -592,6 +593,107 @@ mod resume_tests {
         drop(runtime);
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[tokio::test(flavor = "multi_thread")]
+    async fn answered_planning_tick_keeps_old_driver_and_obligation_retryable() {
+        let (root, runtime, _execution, task) = seeded(Routes {
+            generation: AtomicUsize::new(0),
+            default_available: true,
+        })
+        .await;
+        exec(&runtime, "UPDATE runtime_tasks SET state='PLANNING',revision=2;
+             INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
+               SELECT task_id,'NATIVE_COORDINATOR_RELAUNCH_REQUIRED','test','{\"question_id\":\"q2\"}',datetime('now') FROM runtime_tasks;
+             INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
+               SELECT task_id,'TASK_STATE_CHANGED','test','{\"state\":\"PLANNING\",\"previous\":\"WAITING_USER\"}',datetime('now') FROM runtime_tasks;").await;
+        let (cancel, mut cancelled) = tokio::sync::watch::channel(false);
+        let (_done, finished) = tokio::sync::watch::channel(false);
+        runtime.install_pump(task, cancel, finished).await;
+        runtime.resume_answered_planning().await.unwrap();
+        runtime.resume_answered_planning().await.unwrap();
+        assert!(!cancelled.has_changed().unwrap() && !*cancelled.borrow_and_update());
+        assert_eq!(sql(&runtime, "SELECT count(*) FROM runtime_events WHERE type='NATIVE_COORDINATOR_RELAUNCH_CLAIMED'").await, "0");
+        close(root, runtime).await;
+    }
+
+    /// A stale result in a completed runtime still takes the ordinary prompt
+    /// route: the result is reopened, the coordinator is continued, and a
+    /// retry of the same request does not duplicate the owner message.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn completed_stale_result_prompt_reopens_and_retries_once() {
+        let (root, runtime, execution, task) = seeded(Routes {
+            generation: AtomicUsize::new(0),
+            default_available: true,
+        })
+        .await;
+        exec(
+            &runtime,
+            "UPDATE runtime_tasks SET state='COMPLETED',synthesis='{\"summary\":\"old result\"}',blocker=NULL,revision=3;",
+        )
+        .await;
+        let request = json!({
+            "projectId":"project",
+            "executionId":execution,
+            "requestId":"stale-follow-up",
+            "action":"prompt",
+            "text":"Continue from the current task state."
+        });
+        let first = runtime
+            .control("project".into(), request.clone())
+            .await
+            .expect("stale result follow-up should be admitted");
+        assert_eq!(first["outcome"], "recorded");
+        assert_ne!(sql(&runtime, "SELECT state FROM runtime_tasks").await, "COMPLETED");
+        assert_eq!(
+            sql(&runtime, "SELECT count(*) FROM runtime_events WHERE type='USER_STEERING'").await,
+            "1"
+        );
+        let retry = runtime
+            .control("project".into(), request)
+            .await
+            .expect("same stale follow-up should replay");
+        assert_eq!(retry, first);
+        assert_eq!(
+            sql(&runtime, "SELECT count(*) FROM runtime_events WHERE type='USER_STEERING'").await,
+            "1"
+        );
+        assert_eq!(
+            sql(&runtime, "SELECT json_extract(payload_json,'$.text') FROM runtime_events WHERE type='USER_STEERING'" ).await,
+            "Continue from the current task state."
+        );
+        let _ = task;
+        close(root, runtime).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reviewing_result_prompt_uses_boundary_and_retries_once() {
+        let (root, runtime, execution, task) = seeded(Routes {
+            generation: AtomicUsize::new(0),
+            default_available: true,
+        })
+        .await;
+        exec(
+            &runtime,
+            "UPDATE runtime_tasks SET state='REVIEWING',synthesis='{\"summary\":\"current result\"}',blocker=NULL,revision=4;",
+        )
+        .await;
+        let request = json!({
+            "projectId":"project",
+            "executionId":execution,
+            "requestId":"review-follow-up",
+            "action":"prompt",
+            "text":"Please address this review note."
+        });
+        let first = runtime.control("project".into(), request.clone()).await.unwrap();
+        assert_eq!(first["outcome"], "recorded");
+        assert_eq!(sql(&runtime, "SELECT state FROM runtime_tasks").await, "REVIEWING");
+        assert_eq!(sql(&runtime, "SELECT count(*) FROM runtime_events WHERE type='USER_STEERING'").await, "1");
+        assert_eq!(runtime.control("project".into(), request).await.unwrap(), first);
+        assert_eq!(sql(&runtime, "SELECT count(*) FROM runtime_events WHERE type='USER_STEERING'").await, "1");
+        assert_eq!(sql(&runtime, "SELECT json_extract(payload_json,'$.text') FROM runtime_events WHERE type='USER_STEERING'").await, "Please address this review note.");
+        let _ = task;
+        close(root, runtime).await;
+    }
+
     fn control(execution: &str, key: &str, action: &str) -> Value {
         json!({"projectId":"project","executionId":execution,"requestId":key,"action":action})
     }
@@ -1738,6 +1840,92 @@ mod resume_tests {
         purge(draft).await.unwrap().unwrap();
         close(root, runtime).await;
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn workspace_answer_relaunches_ordinary_coordinator_question_once() {
+        let (root, runtime, execution, task) = seeded(Routes {
+            generation: AtomicUsize::new(0),
+            default_available: true,
+        })
+        .await;
+        let root_for_question = root.clone();
+        let question_id = runtime
+            .host
+            .executor
+            .write(move |db| {
+                db.execute(
+                    "UPDATE runtime_tasks SET state='PLANNING',blocker=NULL WHERE task_id=?",
+                    [&task],
+                )?;
+                lifecycle::event_tx(
+                    db,
+                    &task,
+                    "TASK_STATE_CHANGED",
+                    json!({"previous":"EXECUTING","state":"PLANNING"}),
+                )?;
+                let question = cortex_core::lifecycle::skill_proposals::request(
+                    db,
+                    &root_for_question,
+                    &task,
+                    "coordinator",
+                    "ask",
+                &json!({"question":"Continue?","recommended":1,"options":["Yes","No"]}),
+                )?;
+                Ok(question["question_id"].as_str().unwrap().to_owned())
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        let target = execution.clone();
+        let decisions = runtime
+            .host
+            .executor
+            .publication(move |store| {
+                control::decisions(
+                    store,
+                    "project",
+                    &actor(),
+                    &json!({"operation":"decisions.list","target":target}),
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        let item = decisions["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["questionId"] == question_id)
+            .cloned()
+            .expect("ordinary coordinator question binding");
+        assert_eq!(item["status"], "pending");
+        let request = json!({"protocol":{"major":1,"minor":8},"requestId":"workspace-answer-once","projectId":"project","actorId":actor(),"operation":"decisions.answer","target":item["decisionId"],"expectedVersion":item["version"],"ownerEpoch":item["ownerEpoch"],"payload":{"executionId":execution,"acpSessionId":item["acpSessionId"],"batchId":null,"answers":[{"decisionId":item["decisionId"],"questionId":question_id,"expectedVersion":item["version"],"optionId":null,"text":"Yes"}]}});
+        let first = runtime
+            .answer_command("project".into(), request.clone())
+            .await
+            .expect("answer commit");
+        assert_eq!(sql(&runtime, "SELECT count(*) FROM runtime_events WHERE task_id=(SELECT task_id FROM runtime_tasks) AND type='NATIVE_COORDINATOR_RELAUNCH_REQUIRED'").await, "1");
+        let required_id = sql(&runtime, "SELECT id FROM runtime_events WHERE task_id=(SELECT task_id FROM runtime_tasks) AND type='NATIVE_COORDINATOR_RELAUNCH_REQUIRED' ORDER BY id DESC LIMIT 1").await;
+        runtime.resume_answered_planning().await.unwrap();
+        for _ in 0..200 {
+            if sql(&runtime, "SELECT count(*) FROM runtime_events WHERE task_id=(SELECT task_id FROM runtime_tasks) AND type='NATIVE_COORDINATOR_RELAUNCH_CLAIMED'").await == "1" { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            runtime.resume_answered_planning().await.unwrap();
+        }
+        assert_eq!(sql(&runtime, "SELECT count(*) FROM runtime_events WHERE task_id=(SELECT task_id FROM runtime_tasks) AND type='NATIVE_COORDINATOR_RELAUNCH_CLAIMED'").await, "1");
+        assert_eq!(sql(&runtime, "SELECT json_extract(payload_json,'$.required_event_id') FROM runtime_events WHERE task_id=(SELECT task_id FROM runtime_tasks) AND type='NATIVE_COORDINATOR_RELAUNCH_CLAIMED' ORDER BY id DESC LIMIT 1").await, required_id);
+        assert_eq!(
+            runtime
+                .answer_command("project".into(), request)
+                .await
+                .unwrap(),
+            first
+        );
+        assert_eq!(sql(&runtime, "SELECT count(*) FROM runtime_events WHERE task_id=(SELECT task_id FROM runtime_tasks) AND type='NATIVE_COORDINATOR_RELAUNCH_CLAIMED'").await, "1");
+        close(root, runtime).await;
+    }
 }
 
 use crate::{actor, failure, native_runtime::Runtime};
@@ -2789,8 +2977,6 @@ impl Runtime {
             }
             .await;
             runtime.wake.notify_waiters();
-            // Python hands a committed answer to the next coordinator turn. A
-            // runtime stop question has no live driver left to wake.
             let committed = result.is_ok();
             let _ = send.send(result);
             if committed {
@@ -2802,9 +2988,9 @@ impl Runtime {
                         let _ = runtime.settle_task(&task).await;
                     }
                 }
-                // The answer already has a durable receipt. Continuing other tasks
-                // may take longer than the client deadline; the safety tick retries it.
                 let _ = runtime.continue_owed_tasks().await;
+                drop(_serial);
+                let _ = runtime.resume_answered_planning().await;
             }
         });
         reply
@@ -2844,7 +3030,112 @@ impl Runtime {
         for task in tasks {
             self.continue_one(&task).await?;
         }
+        self.resume_answered_planning().await?;
         Ok(active)
+    }
+
+    /// Relaunch a coordinator after its ordinary owner question was answered.
+    /// The answer transaction leaves a durable obligation until the new driver
+    /// has been installed. This keeps a crash or route failure retryable.
+    pub(super) async fn resume_answered_planning(self: &Arc<Self>) -> CoreResult<()> {
+        let Some(_serial) = self.background_control().await else {
+            return Ok(());
+        };
+        let tasks = self.host.executor.read(|db| {
+            let mut rows = db.prepare(
+                "SELECT r.task_id,r.id,o.owner_ref,o.epoch FROM runtime_events r
+                 JOIN runtime_tasks t USING(task_id)
+                 JOIN task_owners o USING(task_id)
+                 JOIN runtime_events transition ON transition.id=(
+                     SELECT id FROM runtime_events
+                     WHERE task_id=r.task_id AND type='TASK_STATE_CHANGED'
+                     ORDER BY id DESC LIMIT 1)
+                 WHERE r.type='NATIVE_COORDINATOR_RELAUNCH_REQUIRED'
+                   AND t.state='PLANNING'
+                   AND json_extract(transition.payload_json,'$.state')='PLANNING'
+                   AND json_extract(transition.payload_json,'$.previous')='WAITING_USER'
+                   AND r.id < transition.id
+                   AND r.id > coalesce((SELECT max(id) FROM runtime_events
+                     WHERE task_id=r.task_id AND type='TASK_STATE_CHANGED' AND id<transition.id),0)
+                   AND NOT EXISTS(SELECT 1 FROM runtime_events c
+                     WHERE c.task_id=r.task_id AND c.type='NATIVE_COORDINATOR_RELAUNCH_CLAIMED'
+                       AND json_extract(c.payload_json,'$.required_event_id')=r.id)
+                 ORDER BY r.id",
+            )?;
+            let values = rows.query_map([], |r| Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                OwnerEpoch { owner: r.get(2)?, epoch: r.get(3)? },
+            )))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(values)
+        })?.await.map_err(|_| CoreError::Refused("native_host_closed"))??;
+        let mut grouped = std::collections::BTreeMap::<String, (OwnerEpoch, Vec<i64>)>::new();
+        for (task, required, owner) in tasks {
+            grouped.entry(task).or_insert_with(|| (owner.clone(), Vec::new())).1.push(required);
+        }
+        for (task, (owner, required)) in grouped {
+            self.resume_answered_planning_task(&task, owner, &required).await?;
+        }
+        Ok(())
+    }
+
+    async fn resume_answered_planning_task(self: &Arc<Self>, task: &str, owner: OwnerEpoch, due: &[i64]) -> CoreResult<()> {
+        // A driver may be the turn that asked the question and is still
+        // draining. Never cancel or claim it as the relaunch.
+        if self.driven(task).await {
+            return Ok(())
+        }
+        if self.archive_fenced(task, true).await? {
+            return Ok(());
+        }
+        let _maintenance = match self
+            .host
+            .workspace_state
+            .as_ref()
+            .map(|state| crate::machine::maintenance::admission(state))
+            .transpose()
+        {
+            Ok(guard) => guard,
+            Err(_) => return Ok(()),
+        };
+        let route = self.coordinator_route(task, None).await?;
+        self.continue_task(
+            task.to_owned(),
+            owner.clone(),
+            "Continue from the retained state after the owner's answer. Reconcile the answer with the current goal and plan, then continue the task. Do not certify missing evidence.".to_owned(),
+            route,
+        )
+        .await?;
+        self.claim_answered_relaunch(task, &owner, due).await
+    }
+
+    async fn claim_answered_relaunch(
+        self: &Arc<Self>,
+        task: &str,
+        owner: &OwnerEpoch,
+        required: &[i64],
+    ) -> CoreResult<()> {
+        let task_id = task.to_owned();
+        let required = required.to_vec();
+        let owner = owner.clone();
+        self.host
+            .executor
+            .write(move |db| {
+                cortex_core::ownership::check_tx(db, &task_id, &owner)?;
+                for required_event_id in required {
+                    cortex_core::lifecycle::event_tx(
+                        db,
+                        &task_id,
+                        "NATIVE_COORDINATOR_RELAUNCH_CLAIMED",
+                        json!({"reason":"owner_answer","required_event_id":required_event_id}),
+                    )?;
+                }
+                Ok(())
+            })?
+            .await
+            .map_err(|_| CoreError::Refused("native_host_closed"))??;
+        Ok(())
     }
     /// Start a follower for every task the no-stop policy owes a continuation.
     pub(crate) async fn follow_owed_continuations(self: &Arc<Self>) -> CoreResult<()> {

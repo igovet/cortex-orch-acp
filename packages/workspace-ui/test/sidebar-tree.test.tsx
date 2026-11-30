@@ -27,7 +27,7 @@ const sprintRow = () => document.querySelector<HTMLAnchorElement>(".sidebar .tas
 
 it.each([
   { width: 260, locale: "en", done: "Done 1 of 14", working: "In progress: 0", waiting: "Waiting for you: 1", drafts: "Not started: 12", unverified: "Of Done, closed without verification: 1" },
-  { width: 220, locale: "ru-RU", done: "Готово 1 из 14", working: "В работе: 0", waiting: "Ожидают вас: 1", drafts: "Ещё не начаты: 12", unverified: "Из готовых — закрыты без проверки: 1" },
+  { width: 220, locale: "ru-RU", done: "Done 1 of 14", working: "In progress: 0", waiting: "Waiting for you: 1", drafts: "Not started: 12", unverified: "Of Done, closed without verification: 1" },
 ])("counts the board's Closed as is card in Done at sidebar width $width", async ({ width, locale, done, working, waiting, drafts, unverified }) => {
   vi.spyOn(navigator, "language", "get").mockReturnValue(locale);
   localStorage.setItem("cw.ws.sidebarWidth", JSON.stringify(width));

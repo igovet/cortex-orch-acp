@@ -110,8 +110,9 @@ export function StepDetail(props: { step: DisplayStep; taskId: string; metadataO
   const diff = createMemo(() => editDiff(props.step));
   const failure = () => props.step.failure?.trim();
   const shownPath = () => isProjectRoot(props.step.path) ? PROJECT_ROOT : props.step.path;
-  return <Show when={props.step.path || (!props.metadataOnly && (props.step.query || props.step.command)) || diff() || props.step.notice || failure()}><div class="ws-step-detail">
+  return <Show when={props.step.path || (!props.metadataOnly && (props.step.query || props.step.command)) || diff() || props.step.notice || props.step.batchNotice || failure()}><div class="ws-step-detail">
     <Show when={failure()}>{f => <div class="ws-step-failure st-bad" role="note">{f()}</div>}</Show>
+    <Show when={props.step.batchNotice}><div class="cap">{props.step.batchNotice}</div></Show>
     <Show when={props.step.notice}><div class="cap st-warn">{props.step.notice}</div></Show>
     <Show when={props.step.path}><button class="lnk ws-step-path" onClick={() => void open()} aria-label={`Open ${shownPath()} in Code`}>{shownPath()}</button></Show>
     <Show when={error()}><div role="alert">{error()}</div></Show>
@@ -275,6 +276,7 @@ export function StepRow(props: { view: StepView; taskId: string; tone?: string; 
         <button class="lnk step-t" onClick={() => void file.open(detail()?.path)} aria-label={`Open ${props.view.target} in Code`}>{props.view.target}</button>
       </Show>
     </Show>
+    <Show when={detail()?.batchNotice}><span class="step-r">More to read</span></Show>
     <Show when={props.status}><span class="step-r">{props.status}</span></Show>
   </>;
   return <div class="step">

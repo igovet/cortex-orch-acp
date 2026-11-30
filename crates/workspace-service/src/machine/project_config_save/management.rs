@@ -469,6 +469,10 @@ pub fn update_mcp(environment: &RouteEnvironment, expected: &Value, operations: 
     for (index, (operation, node)) in items.iter().zip(&ordered_items).enumerate() {
         let field = format!("operations[{index}]");
         let name = &operation["name"];
+        if name.as_str().is_some_and(crate::native_mcp::installed_builtin) {
+            errors.coded(format!("{field}.name"), "built_in_mcp", "This server is built into Cortex Workspace.");
+            continue;
+        }
         let known = name.as_str().and_then(|n| {
             entries(&mut servers)
                 .iter()

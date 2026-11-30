@@ -369,10 +369,11 @@ it("shows the recorded model and effort wherever an agent is named, and omits th
   session.timeline=[{id:"workers",kind:"workers",title:"Workers",workerIds:["w","w2"]}];
   state.sessions=[session];
   await mount(`/m/${LOCAL_MACHINE_ID}/t/t/workers/w`,state,p=>{p.port.readWorkerActivity=async()=>({activity:[],activityCursor:null,messages:[]});});
+  document.querySelector<HTMLButtonElement>(".livepane .ws-head-toggle")!.click(); await settle();
   expect(document.querySelector(".d-grid")?.textContent).toMatch(/Model.*opus.5\.5.*high/i);
-  const worker=[...document.querySelectorAll<HTMLElement>(".wcard")].find(c=>c.textContent?.includes("frontend-dev"))!;
+  const worker=[...document.querySelectorAll<HTMLElement>(".wcard")].find(c=>/frontend.dev/i.test(c.textContent ?? ""))!;
   expect(worker.querySelector(".l3")?.textContent).toMatch(/opus.5\.5/i);
-  expect([...document.querySelectorAll<HTMLElement>(".wcard")].find(c=>c.textContent?.includes("reviewer"))!.querySelector(".l3")?.textContent).not.toMatch(/opus/i);
+  expect([...document.querySelectorAll<HTMLElement>(".wcard")].find(c=>/reviewer/i.test(c.textContent ?? ""))!.querySelector(".l3")?.textContent).not.toMatch(/opus/i);
   expect(document.querySelector('.wcard[href$="/workers/cortex"] .l3')?.textContent ?? "").toMatch(/gpt-6-luna|luna/i);
   dispose?.(); document.body.innerHTML="";
   await mount(`/m/${LOCAL_MACHINE_ID}/t/t`,state);

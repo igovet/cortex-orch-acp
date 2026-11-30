@@ -50,6 +50,31 @@ const save = () => all("button").find(b => /^Save MCP servers on/.test(b.textCon
 const last = (s: ReturnType<typeof scriptedPort>) => s.commands.at(-1)!.payload as Extract<WorkspaceCommand, { type: "save_surface" }>;
 
 describe("MCP servers for one project", () => {
+  it("shows built-ins as locked on both scopes and excludes them from the project write", async () => {
+    const s = await open(M, world(c => {
+      for (const name of ["codebase-memory-mcp", "playwright"]) {
+        c.surfaces.mcp_servers.push(server(name, { unsupportedKeys: ["@workspace/built-in"] }));
+      }
+      c.projects.p.mcp!.overrides.playwright = false;
+      c.projects.p.mcp!.servers.push(server("codebase-memory-mcp", { enabled: false }));
+    }));
+    const locked = () => {
+      for (const name of ["codebase-memory-mcp", "playwright"]) {
+        expect(document.body.textContent).toContain(`${name} · Built in · Always on for eligible workers`);
+        expect($(`input[aria-label^="${name}"]`)).toBeNull();
+        expect(button(`Edit ${name}`)).toBeUndefined();
+      }
+    };
+    locked();
+    await choose("Cedar");
+    locked();
+    $<HTMLInputElement>('input[aria-label="docs for this project"]')!.click();
+    await settled();
+    save()!.click();
+    await settled();
+    expect(last(s).value).toEqual({ servers: [], overrides: { docs: false } });
+  });
+
   it("offers the project picker, and with no project chosen shows only the machine's servers", async () => {
     await open(M);
     expect($('[popovertarget="m-scope-project"]')).toBeTruthy();

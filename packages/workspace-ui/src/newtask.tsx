@@ -1,6 +1,6 @@
-import { createEffect, createMemo, createResource, createSignal, createUniqueId, For, on, onCleanup, Show, useContext } from "solid-js";
+import { createEffect, createMemo, createSignal, createUniqueId, For, on, onCleanup, Show, useContext } from "solid-js";
 import { Portal } from "solid-js/web";
-import { capabilityOf, effectiveCeiling, FEATURES, machineDefaults, machineEffort, resolveEffort, routingFor, type CommandReceipt, type ProjectReleaseDesignation, type ReleaseQualificationIntent, type SprintRunMode, type TaskSettings } from "@cortex/workspace-domain";
+import { capabilityOf, effectiveCeiling, FEATURES, machineDefaults, machineEffort, resolveEffort, routingFor, type CommandReceipt, type SprintRunMode, type TaskSettings } from "@cortex/workspace-domain";
 import { createAttachments, createDictation, MessageComposer, RouteBar } from "./composer";
 import { useWs } from "./ctx";
 import { createRequestFeedback, RequestStatus } from "./request-feedback";
@@ -38,14 +38,10 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
   const chooseCheckout = (value: "worktree" | "main") => { checkoutPicked = true; setCheckout(value); };
   // A folder without Git has no branches: the task works in the folder itself, and nothing offers a branch choice.
   const noGit = () => summary()?.project.hasGit === false;
-  const projectReleaseSelected = () => kind() === "task" && releaseChannel() === "project";
-  const noWorktree = () => projectReleaseSelected() ? ws.t("ciProjectFolderRequired") : noGit() ? ws.t("worktreeNeedsGit") : !ws.can(FEATURES.taskWorktrees) ? ws.t("noTaskWorktrees")
+  const noWorktree = () => noGit() ? ws.t("worktreeNeedsGit") : !ws.can(FEATURES.taskWorktrees) ? ws.t("noTaskWorktrees")
     : kind() !== "sprint" && pickedSprint()?.runMode === "automatic" && pickedSprint()?.checkout?.shared !== true ? ws.t("worktreeNeedsManualOrHybrid") : undefined;
   const separate = () => !noWorktree();
   const checkout = () => pickedSprint()?.checkout?.kind ?? (separate() ? chosen() : "main");
-  const [releaseChannel, setReleaseChannel] = createSignal<ReleaseQualificationIntent["channel"] | "project" | "">("");
-  const offersProjectPolicy = () => ws.store.mode === "real" && ws.can(FEATURES.projectRelease) && !!ws.store.projectRelease;
-  const offersRelease = () => ws.store.mode === "real" && ws.can(FEATURES.releaseQualification);
   const [runMode, setRunMode] = createSignal<SprintRunMode>("manual");
   // A worktree sprint shares one worktree by default; the owner can ask for one per task, which runs in Manual only.
   const [scope, setScope] = createSignal<"sprint" | "task">("sprint");
@@ -81,20 +77,8 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
       return { ...preferred, model: model?.id ?? "", effort: resolveEffort(routePicked ? preferred.effort : "", machineEffort(ws.machine()), model?.efforts) };
     });
   });
-  const [approved] = createResource(() => releaseChannel() === "project" && offersProjectPolicy() && !summary()?.offline && summary()?.project.id, async id => {
-    try {
-      const review = await ws.store.projectRelease!.show(id);
-      return { id, designation: review.changed ? null : review.approved?.designation ?? null, changed: review.changed, issue: "" };
-    } catch (error) { return { id, designation: null, changed: false, issue: error instanceof Error ? error.message : String(error) }; }
-  });
-  const policy = (): ProjectReleaseDesignation | null => {
-    const value = approved();
-    return !approved.loading && value?.id === summary()?.project.id ? value?.designation ?? null : null;
-  };
-  const policyOff = () => !projectReleaseSelected() || policy() ? null
-    : approved.loading ? ws.t("ciLoading") : approved()?.issue || (approved()?.changed ? ws.t("ciRulesChanged") : ws.t("ciNoApprovedPolicy"));
   const blocked = () => !summary() ? "Add a project to this machine first" : summary()!.offline ? `${summary()!.machine.name} is offline`
-    : policyOff() ?? (pickedSprint()?.checkout?.kind === "worktree" ? noWorktree() ?? null : null);
+    : (pickedSprint()?.checkout?.kind === "worktree" ? noWorktree() ?? null : null);
   const empty = () => !text().trim();
   const draftTitle = () => ws.demo?.title.draft(text()) ?? "";
   const title = () => renamed() ?? draftTitle();
@@ -132,7 +116,7 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
     if (id) onCleanup(ws.store.interest(id, "facts"));
   }));
   // Only a real switch of project clears them, not the first projection arriving under a deep link.
-  createEffect(on(projectId, (_id, previous) => { if (previous === undefined) return; setSprintId(null); setTarget(null); setReleaseChannel(""); }, { defer: true }));
+  createEffect(on(projectId, (_id, previous) => { if (previous === undefined) return; setSprintId(null); setTarget(null); }, { defer: true }));
   /** The title is kept here until the draft is saved, so Save on it writes nothing to the machine yet. */
   const saveTitle = (title: string): Promise<CommandReceipt> => { clearTimeout(naming); setRenamed(title); setTitleState("named"); return Promise.resolve({ requestId: "new-task-title", ok: true, outcome: "local", message: "" }); };
 
@@ -150,11 +134,7 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
       ws.go({ name: "sprint", machine: s.machine.id, project: s.project.id, sprint: receipt.entityId, tab: "planning" });
       return;
     }
-    const channel = releaseChannel();
-    const designation = channel === "project" ? policy() : null;
     const receipt = await request.run({
-      ...(designation ? { projectReleaseQualification: designation } : {}),
-      ...(channel && channel !== "project" ? { releaseQualification: { profile: "cortex_desktop_deb_v1" as const, channel } } : {}),
       type: "create_task", projectId: s.project.id, description: text(), attachments:files.files(), settings: settings(), sprintId: pickedSprint()?.id,
       checkout: checkout() === "main" ? { kind: "main" } : { kind: "worktree", branch: branch(), path: `worktrees/${slug(title())}-${ws.unique()}` },
     });
@@ -277,25 +257,6 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
           <Show when={titleState() === "named"}><dd><FieldEdit label="Task title" value={title()} save={saveTitle} closed={{ class: "tt ws-edit", text: saved => saved }} /></dd></Show>
           <Show when={titleState() === "failed"}><dd><FieldEdit label="Task title" value={draftTitle()} save={saveTitle} closed={{ class: "tt muted ws-edit", text: saved => saved }} /></dd><dd class="row"><span class="cap st-warn">Title not generated</span><button class="btn btn-sm" onClick={generate}>Retry</button></dd></Show>
         </dl></Show>
-        <Show when={kind() === "task" && (offersRelease() || offersProjectPolicy())}>
-          <label class="fld">
-            <span class="lab">{ws.t("releaseChecks")}</span>
-            <select class="inp" value={releaseChannel()} onChange={event => {
-              const value = event.currentTarget.value;
-              setReleaseChannel(value === "dev" || value === "release" || value === "project" ? value : "");
-            }}>
-              <option value="">{ws.t("ordinaryTask")}</option>
-              <Show when={offersProjectPolicy()}><option value="project">{ws.t("ciUseApproved")}</option></Show>
-              <Show when={offersRelease()}><option value="dev">{ws.t("verifyDevPackage")}</option>
-              <option value="release">{ws.t("verifyReleasePackage")}</option></Show>
-            </select>
-          </label>
-          <Show when={releaseChannel() === "project"}>
-            <Show when={policyOff()}>{message => <p role="status">{message()}</p>}</Show>
-            <Show when={policy()}>{selection => <div class="cap muted">{ws.t("ciPolicyRevision")} <code>{selection().policyVersion}</code></div>}</Show>
-            <Show when={summary()}>{selected => <A class="lnk" to={{ name: "project", machine: selected().machine.id, project: selected().project.id, view: "settings", scope: { kind: "all" } }}>{ws.t("ciReviewSettings")}</A>}</Show>
-          </Show>
-        </Show>
         <Show when={hasTaskPanel()} fallback={<><TaskCheckout /><Target hint={`Git default branch. The task stops at ${step()} for your confirmation.`} /></>}>
           <Show when={docked()} fallback={<div class="task-workspace__inline"><TaskWorkspace /></div>}>{mount =>
             <Portal mount={mount()}><TaskWorkspace /></Portal>}

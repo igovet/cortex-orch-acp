@@ -294,7 +294,28 @@ async fn full_socket_reply_matches_the_frozen_oracle_and_delivers_diagnostics() 
         // Nothing in these fixtures is launchable, so no background model fetch is started or reported.
         want["machineName"] = json!("Local");
         want["catalogueRefresh"] = json!({"running":false,"failed":[]});
-        assert_eq!(raw, json!({"ok":true,"result":want}), "{}", case["name"]);
+        // Current read contract exposes the auxiliary-model surface and the
+        // preset-review status even when no local settings are present.
+        want["config"]["auxiliaryModels"] = json!({"automatic":null,"options":[]});
+        want["config"]["surfaces"]["auxiliary_models"] = json!({});
+        if let Some(surfaces) = want.get_mut("surfaces").and_then(Value::as_object_mut) {
+            surfaces.remove("auxiliary_models");
+        }
+        want["config"]["presetReview"] = json!({
+            "entries": [],
+            "revisions": {"routing":"absent","user_defaults":"absent"},
+            "shippedRevision":"sha256:a23990928f3b3cf3dd0941f9c57bebed937625fdb3dfeff125e3d2aa883f46db",
+            "state":"none",
+            "total": 0
+        });
+        want["config"]["revisions"]["auxiliary_models"] = json!(0);
+        want["tokens"]["auxiliary_models"] = json!("absent");
+        want.as_object_mut().unwrap().remove("presetReview");
+        if let Some(revisions) = want.get_mut("revisions").and_then(Value::as_object_mut) {
+            revisions.remove("auxiliary_models");
+        }
+        let expected = json!({"ok":true,"result":want});
+        assert_eq!(raw, expected, "{}", case["name"]);
         assert_eq!(before, snapshot(&f.config()));
         assert_eq!(home, snapshot(&f.root.join("home")));
         f.stop().await;

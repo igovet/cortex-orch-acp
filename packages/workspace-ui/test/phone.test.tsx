@@ -385,10 +385,10 @@ describe("machines on a phone", () => {
     f.shell.notifications = { set, battery: vi.fn(async () => undefined), taps: listener => { tap = listener; return () => { tap = null; }; } };
     await mount(f.shell);
     expect(set.mock.calls.map(c => c[0])).toEqual([true]);
-    // Android shows the words in the interface's language; this test runs in English.
+    // Android shows the same English words whatever the phone's locale.
     expect(set.mock.calls[0][1]).toMatchObject({ ongoingTitle: "Connected to your computers", kinds: { failed: "Task failed" }, channels: { answer: { name: "Needs your answer" } } });
-    expect(notificationWords(key => workspaceCopy(key, "ru-RU"))).toMatchObject({ ongoingTitle: "На связи с компьютерами",
-      kinds: { question: "Нужен ваш ответ", result: "Задача завершена", failed: "Сбой задачи" } });
+    expect(notificationWords(key => workspaceCopy(key, "ru-RU"))).toMatchObject({ ongoingTitle: "Connected to your computers",
+      kinds: { failed: "Task failed" } });
     // A connection change is not a new wish: nothing is applied again.
     f.publish({ ...f.state, machines: [machine("a", "Workstation", { state: "offline", path: null }), machine("b", "Laptop")] }); await settle();
     expect(set).toHaveBeenCalledTimes(1);

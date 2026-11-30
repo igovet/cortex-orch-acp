@@ -12,7 +12,7 @@ import { FieldEdit } from "./field-edit";
 import { A, FactLine, I, Keyed, Modal, Pop } from "./kit";
 import { ActionBar, revealWhenCut } from "./layout";
 import { behindTarget, conflictLine, finishBlocked, mergeControls, taskCheckout } from "./review-model";
-import { pauseSettingsPage, checkedResult, checksOf, checkWhy, closeBlocked, closeConsequences, contextLine, editedFiles, externalDoneBlocked, externalExitPending, languageLabel, modeLabel, pausedExternalClose, pausedExternalCloseBlocked, resumeState, sessionModel, stateChip, stoppedAt, stopLabel, taskSettings, tokens, unconfirmedState, usesMachineRoute, workerModel, workerState, workersOutcome, type SessionModel } from "./session-model";
+import { pauseSettingsPage, checkedResult, checksOf, checkWhy, closeBlocked, closeConsequences, contextLine, editedFiles, externalDoneBlocked, externalExitPending, languageLabel, modeLabel, pausedExternalClose, pausedExternalCloseBlocked, resumeState, sessionModel, stateChip, stoppedAt, stopLabel, taskSettings, tokens, unconfirmedState, usesMachineRoute, workerLabel, workerModel, workerState, workersOutcome, type SessionModel } from "./session-model";
 import { CHECK_ICON, VERIFICATION } from "./worker";
 import { archiveBlocked, ARCHIVE_STOP_UNCONFIRMED } from "./git-actions-model";
 import { spendRows, StallBadge, useLiveSpend } from "./task-spend";
@@ -229,7 +229,7 @@ function SessionPanel(props: { m: SessionModel; pick: string | null }) {
         <Kv rows={[["Workers", `Stopped${stoppedAt(m()) === null ? "" : ` at ${clock(stoppedAt(m()))}`}`], ["Checkout", "Untouched"], ["Decisions", open() ? `${open()} still open` : "None open"], ["Queue", `${m().queue.length} kept`]]} /></div>
     </Show>
     <Show when={selected()}>{w => <div class="ins-sec"><div class="ins-h"><span>Selected worker</span></div>
-      <Kv rows={[["Worker", w().role], ["State", workerState(w()).label], ["Model", workerModel(w(), ws.route)], ...(w().scope.length ? [["Scope", w().scope.join(", "), true] as [string, string, boolean]] : []), ["Edited", `${editedFiles(w()).files} files, +${editedFiles(w()).add} −${editedFiles(w()).del}`], ["Commands", `${w().activity.filter(a => a.command).length} run`]]} /></div>}</Show>
+      <Kv rows={[["Worker", workerLabel(w())], ["State", workerState(w()).label], ["Model", workerModel(w(), ws.route)], ...(w().scope.length ? [["Scope", w().scope.join(", "), true] as [string, string, boolean]] : []), ["Edited", `${editedFiles(w()).files} files, +${editedFiles(w()).add} −${editedFiles(w()).del}`], ["Commands", `${w().activity.filter(a => a.command).length} run`]]} /></div>}</Show>
     <div class="ins-sec">
       <div class="ins-h"><span>{t().checkout.kind === "worktree" ? "Worktree" : "Checkout"}</span></div>
       <Kv rows={[...(t().checkout.kind === "worktree" ? [["Path", (t().checkout as { path: string }).path, true] as [string, string, boolean]] : []), ["Branch", t().checkout.branch, true], ...base(), [sameBranch(t(), m().view.target) ? "Target branch" : "Merge into", m().view.target, true], ...uncommitted(), ["Conflicts", t().merge && t().conflict !== "none" ? (ws.store.mode === "real" && !t().merge!.files.length ? "No paths displayed" : conflictLine(t().merge!)) : "None"]]} />
@@ -251,7 +251,7 @@ function SessionPanel(props: { m: SessionModel; pick: string | null }) {
     </Show>
     <Show when={m().workers.length > 0}>
       <div class="ins-sec"><div class="ins-h"><span>Workers</span><span>{workersOutcome(m().workers, m().active.length)}</span></div>
-        <Keyed each={m().workers} by={w => w.id}>{w => { const f = () => workerState(w()); return <A class="wins ws-wins" to={{ name: "task", machine: m().view.machine.id, task: m().view.id, tab: "workers", worker: w().id }}><I n={f().icon} s={14} class={`${f().spin ? "spin " : ""}${f().tone === "st-idle" ? "faint" : f().tone}`} /><span class="trunc">{w().role}</span><span class={`st ${f().tone}`}>{f().label}</span></A>; }}</Keyed>
+        <Keyed each={m().workers} by={w => w.id}>{w => { const f = () => workerState(w()); return <A class="wins ws-wins" to={{ name: "task", machine: m().view.machine.id, task: m().view.id, tab: "workers", worker: w().id }}><I n={f().icon} s={14} class={`${f().spin ? "spin " : ""}${f().tone === "st-idle" ? "faint" : f().tone}`} /><span class="trunc">{workerLabel(w())}</span><span class={`st ${f().tone}`}>{f().label}</span></A>; }}</Keyed>
       </div>
     </Show>
     <div class="ins-sec"><div class="ins-h"><span>Route and access</span></div>

@@ -246,7 +246,7 @@ enum Change<'a> {
     Cancel { member: &'a str },
 }
 
-fn version_text(v: &Value) -> Option<String> {
+pub(super) fn version_text(v: &Value) -> Option<String> {
     v.as_str().map(str::to_owned).or_else(|| v.as_i64().map(|n| n.to_string()))
 }
 

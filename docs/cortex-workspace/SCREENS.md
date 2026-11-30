@@ -148,7 +148,7 @@ A created sprint has **New task** and **Close sprint…** in its title band; a n
   of the run. The closed task has no active decision and retains a warning with a link to Diagnostics. The
   Board and List put it under **Closed, not verified**, not **Done**.
 - Permission and access waits keep their own explicit Allow and Reject decision. They are not chat. A worker engine's request to go beyond the access mode (read or write outside the project, credential or key files, Git control files or engine settings, a deletion, a web fetch) is a Permission card (a command run in the sandbox reads outside the project without one) in the task's Conversation, "Asked by <role>": one line saying who wants to read, write, delete, run or fetch what, the exact paths (past three, the rest fold behind "N more"), why it needs the owner, the access mode, and Deny and Allow once; no text field and no model or effort choice. While it waits the task needs the owner and the desktop notification for a waiting question covers it. Answered, it reads as the request with "Allowed once" or "Denied" and the time; withdrawn (the task paused or stopped, the worker's session ended, the service restarted), as "Withdrawn:" and the reason.
-- Questions about an eligible current result go through Conversation’s read-only answer path. The question and answer belong to that result version. Choose **Request changes…** to resume implementation. Files can accompany an explicit request for changes.
+- Send a message in Conversation to continue implementation during review. Files can accompany the message. Use **Ask about result…** on an eligible current result for a read-only answer bound to that version.
 - Result: one current result, inline, with check outcomes (Passed, Failed, Not run, Unverified) and their provenance. Accept vN accepts only that exact version, and the outcome reads "Accepted vN; not committed or merged". Commit, Merge, Create PR or Close is a separate confirmation with its own press. The same decision component serves Changes and Inspector; no second acceptance flow exists.
 - Dock: the workers bar, queued rows and the composer at the bottom of a Conversation, the planning conversation and a worker's page stand in the pane below the feed, never over it: the feed and its scrollbar end at the dock's top edge, so nothing of the feed shows beside, between or under the dock's rows, and at the end the scrollbar's thumb reaches the feed's visible bottom. The feed's last entry ends above the dock with the usual gap. The Latest pill floats over the feed's bottom edge with no band or background of its own, short of the feed's scrollbar, and never changes the feed's size.
 - Copy: every full message, the owner's and a received one alike, has its own Copy button: the task and sprint brief, the owner's messages and steers, the coordinator's and planner's replies, a worker's messages and the owner's messages to it, and the task and worker result cards. It copies the message's Markdown source exactly as recorded (headings, lists, fenced code, links and blank lines), never the rendered text or a clipped preview, and reads "Copied" after the clipboard write succeeds. If the clipboard refuses both browser copy paths, the control shows the exact text for manual copying. The same feedback applies to Copy controls for IDs, paths and fenced code. The button appears when the pointer is over its message or when it takes keyboard focus, and stays visible while it reads "Copied" or "Not copied"; its caption line under received text stays reserved while the button is hidden, so it never overlaps the next entry and the message text does not move. Tool rows, status lines and settled question cards have no Copy.
@@ -711,7 +711,7 @@ A tab that already shows the task or sprint (any of its tabs) comes forward inst
 
 ## Sudo password prompt
 
-**Status: built in the shared interface (`packages/workspace-ui/src/sudo-prompt.tsx`, `sudo-prompt.css`) and shown by the desktop and the phone shell alike; covered by Vitest and no-paid service tests with a fake `sudo` only. Not seen in the native window or on a device, and no real sudo password has been typed through it.**
+The desktop and phone share the password card. Component tests exercise submission, cancellation and typing across polling updates. The optional no-paid `real-sudo-prompt-cancel` service test verifies that a real system sudo opens the request and records cancellation without a password.
 
 When a command a task runs on the machine asks for root with `sudo`, a card titled **Password for sudo** appears over the bottom right corner of the window (on a phone, across the bottom of the screen). It is not modal: the rest of the interface, and the task's other work, carry on; only the asking command waits. The card names the project, task and worker, shows sudo's command line in a code block and the folder it runs in, says that the password goes to sudo on the machine and is neither saved nor shown to the model, and counts down to its close (10 minutes). Below that is a masked password field (no autofill, spell check or capitalization) with **Cancel** and **Submit**. Submit sends the password once and clears the field; the card closes when the machine confirms. Cancel sends a cancel and sudo fails as it would without a password. A refusal (the prompt already closed, or a password that spans lines) shows under the field in words. Several open prompts stack, oldest first. The prompts are read every 2 seconds while the machine is connected; an older service without them shows nothing.
 
@@ -721,20 +721,20 @@ On a phone the same card answers over the paired connection. While the computer'
 
 **Status: built in the shared interface (`packages/workspace-ui/src/owner-actions.tsx`, `owner-actions.css`, `terminal-command.ts`) on the service's `owner_actions.list`/`owner_actions.act`, and shown by the desktop and the phone shell alike; covered by Vitest and no-paid service tests with a fake `gh` and fake tokens only. Not seen in the native window or on a device; no real sign-in or token has gone through it.**
 
-When a task's work needs access the machine lacks (it is not signed in to GitHub, Codex or Claude, or `sudo` needs the owner), the task does not stop and the blocked work waits. A card appears over the top right corner of the window (on a phone, across the top of the screen), titled by what is missing: **Sign in to GitHub**, **Sign in to Codex**, **Sign in to Claude**, **sudo needs your password**, or **Access needed:** and the service's name. It is not modal. It names the project and task, says in plain words what the task could not do, and offers what the machine supports for that service:
+When a task's work needs access the machine lacks (it is not signed in to GitHub, Codex or Claude, or `sudo` needs the owner), the task does not stop and the blocked work waits. A card appears over the top right corner of the window (on a phone, across the top of the screen), titled by what is missing: **Sign in to GitHub**, **Sign in to Codex**, **Sign in to Claude**, **Administrator access required**, or **Access needed:** and the service's name. It is not modal. It names the project and task, says in plain words what the task could not do, and offers what the machine supports for that service:
 
 | Service | Open sign-in in terminal | Paste a token | Check again |
 | --- | --- | --- | --- |
 | GitHub | `gh auth login` | yes (`gh auth login --with-token`) | yes |
 | Codex | `codex login` | no | yes |
 | Claude | `claude auth login` | no | yes |
-| sudo | no (the card says a Password for sudo prompt opens when the command asks) | no | yes |
+| sudo | no (the access probe runs without prompting) | no | yes |
 | other | no | no | no |
 
 - **Open sign-in in terminal** (desktop with a terminal) opens the task, opens the bottom terminal on its project shell (the project folder) and types the login command there once. Without a terminal, and always on a phone, the card shows the command in a code block and says to run it in a terminal on the computer, then check again. The phone has no terminal.
 - **Paste a token** is a masked field (no autofill or spell check) with **Sign in with token**. Submitting clears the field at once; the token goes to the CLI on the machine once and is not saved or shown to the model ([security](../../SECURITY.md#owner-actions-sign-ins-and-pasted-tokens)). On a phone with Settings, Remote access, **Passwords and tokens from phones** off, the card has no field and says to paste the token on the computer.
-- **I've signed in, check again** (for sudo, **Check again**) asks the machine to check now; when the access is there the card closes, otherwise it says the sign-in is still missing. The machine also checks every 60 seconds while the card is open, and a sudo card closes when a Password for sudo prompt of the same task is answered.
-- **Dismiss** closes the card; the task retries the blocked work anyway. **Open task** goes to the task.
+- **I've signed in, check again** (for sudo, **Check again**) asks the machine to check access now. A successful check closes the card. The service also checks on its scheduled retry. The password dialog belongs to the individual command that requested it.
+- **Hide details** collapses the card locally. **Retry blocked work** closes the action and permits a retry. **Open task** appears outside the current task.
 
 Several cards stack, oldest first. They are read every 5 seconds while the machine is connected; an older service without them shows nothing. A new card raises one window notification on the desktop (through the window's own notifications, while notifications and "Questions and permissions" are on and the task is not on view), opening the task; it is announced once. The phone has no notifications.
 
@@ -839,15 +839,15 @@ No tooltip repeats a clear text action such as Save, Add project, New task, Sear
 
 ## Orchestration settings (desktop)
 
-**Status: built in the Workspace interface (`packages/workspace-ui`), part of the unreleased 1.0.6 changes.** The eight-section structure below is the built structure. It replaces the former nine-page structure (Overview, Coordinator, Models, Routing, Route preview, Limits and fallback, Tools and MCP, Profiles, and Files and presets) and the separate Engine connections item. Where the build differs from the Paseo panel, the difference is stated in this section.
+**Status: built in the Workspace interface (`packages/workspace-ui`), part of the unreleased 1.0.6 changes.** The section list below describes the built structure. It replaces the former nine-page structure (Overview, Coordinator, Models, Routing, Route preview, Limits and fallback, Tools and MCP, Profiles, and Files and presets) and the separate Engine connections item. Where the build differs from the Paseo panel, the difference is stated in this section.
 
-Owner decision (2026-11-19): the Workspace orchestration settings follow the structure and the way of configuring of the Cortex settings panel in the Paseo plugin. The same sections appear in the same order, each setting is configured the same way, and each section keeps the same save model. The Workspace visual language is applied on top. The owner chose to implement without a mockup approval step; this section records the built behaviour.
+Owner decision (2026-11-19): the Workspace orchestration settings follow the structure and the way of configuring of the Cortex settings panel in the Paseo plugin. Shared sections keep the same order and save model; Workspace-only sections are marked below. The Workspace visual language is applied on top. The owner chose to implement without a mockup approval step; this section records the built behaviour.
 
 Per-machine orchestration settings reach field-level parity with the Cortex configuration that Paseo exposes ([CW-R41](requirements.md), [CW-R23](requirements.md)). [CW-U07](backlog/CW-U07.md) holds the field inventory and the acceptance criteria, and names the section for each field.
 
 Each section is scoped to one machine. The context bar shows the machine name and connection state, and the profile bar below it shows the active profile and its state. The Project picker appears only where a project scope applies.
 
-Nine sidebar sub-items sit under the machine's Orchestration item, in this order:
+Ten sidebar sub-items sit under the machine's Orchestration item, in this order:
 
 | # | Sidebar label | Paseo section | Writes | Project picker |
 |---|---|---|---|---|
@@ -857,12 +857,13 @@ Nine sidebar sub-items sit under the machine's Orchestration item, in this order
 | 4 | Engines and models | Engines & models | `routing` | Shown |
 | 5 | Project ceiling | Project ceiling | `project_ceiling` | Shown (required) |
 | 6 | Routing | Routing | `routing` | Shown |
-| 7 | Profiles | Profiles | Profile commands (at once) | Hidden |
-| 8 | MCP servers | MCP servers | `mcp_servers` | Hidden |
-| 9 | Connections | Connections | `connections` (commands at once) | Hidden |
+| 7 | Auxiliary models | (Workspace only) | `auxiliary_models` | Hidden |
+| 8 | Profiles | Profiles | Profile commands (at once) | Hidden |
+| 9 | MCP servers | MCP servers | `mcp_servers` | Shown |
+| 10 | Connections | Connections | `connections` (commands at once) | Hidden |
 
-- Deliberate difference from the Paseo panel: the Paseo panel shows its workspace picker above every section. Workspace shows the Project picker only on sections 2 to 6, which take a project scope; sections 1, 7, 8 and 9 are machine-wide. Coordinator models has no Paseo counterpart: the Paseo panel keeps `coordinator_models` as a key it preserves without editing.
-- Engine connections is no longer a separate top-level machine item; Connections is section 9. The `section: "connections"` route stays, so existing links keep working.
+- Deliberate difference from the Paseo panel: the Paseo panel shows its workspace picker above every section. Workspace shows the Project picker only on sections that take a project scope. Auxiliary models are machine-wide. Coordinator models has no Paseo counterpart: the Paseo panel keeps `coordinator_models` as a key it preserves without editing.
+- Engine connections is no longer a separate top-level machine item; Connections is section 10. The `section: "connections"` route stays, so existing links keep working.
 - The bare Orchestration route opens Defaults. Existing deep links resolve: `defaults` opens Defaults; `coordinator` opens Coordinator models; `models` opens Models; `routing` with tab `roles`, `kinds`, `quota` or `rules` opens Routing, scrolled to the matching group; `effective` opens Route preview; `policy` opens Defaults › Machine ceiling under machine scope, or Project ceiling under project scope; `tools` opens MCP servers; `profiles` opens Profiles; `files` opens Files and sources.
 - Secondary pages are not in the sidebar. Each opens from a link in the section named, and has a "Back to <section>" link: Route preview (from Routing and from Engines and models); Files and sources (from Routing, from the Defaults notice about kept keys, and from the invalid-routing and migration strips); MCP server add and edit pages (from MCP servers).
 - The Overview page is removed. Its needs-attention list moves to the top of Defaults.
@@ -907,7 +908,7 @@ Save bar: one draft for groups 3 to 7, labelled "Save defaults on <machine>". Af
 
 ### 2. Coordinator models (`routing`)
 
-Title "Coordinator models" ("Модели координатора" in a Russian interface). Lead: "The models the coordinator may use, each in the categories you tick and at the efforts of their ranges. The coordinator pickers and sprint planning offer only these." A "Coordinator default" link at the end of the title row opens Defaults. Groups, in order:
+Title "Coordinator models" (Workspace chrome is English in every language). Lead: "The models the coordinator may use, each in the categories you tick and at the efforts of their ranges. The coordinator pickers and sprint planning offer only these." A "Coordinator default" link at the end of the title row opens Defaults. Groups, in order:
 
 1. **Models the coordinator may use**, with the count. One card per listed model: its name, exact id and engine, a warning when it is off in Models, refused by a deny rule or not offered by the engine now (it stays listed), and **Remove**. Under it, **Categories and effort**: a checkbox each for Frontier (the flagship tier), Deep, Standard and Light; a ticked category shows "Lowest" and "Highest" pickers over the levels the model offers (a stored level it does not offer stays, labelled "Not offered by this model"). Moving one end past the other moves the other with it. A newly ticked category starts at its usual effort (Light low, Standard medium, Deep and Frontier high), moved to the nearest level the model offers. Errors: "Choose at least one category.", "Lowest must not be above highest.", and on the list "Keep at least one model, so a task can start." Below the cards, **Add a model**: a picker over switched-on, non-denied models that are not listed yet; a new model starts on Standard over the levels nearest medium to high.
 2. **How sprint planning picks a model**: low complexity Light then Standard, normal Standard then Deep then Light, high Frontier then Deep; within a category a used-up provider is skipped, one above 95% goes last, then the least used goes first; the effort starts at the category's usual level and moves into the range.
@@ -960,21 +961,30 @@ Title "Project ceiling". Lead: "Narrows the machine ceiling for one project. It 
 Title "Routing". Lead: "Who runs what. Pins are strict; leans and preferences only rank what is eligible." Head actions: "Preview routes" and "Files and sources". Groups, in order:
 
 1. **Routing files** (read-only): "Rules in use" (User, Project or Environment routing file, with "(invalid)" when invalid); "Precedence": "Project, then environment, then user. Files never merge."; "Model policy version", with the migration strip when it is not 2; and "Saving to", the file for the current scope.
-2. **Model policy**: one disclosure per model, grouped by engine, with an anchor for each model. Its summary is the name and tiers in words. Its fields: Tiers; Effort floor and Max effort (pickers over the observed levels, Neutral, and any stored value the model does not offer, labelled "Not offered by this model"); Preferred work (the same checklist as Engines and models); Prefer when; Effort ladder (three pickers, light models only); Also standard for (light models only); Request names (a tag list). A stored value the model does not offer stays visible as "Not offered by this model"; the page shows no separate notice for other stored data. Recommended: "Most owners only need Engines and models; set these for models that work badly at low effort or that you call by a short name."
+2. **Model policy**: one disclosure per enabled model with known details, grouped by engine, with an anchor for each displayed model. Its summary is the name and tiers in words. Its fields: Tiers; Effort floor and Max effort (pickers over the observed levels, Neutral, and any stored value the model does not offer, labelled "Not offered by this model"); Preferred work (the same checklist as Engines and models); Prefer when; Effort ladder (three pickers, light models only); Also standard for (light models only); Request names (a tag list). A stored value the model does not offer stays visible as "Not offered by this model"; the page shows no separate notice for other stored data. Recommended: "Most owners only need Engines and models; set these for models that work badly at low effort or that you call by a short name."
 3. **Roles and pins**: the role table, Role, Work kind, Tier and Pin, grouped into New plan nodes (General and Explorer), Runtime stages (review, verification and consultation), and Retained roles from earlier plans, with an "All roles" row. Work kind and Tier are built in and locked. The Tier column reads the built-in ladder from the domain in words. "Pin…" or "Edit pin" is a visible line button that opens the pin editor with its strict-pin warning. Pins on retained roles continue to apply to nodes with that stored identity. Route preview opens on General.
 4. **Work kinds**: Work kind, Lean to engine, Preferred models and Light models also standard. Recommended: "Leave every lean on Built in."
-5. **Quota windows** (open when windows exist): the per-engine quota editor, with the locked hot-band note.
+5. **Quota windows** (open when windows exist): the per-engine quota editor, with the locked hot-band note. Pick exact models from the enabled list. Existing disabled mappings remain in the configuration and apply again if the models are re-enabled.
 6. **Deny list** (open when non-empty): the tag list with token validation, and the other entries.
 7. **Auto-allow** (shown only when non-empty; its effect is open point 6) and **Legacy tiers** (shown only when present, with Migrate) sit inside the Deny list group, not as groups of their own.
 8. **How the router decides**: locked rows for fallback order, effort by tier, rank order, hot band and the flagship rule. Route preview shows the same rows.
 
 Save bar: the shared routing draft, labelled "Save routing rules on <machine or project>".
 
-### 7. Profiles
+### 7. Auxiliary models (`auxiliary`)
+
+Each job has its own engine/model picker and, for an explicit model, an
+effort picker limited to that model's advertised levels. Automatic shows the
+machine's current light choice or explains that none is eligible. A stale
+saved choice can be replaced or reset to Automatic without clearing other
+jobs. Changes use their own revision-checked save and do not modify the active
+preset or profile. See [Auxiliary models](../configuration.md#auxiliary-models).
+
+### 8. Profiles
 
 Title "Profiles". Lead: the first two sentences of the profiles help. A table of saved profiles (name, description, stored sections, updated, matches, and actions), where a name is changed by clicking it. "Activate…" is a visible line button; Edit description, Detach and Delete are in the More menu. Empty state: "No saved profiles. Current settings still apply; use Save as new in the bar above to keep them." Note: "Profiles never hold project settings, MCP commands, arguments, environment or credentials." The environment-override note stays. This section acts at once and has no save bar.
 
-### 8. MCP servers (`mcp_servers`)
+### 9. MCP servers (`mcp_servers`)
 
 Title "MCP servers". Lead: "External tools for agents on this machine, and who may use each one. Servers are per machine; a project cannot add its own."
 
@@ -994,7 +1004,7 @@ Title "MCP servers". Lead: "External tools for agents on this machine, and who m
 
 Open owner decisions, not in the current configuration schema: per-tool engine access (today set by duplicating a server per engine) and access per worker role. The prototype simulates tool listing, the route preview and the new runtime operations, and labels each as simulated; none is runtime behaviour.
 
-### 9. Connections
+### 10. Connections
 
 The existing Connections page, rendered inside the orchestration shell so that it gets the profile bar. Groups: Engines: download and connect, polled every 3 seconds; the connections table; "Details of <name>" for the generated fields; and session limits, which are profile-bound. Every action is immediate: rename, max concurrent sessions, validate, remove, download, add connection and OpenCode enable. A line on the page names the models each engine offers and links "Models" to section 2.
 
@@ -1005,7 +1015,7 @@ The existing Connections page, rendered inside the orchestration shell so that i
 
 ### Shared rules
 
-- **Drafts** are per surface, not per page. Coordinator models, Models, Engines and models, Routing and Route preview share one routing draft and one save. Defaults holds one `user_defaults` draft for the coordinator, language, new tasks, exact default route and machine ceiling. The project ceiling and MCP servers each keep their own draft. Moving between sections that share a draft never prompts and never loses an edit. The save bar names what it covers, for example "4 unsaved changes in routing rules", and adds that running tasks keep their configuration.
+- **Drafts** are per surface, not per page. Coordinator models, Models, Engines and models, Routing and Route preview share one routing draft and one save. Defaults holds one `user_defaults` draft for the coordinator, language, new tasks, exact default route and machine ceiling. The project ceiling, auxiliary models and MCP servers each keep their own draft. Moving between sections that share a draft never prompts and never loses an edit. The save bar names what it covers, for example "4 unsaved changes in routing rules", and adds that running tasks keep their configuration.
 - **Save bar**: Discard; "Go to the first" when a field has an error; and Save, which is off with the reason "Fix <n> fields" until the errors are fixed. An error opens its disclosure by itself.
 - **Conflict**: a save over a surface that changed elsewhere writes nothing. The bar reads "Changed elsewhere since you opened it. Nothing was written." with "Discard mine" and "Review changes". The review lists changes made elsewhere, changes you made and collisions. "Reapply mine" is offered only after that review.
 - **Unknown outcome**: "No answer. It may have been saved." with "Read again". Nothing is replayed.

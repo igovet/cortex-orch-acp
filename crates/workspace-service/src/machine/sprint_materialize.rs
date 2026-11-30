@@ -20,6 +20,7 @@ use std::path::Path;
 const PUBLICATION: &str = "sprintMaterializationInFlight";
 const OPERATION: &str = "internal.sprint.materialize";
 const REVISION_OPERATION: &str = "internal.sprint.revision";
+const RENAME_OPERATION: &str = "internal.task.rename";
 const CHANGED_FIELDS: &[&str] = &[
     "planning", "materializedVersion", "materializedTaskIds", "taskIds",
     "planningAttempt", "planningFailure",
@@ -50,7 +51,7 @@ pub(crate) fn resolve_publication(project: &str, product: &mut Value) -> Result<
     })
 }
 
-pub(super) fn resolve_publication_on(
+pub(crate) fn resolve_publication_on(
     db: &rusqlite::Connection,
     project: &str,
     product: &mut Value,
@@ -76,6 +77,7 @@ fn publication_receipt(db: &rusqlite::Connection, project: &str, marker: &Value)
     let operation = match marker["operation"].as_str() {
         None if marker["operation"].is_null() => OPERATION,
         Some(REVISION_OPERATION) => REVISION_OPERATION,
+        Some(RENAME_OPERATION) => RENAME_OPERATION,
         _ => return Err(unknown()),
     };
     let receipt = db.query_row(
@@ -84,6 +86,15 @@ fn publication_receipt(db: &rusqlite::Connection, project: &str, marker: &Value)
         |row| row.get(0),
     ).optional()?;
     if receipt.is_none() {
+        if operation == RENAME_OPERATION {
+            let task = marker["taskId"].as_str().ok_or_else(unknown)?;
+            let exists: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspace_tasks WHERE task_id=? AND project_id=?)",
+                (task, project), |row| row.get(0),
+            )?;
+            if !exists { return Err(unknown()); }
+            return Ok(None);
+        }
         let ids = marker["taskIds"].as_array().ok_or_else(unknown)?;
         let mut exists = db.prepare("SELECT EXISTS(SELECT 1 FROM workspace_tasks WHERE task_id=?)")?;
         for id in ids {
@@ -120,6 +131,16 @@ fn resolve_publication_with(
     }
     if let Some(receipt) = receipt(&marker)? {
         return if receipt == fingerprint { Ok(()) } else { Err(unconfirmed()) };
+    }
+    if marker["operation"] == RENAME_OPERATION {
+        let task = marker["taskId"].as_str().ok_or_else(unconfirmed)?;
+        let record = product["tasks"].get_mut(task).ok_or_else(unconfirmed)?;
+        let previous = marker["previous"].as_object().ok_or_else(unconfirmed)?;
+        for key in ["title", "titleState"] {
+            if let Some(value) = previous.get(key) { record[key] = value.clone(); }
+            else if let Some(object) = record.as_object_mut() { object.remove(key); }
+        }
+        return Ok(());
     }
     if marker["operation"] == REVISION_OPERATION {
         return restore_revision(product, &marker);
@@ -165,15 +186,83 @@ pub(super) fn stage_revision(
     previous_tasks: Value,
     draft_versions: Value,
 ) -> String {
-    let mut marker = json!({"operation":REVISION_OPERATION,"root":root,"token":token,"sprintId":sprint,
+    let marker = json!({"operation":REVISION_OPERATION,"root":root,"token":token,"sprintId":sprint,
         "taskIds":new_tasks,"previousRoster":roster,"previousTasks":previous_tasks,"draftVersions":draft_versions});
+    stage(product, marker)
+}
+
+/// A single owner-approved addition uses the same receipt-based recovery as a
+/// sprint revision, also retaining the queue fields it may change.
+pub(crate) fn stage_draft_addition(
+    product: &mut Value,
+    root: &str,
+    sprint: &Value,
+    token: &str,
+    draft: &str,
+) -> String {
+    let queue = ["queueState", "pauseReason"].into_iter()
+        .filter_map(|key| sprint.get(key).map(|value| (key, value)))
+        .collect::<HashMap<_, _>>();
+    let marker = json!({"operation":REVISION_OPERATION,"root":root,"token":token,"sprintId":sprint["id"],
+        "taskIds":[draft],"previousRoster":sprint["taskIds"],"previousTasks":{},"draftVersions":{},
+        "previousQueue":queue});
+    stage(product, marker)
+}
+
+pub(crate) fn stage_task_rename(
+    product: &mut Value,
+    root: &str,
+    task: &str,
+    token: &str,
+    previous: Value,
+) -> String {
+    stage(product, json!({"operation":RENAME_OPERATION,"root":root,"token":token,
+        "taskId":task,"previous":previous}))
+}
+
+pub(crate) fn record_task_rename_receipt(
+    db: &rusqlite::Connection,
+    project: &str,
+    actor: &str,
+    token: &str,
+    fingerprint: &str,
+) -> CoreResult<()> {
+    db.execute(
+        "INSERT INTO workspace_requests(project_id,actor_id,request_id,operation,digest,receipt_json)
+         VALUES (?,?,?,?,?,'{}')",
+        (project, actor, token, RENAME_OPERATION, fingerprint),
+    )?;
+    Ok(())
+}
+
+pub(crate) fn finish_task_rename(
+    store: &cortex_core::Store,
+    path: &Path,
+    project: &str,
+    product: &mut Value,
+    committed: bool,
+) -> Result<()> {
+    if committed {
+        product.as_object_mut().ok_or_else(unconfirmed)?.remove(PUBLICATION);
+    } else {
+        let marker = &product[PUBLICATION];
+        if store.read(|db| publication_receipt(db, project, marker)).map_err(|_| unconfirmed())?.is_some() {
+            return Err(unconfirmed());
+        }
+        resolve_publication_with(product, |_| Ok(None))?;
+    }
+    let _ = settings::write_json(path, product);
+    Ok(())
+}
+
+fn stage(product: &mut Value, mut marker: Value) -> String {
     let fingerprint = digest(&json!([product, marker]));
     marker["fingerprint"] = json!(fingerprint);
     product[PUBLICATION] = marker;
     fingerprint
 }
 
-pub(super) fn record_revision_receipt(
+pub(crate) fn record_revision_receipt(
     db: &rusqlite::Connection,
     project: &str,
     actor: &str,
@@ -188,7 +277,7 @@ pub(super) fn record_revision_receipt(
     Ok(())
 }
 
-pub(super) fn finish_revision(
+pub(crate) fn finish_revision(
     store: &cortex_core::Store,
     path: &Path,
     project: &str,
@@ -221,6 +310,16 @@ fn restore_revision(product: &mut Value, marker: &Value) -> Result<()> {
         return Err(unconfirmed());
     }
     sprint["taskIds"] = marker["previousRoster"].clone();
+    if let Some(queue) = marker["previousQueue"].as_object() {
+        let saved = sprint.as_object_mut().ok_or_else(unconfirmed)?;
+        for key in ["queueState", "pauseReason"] {
+            if let Some(value) = queue.get(key) {
+                saved.insert(key.into(), value.clone());
+            } else {
+                saved.remove(key);
+            }
+        }
+    }
     let tasks = product["tasks"].as_object_mut().ok_or_else(unconfirmed)?;
     for id in added {
         let id = id.as_str().ok_or_else(unconfirmed)?;
@@ -742,6 +841,27 @@ pub fn materialize_routed(
             })
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn task_proposal_addition_recovers_the_exact_prior_roster_and_queue() {
+    let previous = json!({"sprints":[{"id":"sp","taskIds":["other"],"queueState":"complete"}],
+        "tasks":{"other":{"sprintId":"sp","dependencies":[]}}});
+    let mut staged = previous.clone();
+    staged["sprints"][0]["taskIds"] = json!(["other","added"]);
+    staged["sprints"][0]["queueState"] = json!("paused");
+    staged["sprints"][0]["pauseReason"] = json!("New task added.");
+    staged["tasks"]["added"] = json!({"sprintId":"sp","dependencies":[]});
+    let fingerprint = stage_draft_addition(&mut staged, "/fixture", &previous["sprints"][0], "fixture", "added");
+    let mut no_receipt = staged.clone();
+    resolve_publication_with(&mut no_receipt, |_| Ok(None)).unwrap();
+    assert_eq!(no_receipt, previous);
+
+    resolve_publication_with(&mut staged, |_| Ok(Some(fingerprint))).unwrap();
+    assert_eq!(staged["sprints"][0]["taskIds"], json!(["other","added"]));
+    assert_eq!(staged["sprints"][0]["queueState"], "paused");
+    assert_eq!(staged["tasks"]["added"]["sprintId"], "sp");
 }
 
 #[cfg(test)]

@@ -26,7 +26,7 @@ Unresolved effects block dependents, review, verification and completion. Final
 review and verification run on the canonical checkout with the integrated changes.
 In Workspace, [closing a sprint](../../cortex-workspace/local-task-execution.md#editing-saved-tasks-and-closing-sprints) archives the sprint and its tasks without changing checkout files or branches. Incomplete started work, disputed completion and an ongoing merge or pull-request operation block closure. Drafts can be archived without starting, and existing purge safeguards still protect unmerged work.
 
-Creating a sprint task first saves the draft, then links that same task to the
+The manual **New task** control in a sprint first saves the draft, then links that same task to the
 sprint. If the link is not confirmed, refresh the project and check the saved
 draft before retrying. Replaying the same create request returns the same draft;
 linking its existing membership again does not add a duplicate. Linking has
@@ -35,6 +35,10 @@ the machine-state lock and a valid sprint and task. Draft creation and active
 model/effort settings use [reserved writer capacity](../../project/storage.md#storage-and-recovery)
 without changing the order of accepted writer work. Live model and effort
 choices take effect at the next use, not in a prompt already in progress.
+An [owner-approved agent proposal](../../cortex-workspace/local-task-execution.md#agent-proposals-for-saved-tasks)
+to add a sprint member saves the draft and its roster entry together. If the
+service stops during publication, the retained receipt selects either both
+changes or neither.
 
 The runtime reserves dependency-ready scopes and runs at most four workers in
 one chat session across all engines, roles and connections. Excess dependency-

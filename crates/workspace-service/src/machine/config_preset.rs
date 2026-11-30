@@ -9,8 +9,50 @@ use std::path::Path;
 #[path = "config_reset_tests.rs"]
 mod tests;
 
-const NAMES: [&str; 4] = ["routing", "defaults", "mcp_servers", "routing_profiles"];
-const FILES: [&str; 4] = [
+#[cfg(test)]
+pub(super) mod oracle_delta {
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+
+    pub fn token(body: &str) -> String {
+        format!("sha256:{:x}", Sha256::digest(body.as_bytes()))
+    }
+
+    pub fn automatic(body: &str) -> String {
+        let russian = body.matches("\"language\": \"ru\"").count();
+        let unset = body.matches("\"language\": null").count();
+        assert_eq!(russian + unset, 1);
+        if russian == 1 {
+            body.replace("\"language\": \"ru\"", "\"language\": null")
+        } else {
+            body.to_owned()
+        }
+    }
+
+    pub fn defaults_changed(reply: &mut Value, files: &mut Value) {
+        let defaults = automatic(files["defaults.json"]["content"].as_str().unwrap());
+        let defaults_token = token(&defaults);
+        files["defaults.json"]["content"] = json!(defaults);
+        let result = &mut reply["result"];
+        let routing = result["files"]["routing"]["revision"].as_str().unwrap();
+        let pair = format!("{{\n  \"routing\": \"{routing}\",\n  \"defaults\": \"{defaults_token}\"\n}}\n");
+        result["revision"] = json!(token(&pair));
+        result["files"]["defaults"]["revision"] = json!(defaults_token);
+    }
+
+    pub fn baseline(files: &mut Value) {
+        let routing = files["routing.json"]["content"].as_str().unwrap();
+        let defaults = files["defaults.json"]["content"].as_str().unwrap();
+        let revision = token(&format!("{routing}{defaults}"));
+        files["preset-review.json"] = json!({
+            "content":format!("{{\n  \"baseline\": \"{revision}\",\n  \"reviewed\": null\n}}\n"),
+            "mode":0o600
+        });
+    }
+}
+
+pub(super) const NAMES: [&str; 4] = ["routing", "defaults", "mcp_servers", "routing_profiles"];
+pub(super) const FILES: [&str; 4] = [
     "routing.json",
     "defaults.json",
     "mcp-servers.json",
@@ -97,7 +139,7 @@ pub(super) fn combined_revision(bytes: &[Option<Vec<u8>>; 4]) -> String {
     ));
     write::token(Some(&body))
 }
-fn stamp() -> Result<String> {
+pub(super) fn stamp() -> Result<String> {
     Ok(std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| {
@@ -225,5 +267,6 @@ fn replace_with(
             return Err(error);
         }
     }
+    super::preset_review::record_baseline(&folder, [&payloads[0], &payloads[1]])?;
     Ok(reply)
 }

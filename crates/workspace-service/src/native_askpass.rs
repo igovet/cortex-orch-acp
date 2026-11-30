@@ -183,18 +183,12 @@ pub fn answer(prompt: &str, answer: Answer) -> Result<(), &'static str> {
     if open.expires <= now_ms() {
         return Err("unknown_sudo_prompt");
     }
-    let password = matches!(answer, Answer::Password(_));
-    let (root, task) = (
-        open.view["projectRoot"].as_str().map(PathBuf::from),
-        open.view["taskId"].as_str().map(str::to_owned),
-    );
     open.answer
         .send(answer)
         .map_err(|_| "unknown_sudo_prompt")?;
-    // The task's open sudo owner action (if any) is answered by this password.
-    if let (true, Some(root), Some(task)) = (password, root, task) {
-        crate::native_owner_actions::sudo_answered(&root, &task);
-    }
+    // Answering the prompt only delivers the secret to sudo. It never resolves a
+    // task access action because the prompt has no binding to the specific blocked
+    // operation and the password may be wrong or rejected by the command.
     Ok(())
 }
 /// `askpass.answer` on the service socket: `{promptId, password}` or

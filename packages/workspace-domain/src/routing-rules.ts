@@ -299,9 +299,9 @@ export function previewRoute(input: PreviewInput, ctx: PreviewContext): RoutePre
   if (rules.version !== 2 || ctx.migration) return stop("model_policy_migration_required", "The model policy needs migration before anything can run.");
   const pin = rules.pins[input.role] ?? rules.pins["*"];
   if (pin) {
+    if (!rules.engines[pin.engine].enabled.includes(pin.model)) return stop(denyTokens(rules, pin.engine, pin.model).length ? "route_denied" : "pinned_route_unavailable", "The pinned model is disabled. A pin is strict, so the work is refused, not moved.");
     const label = modelLabel(catalogue, pin.engine, pin.model), why = refusal(ctx, pin.engine, pin.model);
     if (why) return stop(denyTokens(rules, pin.engine, pin.model).length ? "route_denied" : "pinned_route_unavailable", `Pinned to ${label}. ${why}. A pin is strict, so the work is refused, not moved.`);
-    if (!rules.engines[pin.engine].enabled.includes(pin.model)) return stop("pinned_route_unavailable", `Pinned to ${label}, which is off. A pin is strict, so the work is refused, not moved.`);
     const effort = pin.effort ?? EFFORT_BY_TIER[tier];
     return { ...empty, pinned: true, served: tier, effort, rows: [{ engine: pin.engine, model: pin.model, label: `${engineLabel(pin.engine)} · ${label}`, tier, effort, usage: usageOf(ctx, pin.engine, pin.model), decidedBy: "Pinned, strict" }] };
   }
@@ -309,10 +309,11 @@ export function previewRoute(input: PreviewInput, ctx: PreviewContext): RoutePre
   const usable: Candidate[] = [], excluded: PreviewExcluded[] = [];
   for (const engine of ENGINE_KEYS) {
     const e = rules.engines[engine], known = catalogue[engine].models;
-    for (const model of [...new Set([...known.map(m => m.id), ...e.enabled])]) {
+    for (const model of new Set([...known.map(m => m.id), ...e.enabled])) {
+      if (!e.enabled.includes(model)) continue;
       const entry = known.find(m => m.id === model), label = `${engineLabel(engine)} · ${entry?.label ?? model}`, usage = usageOf(ctx, engine, model);
       const reason = refusal(ctx, engine, model)
-        ?? (!e.enabled.includes(model) ? "Not enabled" : !entry ? "Not offered now" : !rules.providers.includes(engine) ? "Engine is not in automatic routing" : !e.auto.includes(model) ? "Not in automatic routing" : !(e.tiers[model]?.length) ? "No tier" : usage !== null && usage >= 100 ? "Plan limit reached" : null);
+        ?? (!entry ? "Not offered now" : !rules.providers.includes(engine) ? "Engine is not in automatic routing" : !e.auto.includes(model) ? "Not in automatic routing" : !(e.tiers[model]?.length) ? "No tier" : usage !== null && usage >= 100 ? "Plan limit reached" : null);
       if (reason) excluded.push({ engine, model, label, reason });
       else usable.push({ engine, model, label, tiers: e.tiers[model], policy: policyOf(rules, engine, model), efforts: entry!.efforts, usage });
     }

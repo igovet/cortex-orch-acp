@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { render } from "solid-js/web";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { emptyWorkspace, LOCAL_MACHINE_ID, type MachineConfig, type Project, type RoutingRules, type UserDefaults, type WorkspaceCommand, type WorkspaceState } from "@cortex/workspace-domain";
@@ -5,8 +7,8 @@ import { Workspace } from "../src";
 import { flush, projection, scriptedPort } from "./support";
 
 /**
- * The orchestration settings are organised as the Cortex settings panel: nine sections in its order, one frame on each
- * (context bar, profile bar, strips, save bar), one draft per file. These tests walk the sections on a port that offers
+ * The orchestration settings are organised as the Cortex settings panel: one frame for each section, one frame on each
+ * (context bar, profile bar, strips, save bar), and one draft per file. These tests walk the sections on a port that offers
  * everything, with the machine's configuration sent as the service sends it.
  */
 let dispose: (() => void) | undefined;
@@ -52,10 +54,10 @@ const go = async (text: string) => { (all('nav[aria-label="Settings"] a.snav').f
 const frames = () => new Promise(resolve => setTimeout(resolve, 60));
 const current = () => all('nav[aria-label="Settings"] .snav.sub[aria-current="page"]').map(a => a.textContent);
 
-const SECTIONS = ["Defaults", "Coordinator models", "Models", "Engines and models", "Project ceiling", "Routing", "Profiles", "MCP servers", "Connections"];
+const SECTIONS = ["Defaults", "Coordinator models", "Models", "Engines and models", "Project ceiling", "Routing", "Auxiliary models", "Profiles", "MCP servers", "Connections"];
 
 describe("orchestration settings, organised as the Cortex settings panel", () => {
-  it("lists the nine sections in the panel's order and opens Defaults on the bare route", async () => {
+  it("lists the sections in the panel's order and opens Defaults on the bare route", async () => {
     await open(`${M}/orchestration`);
     expect(all('nav[aria-label="Settings"] .snav.sub').map(a => a.textContent?.trim())).toEqual(SECTIONS);
     expect(title()).toBe("Defaults");
@@ -71,6 +73,7 @@ describe("orchestration settings, organised as the Cortex settings panel", () =>
       ["orchestration/defaults", "Defaults", "Defaults"], ["orchestration/coordinator", "Coordinator models", "Coordinator models"], ["orchestration/models", "Models", "Models"], ["orchestration/engines", "Engines and models", "Engines and models"],
       ["orchestration/ceiling", "Project ceiling", "Project ceiling"], ["orchestration/routing?tab=quota", "Routing", "Routing"], ["orchestration/effective", "Route preview", "Routing"],
       ["orchestration/policy", "Defaults", "Defaults"], ["orchestration/tools", "MCP servers", "MCP servers"], ["orchestration/profiles", "Profiles", "Profiles"],
+      ["orchestration/auxiliary", "Auxiliary models", "Auxiliary models"],
       ["orchestration/files", "Files and sources", "Routing"], ["connections", "Connections", "Connections"],
     ];
     for (const [path, heading, selected] of cases) {
@@ -90,7 +93,7 @@ describe("orchestration settings, organised as the Cortex settings panel", () =>
   });
 
   it("puts the profile bar on every section and the project picker only on the sections that can act on a project", async () => {
-    const pages: [string, boolean][] = [["orchestration/defaults", false], ["orchestration/coordinator", true], ["orchestration/models", true], ["orchestration/engines", true], ["orchestration/ceiling", true], ["orchestration/routing", true], ["orchestration/profiles", false], ["orchestration/tools", true], ["connections", false]];
+    const pages: [string, boolean][] = [["orchestration/defaults", false], ["orchestration/coordinator", true], ["orchestration/models", true], ["orchestration/engines", true], ["orchestration/ceiling", true], ["orchestration/routing", true], ["orchestration/auxiliary", false], ["orchestration/profiles", false], ["orchestration/tools", true], ["connections", false]];
     for (const [path, scoped] of pages) {
       await open(`${M}/${path}`);
       expect($(".set-prof"), path).toBeTruthy();
@@ -265,6 +268,162 @@ describe("orchestration settings, organised as the Cortex settings panel", () =>
     expect(document.body.textContent).toContain("Project, then environment, then user. Files never merge.");
   });
 
+  it("shows only enabled models in Routing policy and pins", async () => {
+    const s = await open(`${M}/orchestration/routing`, world(c => {
+      c.catalogue["claude-agent-acp"].models.push({ id: "fable", label: "Fable", efforts: ["max"], observed: true });
+      c.surfaces.routing.pins["*"] = { engine: "claude-agent-acp", model: "fable", effort: "max" };
+    }));
+    expect($("#set-policy")?.textContent).toContain("Opus");
+    expect($("#set-policy")?.textContent).not.toContain("Fable");
+    expect($("#set-roles")?.textContent).toContain("Pinned model is disabled");
+    button("Edit pin: All roles")!.click();
+    expect(button("All roles pin model: Choose a model")).toBeTruthy();
+    expect($('[aria-label="All roles pin model"]')?.textContent).toContain("Opus");
+    expect($('[aria-label="All roles pin model"]')?.textContent).not.toContain("Fable");
+    button("Done")!.click();
+    expect(s.commands).toHaveLength(0);
+  });
+
+  it("omits disabled models from the route preview, including exclusions", async () => {
+    await open(`${M}/orchestration/effective`, world(c => {
+      c.catalogue["claude-agent-acp"].models.push({ id: "fable", label: "Fable", efforts: ["max"], observed: true });
+    }));
+    expect(document.body.textContent).toContain("Excluded");
+    expect(document.body.textContent).toContain("Claude · Opus");
+    expect(document.body.textContent).not.toContain("Fable");
+  });
+
+  it("saves auxiliary routes per job, preserving unrelated choices and omitting disabled models", async () => {
+    const s = await open(`${M}/orchestration/auxiliary`, world(c => {
+      c.revisions.auxiliary_models = 7;
+      c.surfaces.auxiliary_models = { push: { engine: "claude-agent-acp", model: "fable", effort: "max" } };
+      c.catalogue["claude-agent-acp"].models.push({ id: "fable", label: "Fable", efforts: ["max"], observed: true });
+      c.catalogue["codex-acp"].models = [{ id: "gpt-6-luna", label: "Luna", efforts: ["low"], observed: true }];
+      c.auxiliaryModels = {
+        automatic: { engine: "codex-acp", model: "gpt-6-luna", effort: "low" },
+        options: [{ engine: "claude-agent-acp", model: "opus", efforts: ["medium", "high"] }],
+      };
+    }));
+    expect(document.body.textContent).toContain("Automatic: Codex · Luna · Low");
+    expect(button("Task title model: Automatic")).toBeTruthy();
+    expect(button("Sprint title model: Automatic")).toBeTruthy();
+    expect(button("Squash message model: Automatic")).toBeTruthy();
+    expect(button("Worker question translation model: Automatic")).toBeTruthy();
+    expect(button("Push summary model: Unavailable")).toBeTruthy();
+    expect(document.body.textContent).toContain("Saved choice is unavailable");
+    expect($("#aux-commit")?.textContent).not.toContain("Fable");
+    all("#aux-commit .mi").find(b => b.textContent?.includes("Opus"))!.click();
+    await settled();
+    expect(button("Commit message effort: Medium")).toBeTruthy();
+    all("#aux-effort-commit .mi").find(b => b.textContent?.includes("High"))!.click();
+    all("#aux-push .mi").find(b => b.textContent?.includes("Automatic"))!.click();
+    await settled();
+    expect(button("Squash message model: Automatic")).toBeTruthy();
+    button("Save auxiliary models on This machine")!.click();
+    await settled();
+    expect(last(s)).toMatchObject({ type: "save_surface", surface: "auxiliary_models", revision: 7 });
+    expect(last(s).value).toEqual({ commit: { engine: "claude-agent-acp", model: "opus", effort: "high" } });
+  });
+
+  it("shows a machine with no eligible auxiliary route and keeps unread configuration read-only", async () => {
+    const s = await open(`${M}/orchestration/auxiliary`, world(c => {
+      c.auxiliaryModels = { automatic: null, options: [] };
+    }));
+    expect(document.body.textContent).toContain("No eligible light model right now");
+    expect(button("Commit message model: Automatic")?.getAttribute("aria-disabled")).toBe("true");
+    expect(s.commands).toHaveLength(0);
+  });
+
+  it("uses Automatic in the shipped preset and selects it for default UI settings", async () => {
+    const preset = JSON.parse(readFileSync(resolve(process.cwd(), "../../policy/model-settings-default.json"), "utf8"));
+    expect(preset.language).toBeNull();
+    await open(`${M}/orchestration/defaults`);
+    expect($('[role="group"][aria-label="Language"] button[aria-current="true"]')?.textContent).toBe("Automatic");
+  });
+
+  it("offers the changed default preset as exact differences the owner takes one by one", async () => {
+    const revisions = { routing: "sha256:a", user_defaults: "sha256:b" };
+    const entries = [
+      { id: "defaults:/defaults/language", file: "defaults.json", path: "defaults › language", kind: "changed" as const, yours: "\"ru\"", shipped: "null", truncated: false },
+      { id: "routing:/enabled/opencode", file: "routing.json", path: "enabled › opencode", kind: "added" as const, yours: null, shipped: "[]", truncated: false },
+    ];
+    const s = await open(`${M}/orchestration/defaults`, world(c => { c.presetReview = { state: "review", entries, total: 2, revisions, shippedRevision: "sha256:preset" }; }));
+    expect($("#preset-review-banner")?.textContent).toContain("2 settings differ from yours");
+    expect(document.body.textContent).not.toContain("Yours:");
+    button("Review changes")!.click();
+    await settled();
+    expect(document.body.textContent).toContain("Yours: \"ru\"");
+    expect(document.body.textContent).toContain("Yours: not set");
+    expect(document.body.textContent).toContain("Default preset: null");
+    // Nothing is taken until the owner picks it.
+    expect(button("Take selected")?.getAttribute("aria-disabled")).toBe("true");
+    expect(s.commands).toHaveLength(0);
+    $<HTMLInputElement>('input[aria-label="Take defaults › language from defaults.json"]')!.click();
+    await settled();
+    button("Take selected")!.click();
+    await settled();
+    expect(s.commands.at(-1)!.payload).toMatchObject({ type: "apply_preset_differences", ids: ["defaults:/defaults/language"], revisions, shippedRevision: "sha256:preset" });
+    button("Dismiss the rest")!.click();
+    await settled();
+    expect(s.commands.at(-1)!.payload).toMatchObject({ type: "dismiss_preset_review", revisions, shippedRevision: "sha256:preset" });
+  });
+
+  it("clears preset consent after either side of the comparison refreshes", async () => {
+    const state = (shippedRevision: string, user_defaults: string, yours: string) => world(c => {
+      c.presetReview = { state: "comparison", total: 1, shippedRevision, revisions: { routing: "sha256:routing", user_defaults }, entries: [
+        { id: "defaults:/defaults/language", file: "defaults.json", path: "language", kind: "changed", yours, shipped: "null", truncated: false },
+      ] };
+    });
+    const s = await open(`${M}/orchestration/defaults`, state("sha256:preset1", "sha256:owner1", '"ru"'));
+    expect($("#preset-review-banner")).toBeNull();
+    const pick = async () => {
+      button("Review changes")!.click();
+      await settled();
+      const checkbox = $<HTMLInputElement>('input[aria-label="Take language from defaults.json"]')!;
+      expect(checkbox.checked).toBe(false);
+      checkbox.click();
+      await settled();
+      return button("Take selected")!;
+    };
+    let staleTake = await pick();
+    const staleDismiss = button("Dismiss the rest")!;
+    s.emit(projection("2", state("sha256:preset1", "sha256:owner2", '"en"')));
+    await settled();
+    staleTake.click();
+    staleDismiss.click();
+    expect(button("Take selected")).toBeUndefined();
+    expect(s.commands).toHaveLength(0);
+    staleTake = await pick();
+    s.emit(projection("3", state("sha256:preset2", "sha256:owner2", '"en"')));
+    await settled();
+    staleTake.click();
+    expect(button("Take selected")).toBeUndefined();
+    expect(s.commands).toHaveLength(0);
+    const validTake = await pick();
+    validTake.click();
+    await settled();
+    expect(s.commands.at(-1)!.payload).toMatchObject({ type: "apply_preset_differences", machineId: LOCAL_MACHINE_ID, shippedRevision: "sha256:preset2", revisions: { user_defaults: "sha256:owner2" } });
+  });
+
+  it("warns and never offers selection for an incomplete preset diff", async () => {
+    const s = await open(`${M}/orchestration/defaults`, world(c => { c.presetReview = {
+      state: "review", total: 1, entries: [
+        { id: "defaults:/defaults/language", file: "defaults.json", path: "defaults › language",
+          kind: "changed", yours: "\"a…", shipped: "null", truncated: true },
+      ],
+    }; }));
+    expect(document.body.textContent).toContain("The machine did not return the complete preset differences.");
+    expect(button("Review changes")).toBeUndefined();
+    expect(button("Take selected")).toBeUndefined();
+    expect(s.commands).toHaveLength(0);
+  });
+
+  it("shows no preset prompt when the settings match the shipped preset", async () => {
+    await open(`${M}/orchestration/defaults`, world(c => { c.presetReview = { state: "none", entries: [], total: 0 }; }));
+    expect($("#preset-review-banner")).toBeNull();
+    expect(button("Review changes")).toBeUndefined();
+  });
+
   it("shows reported account limits with their scope before opening manual mappings", async () => {
     await open(`${M}/orchestration/routing?tab=quota`, world(c => {
       c.quotaObserved["claude-agent-acp"] = [{ window: "seven_day", percent: 61 }, { window: "seven_day_fable", percent: 98 }];
@@ -278,11 +437,13 @@ describe("orchestration settings, organised as the Cortex settings panel", () =>
     expect(panel.textContent).toContain("98%");
     expect(panel.textContent).toContain("5-hour usage");
     expect(panel.textContent).toContain("All Claude models");
-    expect(panel.textContent?.toLowerCase()).toContain("fable");
+    expect(panel.textContent).toContain("No enabled models");
     expect(panel.querySelector("input")).toBeNull();
     button("Advanced quota mappings")!.click();
     await settled();
     expect(panel.querySelector('input[aria-label="Claude window 2"]')).toBeTruthy();
+    expect(panel.querySelector('[aria-label="seven_day_fable models"]')?.textContent).toContain("Opus");
+    expect(panel.querySelector('[aria-label="Remove Fable from seven_day_fable"]')).toBeNull();
   });
 
   it("Connections: sits in the orchestration frame and points to Models", async () => {

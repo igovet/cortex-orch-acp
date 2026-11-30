@@ -171,6 +171,19 @@ exact filename and archive, then writes a raw 64-byte detached signature to
 optional `--public-key FILE` is for separately trusted keys (for example,
 disposable signing fixtures); it cannot change what the application trusts.
 
+The optional [local package helper](../../scripts/cortex-install-local-deb-provisioned.template)
+extends an existing machine authorization for `/usr/local/sbin/cortex-install-local-deb`.
+An administrator keeps the original root-owned executable at
+`/usr/local/libexec/cortex-install-local-deb-release` and sets
+`/etc/cortex-workspace/local-dev-build-root` to the absolute local Dev build directory.
+Install the reviewed helper as root at the previously authorized path. The helper
+delegates Release to the original executable. For Dev it reads the archive as
+the invoking user, verifies its signed checksum against a private staged copy,
+checks the Debian package name, version and architecture, and passes that copy
+to apt. The trusted Ed25519 key comes from the installed Release. The
+[Dev installation procedure](verification.md#standalone-cortex-workspace-desktop)
+uses the existing sudo authorization for this helper.
+
 For the production workflow, set the repository's Actions secret
 `UPDATE_SIGNING_KEY_BASE64` before a future manual `main` run. Feed the raw seed
 through stdin rather than pasting or logging it:
@@ -214,18 +227,20 @@ The Linux view keeps compositing available and terminates its own WebKit web
 process only after guarded, acknowledged closure. Software-display success is
 not real-GPU performance evidence.
 The exact archive must pass on both X11 and Wayland after clean installation and
-ordinary `apt install` upgrade from the previous owner archive. Run sequentially:
+ordinary `apt install` upgrade from the previous owner archive, unless the owner explicitly directs skipping upgrade for Dev. That Dev-only mode still requires both clean display scenarios and records `clean_only_accepted: true`, `upgrade_requested: false` and `accepted: false` on success. It does not establish upgrade or release eligibility. Run sequentially:
 
 ```sh
 scripts/cortex-xtask.sh build-deb --check-installed --prior-archive /absolute/path/to/previous-owner.deb
 # Or check an already-built, unchanged archive:
 scripts/cortex-xtask.sh installed-gate --archive /absolute/path/to/candidate.deb --prior-archive /absolute/path/to/previous-owner.deb --evidence .workspace-build/installed-new
+# Explicitly authorized Dev-only clean installed check:
+scripts/cortex-xtask.sh installed-gate --archive /absolute/path/to/candidate.deb --upgrade skip --evidence .workspace-build/installed-dev-clean
 # Release channel (both candidate and exact prior archive must be cortex-workspace):
 scripts/cortex-xtask.sh installed-gate --channel release --archive /absolute/path/to/candidate-release.deb --prior-archive /absolute/path/to/previous-release.deb --evidence .workspace-build/installed-release-new
 ```
 
 The evidence path must not exist. Keep its complete output and `result.json`;
-`accepted: true` must bind to the SHA-256 of the actual archive handed over.
+`accepted: true` (or `clean_only_accepted: true` for the explicitly authorized Dev exception) must bind to the SHA-256 of the actual archive handed over.
 The builder records `owner_handoff_eligible: false` without this gate.
 A failed, incomplete or single-display run never qualifies. The harness requires
 Docker. `--channel dev` (the default) checks `cortex-workspace-dev`; `--channel release`
@@ -296,6 +311,22 @@ run this Docker-backed gate separately with
 `bash scripts/qualify-dev-deb.sh package-engines --archive /absolute/path/to/cortex-workspace-dev_...deb`.
 Pass its evidence directory to Marketplace smoke and drive with `--bundled-evidence`;
 they verify the receipt for the exact Dev archive instead of running the gate again.
+
+## Built-in Workspace MCP servers
+
+The Dev and release Debian packages include codebase-memory-mcp and Playwright
+MCP with its own Chromium headless shell. The builder uses the
+[MCP asset pins](../../packaging/engines/mcp-pins.json), verifies the downloaded
+archives before extraction, and records the staged files in the bundle manifest.
+Playwright and its JavaScript dependencies use the existing integrity-locked npm
+bundle. Neither tool downloads a browser or server at first launch.
+
+Under Settings → Orchestration → MCP servers, both appear as built in at machine
+and project scope. Their grants and enable state are locked. Old registry
+entries and project overrides with those names cannot replace the bundled
+versions. A read-only worker receives code searches only after Cortex prepares the checkout index in that attachment’s private cache. It does not receive the indexing tool or any project write grant. A source or standalone ACP launch without the Workspace bundle still
+uses its owner-configured registry. See [MCP settings](../configuration.md#mcp-servers-for-cortex-and-workers)
+for configuration and the normal containment boundary.
 
 ## Bundled Code language servers
 

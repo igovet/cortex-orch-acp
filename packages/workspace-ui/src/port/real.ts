@@ -2408,6 +2408,12 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       case "describe_profile": await dirty(profileCall("update", { name: command.profileId, description: command.description })); return ok();
       case "delete_profile": await dirty(profileCall("delete", { name: command.profileId })); return ok();
       case "apply_preset": await dirty(machine("config.action", undefined, { action: "apply_default_preset" })); return ok();
+      case "apply_preset_differences":
+        if (command.machineId !== LOCAL_MACHINE_ID) return unsupported(requestId);
+        await dirty(machine("config.action", undefined, { action: "apply_preset_differences", ids: command.ids, shippedRevision: command.shippedRevision, revisions: command.revisions })); return ok();
+      case "dismiss_preset_review":
+        if (command.machineId !== LOCAL_MACHINE_ID) return unsupported(requestId);
+        await dirty(machine("config.action", undefined, { action: "dismiss_preset_review", shippedRevision: command.shippedRevision, revisions: command.revisions })); return ok();
       case "reset_preset": await dirty(machine("config.action", undefined, { action: "reset_default_preset", confirm: command.confirmed })); return ok();
       case "add_connection": await dirty(machine("engine.connection", undefined, {action:"recheck", engine: command.engine === "codex" ? "codex-acp" : "claude-agent-acp"})); return ok();
       case "rename_connection": await dirty(connectionCall(command.connectionId, "rename", { name: command.name })); return ok();

@@ -28,11 +28,13 @@ it("a task's open owner action is shown once inside that task's page, with its a
   expect(cards().length).toBe(1);
   expect(document.querySelector(".owner-in-task")?.contains(cards()[0]!)).toBe(true);
   expect(cards()[0]!.textContent).toContain("The task needs the GitHub CLI signed in.");
-  expect([...cards()[0]!.querySelectorAll("button")].map(b => b.textContent?.trim())).toContain("Dismiss");
+  expect([...cards()[0]!.querySelectorAll("button")].map(b => b.textContent?.trim())).toContain("Retry blocked work");
+  expect(cards()[0]!.textContent).not.toContain("Open task");
 });
 
 it("away from the task the action stays in the floating stack", async () => {
   await mount(`/m/${LOCAL_MACHINE_ID}`);
   expect(cards().length).toBe(1);
   expect(document.querySelector(".owner-in-task")).toBeNull();
+  expect(cards()[0]!.textContent).toContain("Open task");
 });

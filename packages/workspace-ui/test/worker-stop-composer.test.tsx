@@ -47,14 +47,14 @@ it("makes the composer's action button Stop while the worker runs and the field 
   expect(action().classList.contains("mc-send")).toBe(true);
   expect(action().querySelector("i.i-stop")).not.toBeNull();
   expect(action().getAttribute("aria-disabled")).toBeNull();
-  expect(composer().querySelector(".mc-effect")?.textContent).toMatch(/Stop ends only frontend-dev; the task keeps running/);
+  expect(composer().querySelector(".mc-effect")?.textContent).toMatch(/Stop ends only Frontend dev; the task keeps running/);
   // Enter in an empty field never presses Stop.
-  const field = composer().querySelector<HTMLTextAreaElement>('textarea[aria-label="Message frontend-dev"]')!;
+  const field = composer().querySelector<HTMLTextAreaElement>('textarea[aria-label="Message Frontend dev"]')!;
   field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
   await settle();
   expect($("dialog[open]")).toBeNull();
   await write(field, "Use the old colors");
-  expect(action().getAttribute("aria-label")).toBe("Send to frontend-dev");
+  expect(action().getAttribute("aria-label")).toBe("Send to Frontend dev");
   expect(action().querySelector("i.i-send")).not.toBeNull();
   expect(composer().querySelector(".mc-effect")?.textContent).not.toMatch(/Stop ends/);
   await write(field, "");
@@ -64,7 +64,7 @@ it("makes the composer's action button Stop while the worker runs and the field 
 it("opens the stop dialog from the composer's Stop, and its confirmation stops the worker with the typed reason", async () => {
   const p = await open();
   action().click(); await settle();
-  expect($("dialog[open] h2")?.textContent).toBe("Stop frontend-dev?");
+  expect($("dialog[open] h2")?.textContent).toBe("Stop Frontend dev?");
   // Nothing is sent until the dialog's own confirmation.
   expect(p.commands.some(c => c.payload.type === "stop_worker")).toBe(false);
   await write($<HTMLTextAreaElement>('dialog[open] textarea[aria-label="Reason, optional"]')!, "Wrong approach");
@@ -77,7 +77,7 @@ it("keeps Stop while the worker waits for the owner, whose field is closed", asy
   expect(action().getAttribute("aria-label")).toBe("Stop worker…");
   expect(action().getAttribute("aria-disabled")).toBeNull();
   action().click(); await settle();
-  expect($("dialog[open] h2")?.textContent).toBe("Stop frontend-dev?");
+  expect($("dialog[open] h2")?.textContent).toBe("Stop Frontend dev?");
 });
 
 it("leaves Stop in its place, off with the reason, where the machine does not offer stopping a worker", async () => {

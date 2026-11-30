@@ -283,6 +283,88 @@ fn active_amendment_updates_dependencies_with_live_and_completed_nodes_intact() 
 }
 
 #[test]
+fn targeted_steering_keeps_completed_work_consent_and_pending_qualification() {
+    use cortex_core::lifecycle::release_qualification::{self, Channel, Policy, Profile};
+
+    let (_p, s) = setup();
+    let (task, execution) = started(&s, 1);
+    let checked = |id: &str, deps: &[&str], delivers: &str| {
+        let mut n = node(id, "general", deps);
+        n["delivers"] = json!([delivers]);
+        n
+    };
+    let qualification = Policy { profile: Profile::CortexDesktopDebV1, channel: Channel::Dev };
+    begin_plan(&s, &task, &json!({
+        "tasks":[checked("delivered", &[], "prior"), checked("qualify", &["delivered"], "dev")],
+        "verification":[["cargo","test"]],
+        "outcomes":[{"id":"prior","statement":"Keep the already delivered work."},
+                    {"id":"dev","statement":"Run the approved Dev qualification."},
+                    {"id":"deferred","statement":"Keep this additional requirement.","deferred":"Later work."}]
+    }));
+    s.write(|db| {
+        release_qualification::bind_tx(db, &task, qualification)?;
+        db.execute("INSERT INTO pending_questions(id,task_id,dedup_key,text,options_json,status,
+                    answer_text,answer_source,created_at,answered_at)
+                    VALUES ('approval',?,'approval','Authorize one Dev check?','[\"Yes\",\"No\"]',
+                    'answered','Yes','text','then','then')", [&task])?;
+        db.execute("UPDATE runtime_nodes SET status='completed',assignment_ref='a-complete',result_json=?
+                    WHERE task_id=? AND node_id='delivered'", (r#"{"report_ref":"completed-fixture"}"#, &task))?;
+        Ok(())
+    }).unwrap();
+    say(&s, &execution, "fence", "deny-write: owner-data").unwrap();
+    let approval = || one(&s, "SELECT json_array(id,status,answer_text,answer_source,answered_at)
+        FROM pending_questions WHERE id='approval'");
+    let prior_approval = approval();
+    let preserved = active_plan_args(&s);
+    let proposal = json!({
+        "expected_plan":preserved["expected_plan"], "source_request":"owner-steer",
+        "changes":{
+            "upsert_tasks":[checked("steering", &["delivered"], "addition"),
+                            checked("follow_up", &["steering"], "deferred"),
+                            checked("qualify", &["follow_up"], "dev")],
+            "add_outcomes":[{"id":"addition","statement":"Deliver the new owner request."}]
+        }
+    });
+    let mut collision = proposal.clone();
+    collision["changes"]["add_outcomes"][0]["id"] = json!("prior");
+    assert_amend_refused(&s, &task, &collision, "active_plan_outcome_already_exists");
+    let mut cancel = proposal.clone();
+    cancel["changes"]["cancel_tasks"] = json!(["qualify"]);
+    assert_amend_refused(&s, &task, &cancel, "active_plan_duplicate_change");
+    let mut cancel = proposal.clone();
+    cancel["changes"]["cancel_tasks"] = json!(["delivered"]);
+    for i in [0, 1, 2] {
+        cancel["changes"]["upsert_tasks"][i]["dependencies"] = json!([]);
+    }
+    cancel["changes"]["upsert_tasks"][0]["delivers"] = json!(["addition", "prior"]);
+    assert_amend_refused(&s, &task, &cancel, "active_plan_node_already_claimed");
+
+    let receipt = s.write(|db| plan::amend_active_tx(db, &task, &proposal)).unwrap();
+    assert_eq!(receipt["nodes"], json!({"added":["steering","follow_up"],"changed":["qualify"],"cancelled":[]}));
+    let current = active_plan_args(&s);
+    assert_eq!(current["plan"]["verification"], preserved["plan"]["verification"]);
+    assert_eq!(current["plan"]["tasks"][0], preserved["plan"]["tasks"][0]);
+    assert_eq!(current["plan"]["outcomes"][0], preserved["plan"]["outcomes"][0]);
+    assert_eq!(current["plan"]["outcomes"][1], preserved["plan"]["outcomes"][1]);
+    assert_eq!(current["plan"]["outcomes"][2]["statement"], preserved["plan"]["outcomes"][2]["statement"]);
+    assert!(current["plan"]["outcomes"][2].get("deferred").is_none());
+    assert_eq!(one(&s, "SELECT result_json FROM runtime_nodes WHERE node_id='delivered'"), r#"{"report_ref":"completed-fixture"}"#);
+    assert_eq!(one(&s, "SELECT status FROM runtime_nodes WHERE node_id='qualify'"), "pending");
+    assert_eq!(count(&s, "USER_STEERING"), 1);
+    s.read(|db| {
+        assert_eq!(release_qualification::policy_for(db, &task)?, Some(qualification));
+        assert_eq!(release_qualification::status(db, &task, None)?.unwrap()["state"], "pending");
+        assert_eq!(steering::denials(db, &task)?, vec!["owner-data"]);
+        Ok(())
+    }).unwrap();
+    assert_amend_refused(&s, &task, &proposal, "active_plan_changed");
+    assert_eq!(approval(), prior_approval);
+    assert_eq!(count(&s, "PLAN_AMENDED"), 1);
+    assert_eq!(s.write(|db| completion::add_review_tx(db, &task, &completion::EvidenceSnapshot::default()))
+        .unwrap_err().code(), "execution_incomplete");
+}
+
+#[test]
 fn active_amendment_preserves_dependencies_of_runtime_owned_nodes() {
     let (_p, s) = setup();
     let (task, _) = started(&s, 1);

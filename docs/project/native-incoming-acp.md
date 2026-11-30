@@ -905,7 +905,7 @@ complete payloads before effects; acknowledged retries return saved results,
 conflicting keys refuse, denied requests do not rerun and unfinished effects
 remain unknown across restart.
 
-Outside commands supervise their process group and cancel on authority loss.
+Outside commands supervise their process group and cancel on authority loss. On Linux, a running command also tracks observed descendants by process ID and start time. Owner cancellation and timeout signal those descendants even when they have moved to a different process group.
 Their native output is bounded to 64 KiB; excess output reports incomplete and
 truncated, never a verified pass. They do not yet provide the retained runtime's
 large-output paging or worker passed-check receipt qualification. Ordinary

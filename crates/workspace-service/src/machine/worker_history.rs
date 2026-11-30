@@ -571,6 +571,13 @@ pub(super) fn detail(v: &Value) -> CoreResult<(Value, String)> {
         }
     }
     let op = operation(pairs[0].1.as_str().unwrap_or("Tool activity")).to_lowercase();
+    if op == "read_batch" {
+        for (key, max) in [("batchNotice", 300), ("failure", 1000)] {
+            if let Some(s) = v[key].as_str().filter(|s| !s.trim().is_empty()) {
+                put(&mut pairs, key, json!(s.chars().take(max).collect::<String>()));
+            }
+        }
+    }
     let private = [
         "create_draft",
         "draft_write",

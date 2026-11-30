@@ -2206,7 +2206,7 @@ async fn automatic_fixture(
         &project,
         json!({
             "action":"create","description":"Finish two tasks","runMode":"automatic",
-            "targetBranch":target,"checkout":{"kind":sprint_checkout}
+            "targetBranch":(!target.is_empty()).then_some(target),"checkout":{"kind":sprint_checkout}
         }),
     )
     .await["sprintId"]
@@ -3738,8 +3738,17 @@ async fn automatic_sprint_requires_owner_finish_after_explicit_acceptance() {
 
 #[tokio::test]
 async fn automatic_sprint_owner_finish_consent_finishes_and_advances() {
+    owner_finish_consent_finishes_and_advances("dev").await;
+}
+
+#[tokio::test]
+async fn automatic_sprint_owner_finish_consent_uses_working_branch_without_saved_targets() {
+    owner_finish_consent_finishes_and_advances("").await;
+}
+
+async fn owner_finish_consent_finishes_and_advances(target: &str) {
     let (_scratch, folder, service, runtime, project, id, tasks) =
-        automatic_fixture("dev", "main", "main").await;
+        automatic_fixture(target, "main", "main").await;
     let mut jobs = Jobs::default();
     service
         .sprint_pass(&project, &runtime, &mut jobs, false)
@@ -3762,12 +3771,32 @@ async fn automatic_sprint_owner_finish_consent_finishes_and_advances() {
         "automatic_acceptance_blocked"
     );
     let board = call(&service, "product.board", &project, json!({})).await;
+    if target.is_empty() {
+        assert!(board["tasks"][&tasks[0]]["targetBranch"].is_null());
+        assert!(sprint(&service, &project, &id).await["targetBranch"].is_null());
+        // The board has saved fields only. The full product projection observes Git.
+        let product = call(&service, "product.read", &project, json!({})).await;
+        assert_eq!(product["tasks"][&tasks[0]]["checkout"]["branch"], "dev");
+    }
     let facts = runtime
         .owner_facts(&project, board, json!({}))
         .await
         .unwrap();
     let review = &facts["product"]["tasks"][&tasks[0]]["reviewActions"];
     assert_eq!(review["acknowledgeOpenChecks"], true, "{review}");
+    if target.is_empty() {
+        // The repo default is main; neither the default nor an empty branch can authorize dev.
+        let base = json!({"action":"accept","taskId":tasks[0],"version":review["version"],
+            "digest":review["digest"],"acknowledgeOpenChecks":true});
+        for (branch, code) in [("", "invalid_request"), ("main", "automatic_finish_unavailable")] {
+            let mut params = base.clone();
+            params["automaticFinish"] = json!({"sprintId":id,"targetBranch":branch});
+            let reply = service.machine(serde_json::from_value(json!({
+                "op":"product.task","projectId":project,"params":params
+            })).unwrap()).await.unwrap();
+            assert_eq!(reply["code"], code, "{reply}");
+        }
+    }
     call(
         &service,
         "product.task",
@@ -3776,6 +3805,9 @@ async fn automatic_sprint_owner_finish_consent_finishes_and_advances() {
             "digest":review["digest"],"acknowledgeOpenChecks":true,"automaticFinish":{"sprintId":id,"targetBranch":"dev"}}),
     )
     .await;
+    let board = call(&service, "product.board", &project, json!({})).await;
+    assert_eq!(board["tasks"][&tasks[0]]["acceptance"]["finishConsent"],
+        json!({"sprintId":id,"targetBranch":"dev"}));
     service
         .sprint_pass(&project, &runtime, &mut jobs, false)
         .await

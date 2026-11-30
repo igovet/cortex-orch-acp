@@ -95,21 +95,9 @@ Automatic review routing (`review_candidates` in
 `crates/workspace-service/src/native_routes/policy.rs`, used for every node whose
 work kind is `review`) keeps only the models the owner marked `preferred_for:
 review` (with their `preferred_when` condition) whenever one is usable: enabled,
-automatic, not blocked and below 100 % of its quota. Review is strict: a model not
-listed for review is never chosen by this ranking. For the mandatory independent
-review, when no listed model is usable review blocks with a visible reason; it is
-never waived and never falls back to unlisted models. Ordinary worker nodes of
-work kind `review` follow the availability exception below.
+automatic, not blocked and below 100 % of its quota. A mandatory review keeps its independent reviewer role and change binding when its preferred connection becomes unavailable.
 
-**Availability failover.** The mandatory independent review never uses it: it
-keeps only review-listed models, and when none is usable it waits or blocks with
-a visible reason and is never waived. An ordinary worker node whose work kind is
-`review` (for example an auditor) is not the mandatory review: it is strict to
-its work-kind list, but only when the reachable listed models are
-unavailable because of exhausted quota, an active provider rate/quota hold or a
-typed provider-route failure (not a quality failure, missing catalog entry,
-hard denial or unsupported effort) may such an automatic worker use another model that is enabled, not denied, provider-authorized
-and in the automatic list. It must sit in the target tier; only when the target
+**Availability failover.** When every otherwise eligible preferred route has an observed outage, an exhausted quota, a provider hold or a confirmed expired login, automatic routing can select another enabled model on an authorized connection. Mandatory reviews apply the normal independence ranking to this fallback pool. Quality failures, hard denials and unsupported efforts do not open this pool. It must sit in the target tier; only when the target
 tier has none, one adjacent tier is allowed (flagship: deep; deep: standard;
 standard: deep, then light; light: standard), and a flagship-configured model
 never substitutes for a lower target. The audit records it as
@@ -953,9 +941,8 @@ every routing decision is the same as before rank version 8.
   selection (normal and escalated rung, quality retries and fix nodes) takes
   only models that list it; an untagged model is not a generalist for that
   kind. The pool is widened to unlisted models only by the availability
-  failover (exhausted quota, provider hold or provider-side route failure; an
-  enabled, authorized, same-tier automatic-list model, never for mandatory
-  review). If no listed model is
+  failover (exhausted quota, expired login, provider hold or provider-side route failure; an
+  enabled, authorized automatic-list model, including for mandatory review). If no listed model is
   usable the runtime refuses with the visible reason
   `no_model_listed_for_work_kind` (naming the work kind and tier) in the
   `NATIVE_WORKER_ROUTE_BLOCKED` audit event and waits instead of retrying.

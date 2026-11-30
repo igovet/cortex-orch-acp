@@ -232,7 +232,7 @@ function WorkerComposer(props: { model: Accessor<SessionModel>; w: Worker; onSen
       const worker = direct(), attachments = files.files(), draft = local.snapshot();
       const clearSubmitted = files.clearSubmitted();
       const command: WorkspaceCommand = { type: "send_message", taskId, ...(worker ? { workerId: props.w.id } : {}),
-        text: worker ? value : `For ${props.w.role}: ${value}`, mode: "send_now", now, attachments };
+        text: worker ? value : `For ${workerLabel(props.w)}: ${value}`, mode: "send_now", now, attachments };
       if (draft) ws.store.sends.trackDraft(command, worker ? draft : {
         park: () => undefined,
         confirm: () => { draft.confirm(); clearSubmitted(); },
@@ -243,7 +243,7 @@ function WorkerComposer(props: { model: Accessor<SessionModel>; w: Worker; onSen
       return;
     }
     if (direct()) { const attachments = files.files(); write(""); files.clear(); void ws.run({ type: "send_message", taskId, workerId: props.w.id, text: value, mode: "send_now", now, attachments }); return; }
-    ws.ok({ type: "send_message", taskId, text: `For ${props.w.role}: ${value}`, mode: "send_now", now, attachments:files.files() }, () => { write(""); files.clear(); });
+    ws.ok({ type: "send_message", taskId, text: `For ${workerLabel(props.w)}: ${value}`, mode: "send_now", now, attachments:files.files() }, () => { write(""); files.clear(); });
     // Sent from this feed, it brings this feed's end back as a direct message does, though it reads in the conversation.
     props.onSend?.();
   };
@@ -535,14 +535,19 @@ export function Head(props: { w: Worker; now: number }) {
   const [goalOpen, setGoalOpen] = createSignal(false);
   // A memo, so a refreshed worker record with the same id does not fold a goal the owner opened; only another worker does.
   const workerId = createMemo(() => props.w.id);
-  createEffect(on(workerId, () => setGoalOpen(false), { defer: true }));
+  // The block under the title (goal, model, usage, review) is folded until asked for, so the feed keeps its room.
+  const [detailsOpen, setDetailsOpen] = createSignal(false);
+  createEffect(on(workerId, () => { setGoalOpen(false); setDetailsOpen(false); }, { defer: true }));
   const folds = () => longGoal(props.w.goal);
   return <div class="d-h">
-    <div class="d-title">{workerLabel(props.w)}<Face w={props.w} /></div>
+    <div class="d-title">{workerLabel(props.w)}<Face w={props.w} />
+      <button type="button" class="lnk ws-head-toggle" aria-expanded={detailsOpen() ? "true" : "false"} aria-controls={`head-${props.w.id}`} onClick={() => setDetailsOpen(!detailsOpen())}>{detailsOpen() ? "Hide details" : "Show details"}</button></div>
+    <Show when={detailsOpen()}><div class="ws-head-body" id={`head-${props.w.id}`}>
     <div class={`d-goal${folds() ? goalOpen() ? " ws-goal-open" : " ws-goal-folded" : ""}`} id={`goal-${props.w.id}`}><ResultText breaks text={props.w.goal} /></div>
     <Show when={folds()}><button class="lnk ws-goal-toggle" aria-expanded={goalOpen() ? "true" : "false"} aria-controls={`goal-${props.w.id}`} onClick={() => setGoalOpen(!goalOpen())}>{goalOpen() ? "Show less of the goal" : "Show the whole goal"}</button></Show>
     <Grid w={props.w} now={props.now} />
     <ReviewDetails w={props.w} />
+    </div></Show>
   </div>;
 }
 
@@ -756,8 +761,8 @@ export function WorkerPane(props: { model: Accessor<SessionModel>; pick: string;
     if (ws.localDrafts) {
       const scope = taskDraftScope(v.task, v.machine.id);
       const key = ws.localDrafts.key(sprint ? [...scope, "planner", sprint.id] : [...scope, "coordinator"]);
-      if (!ws.localDrafts.read(key)) ws.localDrafts.set(key, `About ${w.role}: `);
-    } else ws.drafts.set(v.id, `About ${w.role}: `);
+      if (!ws.localDrafts.read(key)) ws.localDrafts.set(key, `About ${workerLabel(w)}: `);
+    } else ws.drafts.set(v.id, `About ${workerLabel(w)}: `);
     ws.go(routes.conversation());
   };
   const session = () => m().session;

@@ -2635,17 +2635,46 @@ fn main() {
         });
         return;
     }
+    // The full fixture is deliberately split into independently bounded probes.
+    // A single aggregate deadline used to hide which lifecycle scenario stalled.
+    if mode.is_empty() {
+        let exe = std::env::current_exe().expect("worker_roles executable path");
+        for scenario in ["planned", "reviews", "consultant", "build", "structure"] {
+            let output = std::process::Command::new("/usr/bin/timeout")
+                .args(["--kill-after=5", "55"])
+                .arg(&exe)
+                .arg(scenario)
+                .output()
+                .expect("launch bounded worker_roles probe");
+            print!("worker_roles probe {scenario}:\n{}", String::from_utf8_lossy(&output.stdout));
+            eprint!("{}", String::from_utf8_lossy(&output.stderr));
+            if !output.status.success() {
+                eprintln!("worker_roles probe {scenario} failed: {output:?}");
+                std::process::exit(output.status.code().unwrap_or(1));
+            }
+        }
+        return;
+    }
+    if !matches!(mode.as_str(), "planned" | "reviews" | "consultant" | "build" | "structure") {
+        eprintln!("unknown worker_roles scenario: {mode}");
+        std::process::exit(2);
+    }
     let started = std::time::Instant::now();
     let mut ledger = Ledger::default();
     runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(55), async {
-            all_planned_roles(&mut ledger).await;
-            single_review(&mut ledger, "REQUEST_CHANGES", EngineKind::Codex).await;
-            single_review(&mut ledger, "BLOCK", EngineKind::Claude).await;
-            single_review(&mut ledger, "INCOMPLETE", EngineKind::Codex).await;
-            consultant(&mut ledger).await;
-            build_verification(&mut ledger).await;
-            structure_bound(&mut ledger).await;
+            match mode.as_str() {
+                "planned" => all_planned_roles(&mut ledger).await,
+                "reviews" => {
+                    single_review(&mut ledger, "REQUEST_CHANGES", EngineKind::Codex).await;
+                    single_review(&mut ledger, "BLOCK", EngineKind::Claude).await;
+                    single_review(&mut ledger, "INCOMPLETE", EngineKind::Codex).await;
+                }
+                "consultant" => consultant(&mut ledger).await,
+                "build" => build_verification(&mut ledger).await,
+                "structure" => structure_bound(&mut ledger).await,
+                _ => unreachable!(),
+            }
         })
         .await
         .expect("worker role scenarios exceeded the 55 s deadline");
@@ -2670,7 +2699,7 @@ fn main() {
         ledger.not_run(role, step, why);
     }
     println!(
-        "worker roles: {} checks in {:?}",
+        "worker roles ({mode}): {} checks in {:?}",
         ledger.rows.len(),
         started.elapsed()
     );

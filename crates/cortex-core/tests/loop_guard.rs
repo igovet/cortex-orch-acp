@@ -948,6 +948,331 @@ fn repeated_replans_without_failure_evidence_do_not_escalate() {
     .unwrap();
 }
 
+#[test]
+fn repeated_replans_for_one_handoff_require_new_evidence_or_owner_input() {
+    let (_p, s, task) = start();
+    s.write(|db| {
+        for i in 0..3 {
+            let assignment = format!("handoff-{i}");
+            db.execute(
+                "INSERT INTO runtime_nodes VALUES (?,?,?,?,?,?,?,'execution','failed',?,NULL)",
+                (&task, i + 1, format!("blocked-{i}"), "worker-general", "Blocked handoff", "[]", format!("[\"scope-{i}\"]"), &assignment),
+            )?;
+            lifecycle::event_tx(
+                db,
+                &task,
+                "RETURNED_TO_COORDINATOR",
+                json!({"handoff":{"role":"worker-general","assignment_ref":assignment,"blocker":{"kind":"other_role_work","detail":format!("the evidence binding remains absent in scope {i}")}}}),
+            )?;
+            let result = domain::propose_replan_tx(
+                db,
+                &task,
+                "coordinator",
+                &format!("same-{i}"),
+                "replan_request",
+                &json!({"reason":format!("Try the same blocked chain {i}")}),
+            )?;
+            assert_eq!(result["decision"], "replan");
+            domain::settle_recovery_tx(db, &task, TaskState::Planning)?;
+            if i == 0 {
+                // Repeating the exact same failed handoff is one identity, not a
+                // new unit of evidence for the bounded window.
+                let duplicate = domain::propose_replan_tx(
+                    db,
+                    &task,
+                    "coordinator",
+                    "same-duplicate",
+                    "replan_request",
+                    &json!({"reason":"Repeat the unchanged handoff"}),
+                )?;
+                assert_eq!(duplicate["decision"], "replan");
+                domain::settle_recovery_tx(db, &task, TaskState::Planning)?;
+            }
+        }
+        let assignment = "handoff-3";
+        db.execute(
+            "INSERT INTO runtime_nodes VALUES (?,?,?,?,?,?,?,'execution','failed',?,NULL)",
+            (&task, 4, "blocked-3", "worker-general", "Blocked handoff", "[]", "[\"scope-3\"]", assignment),
+        )?;
+        lifecycle::event_tx(
+            db,
+            &task,
+            "RETURNED_TO_COORDINATOR",
+            json!({"handoff":{"role":"worker-general","assignment_ref":assignment,"blocker":{"kind":"other_role_work","detail":"the evidence binding remains absent in scope 3"}}}),
+        )?;
+        let waiting = domain::propose_replan_tx(
+            db,
+            &task,
+            "coordinator",
+            "same-fourth",
+            "replan_request",
+            &json!({"reason":"The wording changed, but the handoff did not"}),
+        )?;
+        assert_eq!(waiting["state"], "WAITING_USER");
+        assert_eq!(waiting["decision"], "owner_input_required");
+        assert!(waiting["question_id"].as_str().is_some());
+
+        // Answer the actual runtime-owned question through the supported wait path.
+        // This closes the loop as an owner decision and resets the no-progress window.
+        let question_id: String = db.query_row(
+            "SELECT id FROM pending_questions WHERE task_id=? AND status='open' ORDER BY rowid DESC LIMIT 1",
+            [&task], |r| r.get(0),
+        )?;
+        assert!(lifecycle::waits::answer_tx(
+            db, &task, &question_id,
+            automatic::LOOP_OPTIONS[2], "text", None,
+        )?);
+        let owed = automatic::owed(db, &task)?.expect("owner answer must owe a continuation");
+        automatic::resume_tx(db, &task, owed.event)?.expect("owner answer must resume");
+        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Planning);
+        // A different factual binding is also new evidence, even with the same
+        // worker role and broad blocker class.
+        db.execute(
+            "INSERT INTO runtime_nodes VALUES (?,?,?,?,?,?,?,'execution','failed',?,NULL)",
+            (&task, 5, "blocked-4", "worker-general", "Blocked handoff", "[]", "[\"different-scope\"]", "handoff-4"),
+        )?;
+        lifecycle::event_tx(
+            db,
+            &task,
+            "RETURNED_TO_COORDINATOR",
+            json!({"handoff":{"role":"worker-general","assignment_ref":"handoff-4","blocker":{"kind":"other_role_work","detail":"a different evidence binding is now required"}}}),
+        )?;
+        let accepted = domain::propose_replan_tx(
+            db,
+            &task,
+            "coordinator",
+            "new-evidence",
+            "replan_request",
+            &json!({"reason":"Use the newly available evidence"}),
+        )?;
+        assert_eq!(accepted["decision"], "replan");
+        domain::settle_recovery_tx(db, &task, TaskState::Planning)?;
+        db.execute(
+            "INSERT INTO runtime_nodes VALUES (?,?,?,?,?,?,?,'execution','failed',?,?)",
+            (&task, 6, "blocked-5", "worker-general", "Blocked handoff", "[]", "[\"scope-5\"]", "handoff-5", "{}"),
+        )?;
+        lifecycle::event_tx(
+            db,
+            &task,
+            "RETURNED_TO_COORDINATOR",
+            json!({"handoff":{"role":"worker-general","assignment_ref":"handoff-5","blocker":{"kind":"other_role_work","detail":"awaiting the same binding"}}}),
+        )?;
+        lifecycle::event_tx(db, &task, "TASK_PROGRESS", json!({"kind":"node_completed","node":"blocked-5"}))?;
+        let progress_accept = domain::propose_replan_tx(
+            db,
+            &task,
+            "coordinator",
+            "accepted-progress",
+            "replan_request",
+            &json!({"reason":"Continue after an accepted blocked-node result"}),
+        )?;
+        assert_eq!(progress_accept["decision"], "replan");
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn replan_budget_counts_legacy_events_and_ignores_unrelated_progress() {
+    let (_p, s, task) = start();
+    s.write(|db| {
+        // A modern replan with no failed handoff is not evidence for this
+        // guard, even though it also lacks handoff fields.
+        lifecycle::event_tx(
+            db,
+            &task,
+            "REPLAN_REQUEST_ACCEPTED",
+            json!({"operation":"replan_request", "forward_progress": false}),
+        )?;
+        // These records predate the handoff fields added to accepted replan
+        // events. They still represent autonomous replans in this task's
+        // current no-owner-input window and must not erase the safety bound.
+        lifecycle::event_tx(
+            db,
+            &task,
+            "REPLAN_REQUEST_ACCEPTED",
+            json!({"operation":"scope_request", "forward_progress": false}),
+        )?;
+        for n in 0..3 {
+            let assignment = format!("legacy-handoff-{n}");
+            db.execute(
+                "INSERT INTO runtime_nodes VALUES (?,?,?,?,?,?,?,'execution','failed',?,NULL)",
+                (
+                    &task,
+                    n + 1,
+                    format!("blocked-{n}"),
+                    "worker-general",
+                    "Blocked handoff",
+                    "[]",
+                    format!("[\"scope-{n}\"]"),
+                    &assignment,
+                ),
+            )?;
+            lifecycle::event_tx(
+                db,
+                &task,
+                "RETURNED_TO_COORDINATOR",
+                json!({"handoff":{"assignment_ref":assignment,"role":"worker-general"}}),
+            )?;
+            lifecycle::event_tx(
+                db,
+                &task,
+                "REPLAN_REQUEST_ACCEPTED",
+                json!({"operation":"replan_request", "revision": n,
+                    "forward_progress": false}),
+            )?;
+            let return_id: i64 = db.query_row(
+                "SELECT max(id) FROM runtime_events WHERE task_id=? AND type='RETURNED_TO_COORDINATOR'",
+                [&task],
+                |row| row.get(0),
+            )?;
+            // A modern record for this same return must share the recovered
+            // identity rather than double-counting it.
+            lifecycle::event_tx(
+                db,
+                &task,
+                "REPLAN_REQUEST_ACCEPTED",
+                json!({"operation":"replan_request", "handoff_id": return_id,
+                    "forward_progress": false}),
+            )?;
+        }
+        // Progress on an unrelated node is not progress on the failed handoff.
+        lifecycle::event_tx(
+            db,
+            &task,
+            "TASK_PROGRESS",
+            json!({"kind":"node_completed", "node":"unrelated"}),
+        )?;
+        let waiting = domain::propose_replan_tx(
+            db,
+            &task,
+            "coordinator",
+            "legacy-fourth",
+            "replan_request",
+            &json!({"reason":"The same unresolved handoff remains"}),
+        )?;
+        assert_eq!(waiting["state"], "WAITING_USER");
+        assert_eq!(waiting["decision"], "owner_input_required");
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn legacy_replan_does_not_cross_a_newer_nonfailed_return() {
+    let (_p, s, task) = start();
+    s.write(|db| {
+        for n in 0..2 {
+            let assignment = format!("failed-{n}");
+            db.execute(
+                "INSERT INTO runtime_nodes VALUES (?,?,?,?,?,?,?,'execution','failed',?,NULL)",
+                (
+                    &task,
+                    n + 1,
+                    format!("blocked-{n}"),
+                    "worker-general",
+                    "Blocked handoff",
+                    "[]",
+                    format!("[\"scope-{n}\"]"),
+                    &assignment,
+                ),
+            )?;
+            lifecycle::event_tx(
+                db,
+                &task,
+                "RETURNED_TO_COORDINATOR",
+                json!({"handoff":{"assignment_ref":assignment}}),
+            )?;
+            lifecycle::event_tx(
+                db,
+                &task,
+                "REPLAN_REQUEST_ACCEPTED",
+                json!({"operation":"replan_request", "forward_progress":false}),
+            )?;
+        }
+        db.execute(
+            "INSERT INTO runtime_nodes VALUES (?,?,?,?,?,?,?,'execution','completed',?,NULL)",
+            (
+                &task,
+                3,
+                "completed",
+                "worker-general",
+                "Completed handoff",
+                "[]",
+                "[\"scope-completed\"]",
+                "completed-return",
+            ),
+        )?;
+        lifecycle::event_tx(
+            db,
+            &task,
+            "RETURNED_TO_COORDINATOR",
+            json!({"handoff":{"assignment_ref":"completed-return"}}),
+        )?;
+        // This legacy event must not walk back across the newer nonfailed
+        // return and attach itself to failed-1.
+        lifecycle::event_tx(
+            db,
+            &task,
+            "REPLAN_REQUEST_ACCEPTED",
+            json!({"operation":"replan_request", "forward_progress":false}),
+        )?;
+        let assignment = "failed-current";
+        db.execute(
+            "INSERT INTO runtime_nodes VALUES (?,?,?,?,?,?,?,'execution','failed',?,NULL)",
+            (
+                &task,
+                4,
+                "blocked-current",
+                "worker-general",
+                "Blocked handoff",
+                "[]",
+                "[\"scope-current\"]",
+                assignment,
+            ),
+        )?;
+        lifecycle::event_tx(
+            db,
+            &task,
+            "RETURNED_TO_COORDINATOR",
+            json!({"handoff":{"assignment_ref":assignment}}),
+        )?;
+        let accepted = domain::propose_replan_tx(
+            db,
+            &task,
+            "coordinator",
+            "nonfailed-boundary",
+            "replan_request",
+            &json!({"reason":"Continue with the current failed handoff"}),
+        )?;
+        assert_eq!(accepted["decision"], "replan");
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn an_untyped_empty_handoff_does_not_share_a_replan_budget() {
+    let (_p, s, task) = start();
+    s.write(|db| {
+        lifecycle::event_tx(db, &task, "RETURNED_TO_COORDINATOR", json!({"handoff":{}}))?;
+        for i in 0..4 {
+            let accepted = domain::propose_replan_tx(
+                db,
+                &task,
+                "coordinator",
+                &format!("empty-{i}"),
+                "replan_request",
+                &json!({"reason":format!("No structured blocker {i}")}),
+            )?;
+            assert_eq!(accepted["decision"], "replan");
+            domain::settle_recovery_tx(db, &task, TaskState::Planning)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
 /// A review that failed only because another actor kept changing the checkout waits
 /// on the runtime's timer and is then run again directly: no rung, no coordinator.
 #[test]

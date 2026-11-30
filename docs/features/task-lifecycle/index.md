@@ -110,8 +110,9 @@ not a claim that every native domain is complete.
 
 A **Send now** steering turn can propose an amendment with `steer_plan` while
 work is running. The runtime checks the plan digest and the current graph in
-one transaction. The amendment can add nodes, update the objective, scope or
-dependencies of never-claimed nodes, or omit them to cancel them. Running,
+one transaction. The amendment can add nodes, update never-claimed nodes or explicitly cancel them. In a targeted
+amendment, omitted steps stay unchanged. Only the full-plan form treats an
+omitted unclaimed step as cancelled. Running,
 completed and previously claimed nodes retain their assignments and results.
 A stale plan, cycle, dangling dependency, graph above the node limit or
 write-denied scope refuses the entire amendment. The scheduler continues to

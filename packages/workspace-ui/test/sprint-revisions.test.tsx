@@ -60,12 +60,12 @@ describe("sprint revisions", () => {
     const g = graph("awaiting_owner");
     expect(g.revisions?.[0]).toMatchObject({ revisionId: "sr_1", taskId: "t1", status: "awaiting_owner", held: ["t2", "t3"] });
     const title = (id: string) => ({ t1: "Lay the schema", t2: "Write the importer", t3: "Write the exporter" } as Record<string, string>)[id] ?? id;
-    expect(revisionHeading(g.revisions![0], title, "ru-RU")).toBe("Изменения спринта от задачи Lay the schema");
+    expect(revisionHeading(g.revisions![0], title, "ru-RU")).toBe("Sprint changes from task Lay the schema");
     expect(revisionHeading(g.revisions![0], title, "en")).toBe("Sprint changes from task Lay the schema");
     expect(g.revisions![0].changes.map(c => changeWords(c, title))).toEqual([
       "Change Write the importer: description", "Proposed for cancellation: Write the exporter — Not needed", "New task: Validate CSV"]);
     expect(orderReasonText("sprint_revision_pending")).toBe("Waits for a sprint revision");
-    expect(changedBy(graph("applied", true), "t2", title, "ru-RU")).toBe("изменено задачей Lay the schema");
+    expect(changedBy(graph("applied", true), "t2", title, "ru-RU")).toBe("changed by task Lay the schema");
     expect(changedBy(graph("applied", true), "t9", title, "en")).toBe("added by task Lay the schema");
     expect(changedBy(graph("awaiting_owner"), "t2", title)).toBeNull();
   });

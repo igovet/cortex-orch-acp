@@ -159,33 +159,38 @@ Cortex XDG config/state remain disposable. Do not create test engine accounts,
 copy credentials, or run an isolated engine login. Check native login status
 without printing credentials before relying on either engine.
 
-Default verification is no-paid: targeted `cargo test` runs, the Paseo plugin type-check
-and `npm --prefix integrations/paseo run test:*` scripts, and the no-paid smoke
-harness. No standing approval for paid live checks exists. Run one only on an
-explicit owner request for the current work naming the mode and the surface,
-and record an approval reference naming that request. Without such a request,
-do not launch a paid model call or a live Paseo run; report each applicable
-live check as not run with the blocker "paid live check not requested by the
-owner". A request covers only the named work, mode and surface.
+Default automated verification is no-paid: targeted `cargo test` runs, the
+Paseo plugin type-check and `npm --prefix integrations/paseo run test:*` scripts,
+and the no-paid smoke harness. The only standing paid approval is the one
+short light-model standalone Workspace Dev desktop scenario required below
+(`owner-answer-2026-11-29-dev-deb`). For every other paid live check or live
+Paseo run, require an explicit owner request for the current work naming the
+mode and surface, and record its approval reference. Without that request,
+report each applicable live check as not run with the blocker "paid live check
+not requested by the owner". Approval covers only the named work, mode and
+surface.
 
 - **Paseo:** `cli` (guarded headless CLI) or `desktop` (Electron), only through
   the permanent isolated `~/.paseo-dev` daemon, separate
   `~/.config/Paseo-dev` Electron profile, a disposable project, and the Cortex
   runtime launched by that daemon from the explicit absolute checkout plugin
   path. Never use production `~/.paseo` or the production Cortex agent.
-- **Standalone Cortex Workspace:** `desktop` only, explicitly requested for
-  the standalone 1.0.6 app. Test the exact **Dev channel** archive
-  (`cortex-workspace-dev`) in the owner's real environment using the
+- **Standalone Cortex Workspace:** After every task that changes Cortex code,
+  build one fresh **Dev channel** desktop archive (`cortex-workspace-dev`),
+  pass the no-paid smoke and one short paid scenario on an owner-selected,
+  currently supported light-tier model, and install that same archive on the
+  owner's computer and leave it installed for inspection. Record the standing
+  approval as `owner-answer-2026-11-29-dev-deb`; it covers one short scenario
+  only, on the standalone Dev `desktop` surface. Follow the
   [desktop procedure](docs/project/verification.md#standalone-cortex-workspace-desktop):
-  real HOME, keyring and existing native/gh logins, private per-run Dev XDG
-  roots, a private authenticated Xvfb (smoke alone may use the owner's display),
-  and a separate disposable project. The private XDG state root also isolates
-  the Dev project stores. There is no nested sandbox lab. The Dev
-  archive is tested by extraction without `sudo`; installing it is only for a
-  scenario that needs the installed package. Never install, modify or restart the release package or
-  service, never touch production `~/.paseo`, and never change the owner's
-  projects, settings, registrations or stores. Observe the real window with XTEST input
-  and screenshots or recordings.
+  smoke supplies the exact-archive evidence for drive; both test by extraction
+  with real HOME, keyring and existing native/gh logins, private per-run Dev
+  XDG roots, private authenticated Xvfb for the required checks, and a
+  disposable project. The separate host installation must not require the
+  owner to type a sudo password. Never install, modify or restart the release
+  package or service, touch production `~/.paseo`, or use or change the owner's
+  projects, settings, registrations or stores during qualification. Observe
+  the real window with XTEST input and screenshots or recordings.
 
 On either route, preserve the production-account rules above: no copied
 credentials, test accounts or engine login; check native login status without
@@ -222,32 +227,40 @@ this checkout itself.
 ### Standalone desktop testing procedure
 
 Use the [binding verification procedure](docs/project/verification.md#standalone-cortex-workspace-desktop).
-These commands run from the checkout through `outside_command` on the real
-host as the owner; Auto handles consent.
+Run from the checkout, as the owner. Use `outside_command` for qualification;
+the persistent installation requires an authorized full-host route. Set `archive`
+to the absolute path printed by the build.
 
 ```bash
 # Host facts only (display, logins, sudo, Docker, free space, tools); never fails on a gap:
 bash scripts/qualify-dev-deb.sh probe
-# No-paid smoke; reuse the newest local Dev archive instead of rebuilding:
-bash scripts/qualify-dev-deb.sh smoke --archive newest
-bash scripts/qualify-dev-deb.sh smoke
-# Only with explicit authorization for the named paid scenario:
-# DIR is the evidence directory of a successful private-Xvfb smoke of the same archive:
-bash scripts/qualify-dev-deb.sh drive --archive newest --smoke-evidence .workspace-build/dev-evidence.XXXXXXXX -- /absolute/path/to/foreground-scenario-driver
-# Only if a scenario truly needs the installed Dev package (not the default; asks sudo):
-bash scripts/qualify-dev-deb.sh install --archive newest
-# Delete named local Dev build pairs once they are no longer needed:
+# Build once; use the absolute archive path printed by the Dev builder:
+(umask 022; bash scripts/build-dev-deb.sh)
+# No-paid preflight on the exact archive:
+bash scripts/qualify-dev-deb.sh smoke --xvfb --archive "$archive"
+# After the installed-package gate passes, install on the owner host and leave installed:
+# For a local helper configured to require signed Dev packages, sign that exact archive first:
+# scripts/cortex-xtask.sh update-sign "$archive"
+env -u SUDO_ASKPASS bash scripts/qualify-dev-deb.sh install --archive "$archive"
+# One short paid light-model desktop scenario (approval: owner-answer-2026-11-29-dev-deb):
+# SMOKE_DIR is the evidence directory of the successful private-Xvfb smoke of this archive.
+bash scripts/qualify-dev-deb.sh drive --archive "$archive" --smoke-evidence "$SMOKE_DIR" -- /absolute/path/to/foreground-scenario-driver
+# Delete named stale Dev build pairs only after all checks finish:
 bash scripts/qualify-dev-deb.sh cleanup build-XXXXXXXX
 # Disk hygiene (keeps the newest per channel; also automatic after every successful build):
 scripts/cortex-xtask.sh clean-builds --dry-run
 ```
 
-The default way to test a .deb needs no `sudo` and no owner action: the launcher
-extracts the archive with `dpkg-deb -x` into a per-run scratch directory (no
-maintainer scripts, no dpkg registration), runs its service and desktop there
-under private Dev roots, and removes the scratch directory at teardown. Build an
-archive once, test it by extraction, and delete builds you no longer need
-(`cleanup`, `cortex-xtask.sh clean-builds`).
+Smoke and drive extract with `dpkg-deb -x` into a private scratch directory,
+run the service and desktop under private Dev roots, and remove scratch at
+teardown. They do not register or test the owner-host installation. The install
+command uses `sudo -n` and needs existing noninteractive authorization for the
+machine's Cortex package helper or for apt. Only the separate manual
+`install --askpass` mode can open a password prompt.
+Use an authorized full-host route for installation; do not bypass host consent
+or change sudo policy. If noninteractive authorization is unavailable, record
+the failed or unrun installation rather than prompting for a password. Remove
+only stale build files, not the installed Dev package.
 
 Drive always runs on a private authenticated Xvfb (never the owner's display);
 `--real-display` is for smoke only. Xvfb, xauth, mcookie, xdpyinfo, xdotool and xprop
@@ -267,9 +280,9 @@ by exit code without printing credentials. A desktop window does not qualify
 phone-width behavior; View PR needs an accepted task with a PR, Update needs
 `taskWorktrees`, and older pages need a long enough conversation.
 
-Environment problems are facts, not stops. A missing display, tool, login or
-passwordless sudo is recorded (exit 3 lists the unobserved steps) and the task
-adapts: use a private Xvfb, install what is missing,
+Environment problems are facts, not stops. For smoke and drive, exit 3 lists
+unobserved steps; a refused noninteractive install is a separate failure.
+Adapt where possible: use a private Xvfb, install what is missing,
 ask the owner to sign in through the question route while other work
 continues, or report the step as not run. Never present an unobserved step as
 a pass. Build an archive once and reuse it (`--archive newest`); do not rebuild

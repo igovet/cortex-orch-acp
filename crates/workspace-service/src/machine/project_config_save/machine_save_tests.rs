@@ -73,6 +73,60 @@ impl Drop for Fixture {
         let _ = fs::remove_dir_all(&self.root);
     }
 }
+#[test]
+fn auxiliary_model_settings_save_each_job_and_reject_stale_or_unavailable_choices() {
+    let f = Fixture::new();
+    let path = f.folder().join("auxiliary-models.json");
+    let mut view = json!({});
+    auxiliary_models::project(&f.environment, &mut view);
+    assert_eq!(view["tokens"]["auxiliary_models"], "absent");
+    assert_eq!(view["config"]["auxiliaryModels"]["automatic"], Value::Null);
+    let choice = json!({"engine":"codex-acp","model":"gpt-6-luna","effort":"low"});
+    let save = |value: Value, revision: Value| json!({
+        "surface":"auxiliary_models", "value":value, "tokens":{"auxiliary_models":revision}
+    });
+    let initial = save(json!({"commit": choice, "push": choice}), json!("absent"));
+    // The real gateway cannot save an unobserved catalogue choice.
+    assert_eq!(
+        super::super::config_save::save(&f.config, &initial).unwrap_err().code,
+        "auxiliary_route_unavailable"
+    );
+    assert!(!path.exists());
+    // Isolate file and revision handling from the separately-tested route resolver.
+    let saved = auxiliary_models::save_with(&f.config, &initial, |_, c| c == &choice).unwrap();
+    assert_eq!(saved["changed"], true);
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    auxiliary_models::project(&f.environment, &mut view);
+    assert_eq!(view["config"]["surfaces"]["auxiliary_models"], initial["value"]);
+    assert_eq!(view["tokens"]["auxiliary_models"], saved["revision"]);
+
+    let clear = save(json!({"push":choice}), saved["revision"].clone());
+    assert_eq!(
+        super::super::config_save::save(&f.config, &initial).unwrap_err().code,
+        "revision_conflict"
+    );
+    let updated = super::super::config_save::save(&f.config, &clear).unwrap();
+    assert_eq!(updated["changed"], true); // clear Commit, keep unavailable Push
+    assert_eq!(serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(), clear["value"]);
+
+    for malformed in [
+        json!({"unknown":choice}),
+        json!({"push":{"engine":"codex-acp","model":"gpt-6-luna"}}),
+    ] {
+        let input = save(malformed, updated["revision"].clone());
+        assert_eq!(
+            super::super::config_save::save(&f.config, &input).unwrap_err().code,
+            "invalid_auxiliary_models"
+        );
+    }
+    f.write("auxiliary-models.json", "not json");
+    let mut view = json!({});
+    auxiliary_models::project(&f.environment, &mut view);
+    assert!(view["config"]["auxiliaryModels"]["problem"].is_string());
+    assert!(view["tokens"]["auxiliary_models"].is_null());
+    assert_eq!(fs::read_to_string(path).unwrap(), "not json");
+}
+
 fn mcp_params() -> Value {
     json!({"surface":"mcp_servers","value":[{"name":"tools","command":"/never/launch",
     "enabled":true,"allowedTools":["read"]}],"tokens":{"mcp_servers":"absent"}})

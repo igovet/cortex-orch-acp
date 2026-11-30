@@ -791,6 +791,11 @@ impl Engine {
                     if let Some(call) = call {
                         let result = if let Some(e) = v.get("error") {
                             let mut error = Error::from_rpc(kind, e);
+                            if kind == crate::environment::EngineKind::Claude && matches!(error, Error::Rpc(-32000)) {
+                                if let Some(prompt) = &call.prompt {
+                                    error = Error::PromptAuthenticationRequired { before_work: prompt.before_work(e) };
+                                }
+                            }
                             if let Error::ProviderLimit { before_work, .. } = &mut error {
                                 *before_work = call.prompt.as_ref().is_some_and(|p| p.before_work(e));
                             }

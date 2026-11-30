@@ -349,7 +349,7 @@
       "thought_level": "medium"
     }
   },
-  "language": "ru",
+  "language": null,
   "mcp_servers": {
     "codebase-memory-mcp": {
       "command": "/path/to/codebase-memory-mcp",

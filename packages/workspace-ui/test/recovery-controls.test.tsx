@@ -286,6 +286,18 @@ describe("returning a closed task for rework", () => {
   const field = () => $<HTMLTextAreaElement>('[aria-label="Task composer"] textarea')!;
   const type = (text: string) => { field().value = text; field().dispatchEvent(new Event("input", { bubbles: true })); };
   const titleAction = () => buttons($(".tb-actions")!).find(b => b.textContent?.trim() === "Return for rework");
+  it("sends an ordinary follow-up from Done without a separate reopen action", async () => {
+    const p = await mount(closed());
+    expect(field().disabled).toBe(false);
+    type("Continue with the migration");
+    field().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    await settle();
+    expect(p.commands.map(command => command.payload)).toEqual([{
+      type: "rework_task", taskId: "t", expectedVersion: "18", executionId: "e", ownerEpoch: "2",
+      text: "Continue with the migration", attachments: [],
+    }]);
+  });
+
   it("opens Chat from the title band, requires text, and lets the next result come from the projection", async () => {
     const p = await mount(closed(), `/m/${LOCAL_MACHINE_ID}/t/t/changes`);
     titleAction()!.click(); await settle();

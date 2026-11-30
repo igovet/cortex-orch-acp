@@ -54,6 +54,10 @@ function createOwnerActions(): OwnerActionsFeed {
 // open task tabs add no reads and no timers of their own.
 const [windowFeed, setWindowFeed] = createRoot(() => createSignal<OwnerActionsFeed | null>(null));
 
+export function hasTaskOwnerAction(task: string) {
+  return windowFeed()?.actions().some(a => a.taskId === task) ?? false;
+}
+
 export function OwnerActions() {
   const ws = useWs();
   const feed = createOwnerActions();
@@ -98,24 +102,27 @@ export function OwnerActions() {
 export function TaskOwnerActions(props: { task: string }) {
   const ws = useWs();
   const mine = createMemo(() => (windowFeed()?.actions() ?? []).filter(a => a.taskId === props.task));
+  const keys = createMemo(() => mine().map(keyOf));
+  const byKey = createMemo(() => new Map(mine().map(a => [keyOf(a), a])));
   const phoneTokens = () => windowFeed()?.phoneTokens() ?? true;
   const read = () => windowFeed()?.read();
   const closed = (key: string) => windowFeed()?.closed(key);
   const phone = () => ws.shell.kind === "phone";
   return <Show when={mine().length > 0}>
     <div class="owner-in-task" data-shell={phone() ? "phone" : undefined}>
-      <For each={mine()}>{a => <OwnerCard action={a} phone={phone()} tokensBlocked={phone() && !phoneTokens()} onClosed={() => closed(keyOf(a))} onRead={read} />}</For>
+      <For each={keys()}>{key => <Show when={byKey().get(key)}>{a => <OwnerCard inTask action={a()} phone={phone()} tokensBlocked={phone() && !phoneTokens()} onClosed={() => closed(key)} onRead={read} />}</Show>}</For>
     </div>
   </Show>;
 }
 
-function OwnerCard(props: { action: OwnerAction; phone: boolean; tokensBlocked: boolean; onClosed: () => void; onRead: () => void }) {
+function OwnerCard(props: { inTask?: boolean; action: OwnerAction; phone: boolean; tokensBlocked: boolean; onClosed: () => void; onRead: () => void }) {
   const ws = useWs();
   const [busy, setBusy] = createSignal(false);
   const [problem, setProblem] = createSignal<string | null>(null);
   const [note, setNote] = createSignal<string | null>(null);
   let field: HTMLInputElement | undefined;
   const a = () => props.action;
+  const [collapsed, setCollapsed] = createSignal(false);
   const sudo = () => a().service === "sudo";
   const mcp = () => a().kind === "mcp_signin";
   // The sign-in runs in this window's own terminal only where the window has one; otherwise its command is shown.
@@ -130,7 +137,7 @@ function OwnerCard(props: { action: OwnerAction; phone: boolean; tokensBlocked: 
   };
   const settled = (reply: { outcome: string; status?: string }) => {
     if (reply.outcome === "resolved") { props.onClosed(); return; }
-    if (reply.outcome === "still_needed") setNote(mcp() ? "Still waiting for the sign-in. Finish it in the browser; this card closes by itself." : sudo() ? "sudo still needs a password." : "Still not signed in. Finish the sign-in, then check again.");
+    if (reply.outcome === "still_needed") setNote(mcp() ? "Still waiting for the sign-in. Finish it in the browser; this card closes by itself." : sudo() ? "Administrator access is still unavailable without a prompt." : "Still not signed in. Finish the sign-in, then check again.");
     props.onRead();
   };
   const terminal = () => run(async () => {
@@ -148,7 +155,7 @@ function OwnerCard(props: { action: OwnerAction; phone: boolean; tokensBlocked: 
     props.onRead();
   });
   const recheck = () => run(async () => settled(await ws.store.actOwner(a().projectId, a().actionId, "recheck")));
-  const dismiss = () => run(async () => settled(await ws.store.actOwner(a().projectId, a().actionId, "dismiss")));
+  const retry = () => run(async () => settled(await ws.store.actOwner(a().projectId, a().actionId, "dismiss")));
   const submit = (event: Event) => {
     event.preventDefault();
     if (busy() || !field) return;
@@ -159,11 +166,12 @@ function OwnerCard(props: { action: OwnerAction; phone: boolean; tokensBlocked: 
   };
   return <form class="owner-card" role="dialog" aria-modal="false" aria-label={a().title} onSubmit={submit}>
     <div class="row"><I n={sudo() ? "shield" : "alert"} class="st-warn" /><span class="w500 trunc">{a().title}</span></div>
+    <Show when={!collapsed()} fallback={<button type="button" class="btn btn-line" onClick={() => setCollapsed(false)}>Show details</button>}>
     <Show when={where()}>{w => <p class="cap muted trunc">{w()}</p>}</Show>
     <p class="owner-detail">{a().detail}</p>
     <Show when={mcp() && !(a().signIn?.available)}><p class="cap muted">Waiting for the server to show its sign-in link.</p></Show>
     <Show when={mcp() && props.phone}><p class="cap muted">Open the sign-in on the computer.</p></Show>
-    <Show when={sudo()}><p class="cap muted">When the command asks, a Password for sudo prompt opens here.</p></Show>
+    <Show when={sudo()}><p class="cap muted">The operation reported missing administrator access. Checking access runs sudo without a password prompt.</p></Show>
     <Show when={!sudo() && a().terminal}>{t => <Show when={!inTerminal()}><>
       <code class="owner-command">{t().command}</code>
       <p class="cap muted">{props.phone ? "Run this in a terminal on the computer, then check again here." : "Run this in a terminal on this computer, then check again here."}</p>
@@ -180,12 +188,14 @@ function OwnerCard(props: { action: OwnerAction; phone: boolean; tokensBlocked: 
     <Show when={note()}>{n => <div class="cap muted" role="status">{n()}</div>}</Show>
     <Show when={problem()}>{why => <div class="cap st-warn" role="alert">{why()}</div>}</Show>
     <ActionBar place="card">
-      <Show when={a().taskId}><button type="button" class="btn btn-line" onClick={openTask}>Open task</button></Show>
-      <Show when={!mcp()}><button type="button" class="btn btn-line" aria-busy={busy() ? "true" : undefined} onClick={dismiss}>Dismiss</button></Show>
+      <Show when={!props.inTask && a().taskId}><button type="button" class="btn btn-line" onClick={openTask}>Open task</button></Show>
+      <Show when={!mcp()}><button type="button" class="btn btn-line" onClick={() => setCollapsed(true)}>Hide details</button>
+        <button type="button" class="btn btn-line" aria-busy={busy() ? "true" : undefined} onClick={retry}>Retry blocked work</button></Show>
       <Show when={a().recheck}><button type="button" class="btn btn-line" aria-busy={busy() ? "true" : undefined} onClick={recheck}>{sudo() || mcp() ? "Check again" : "I've signed in, check again"}</button></Show>
       <Show when={!sudo() && a().token && !props.tokensBlocked}><button type="submit" class="btn btn-line" aria-busy={busy() ? "true" : undefined}>Sign in with token</button></Show>
       <Show when={mcp() && !props.phone && ws.store.canOpenSignIn() && a().signIn?.available}><button type="button" class="btn btn-primary" aria-busy={busy() ? "true" : undefined} onClick={openSignIn}>Open sign-in</button></Show>
       <Show when={!sudo() && inTerminal() && a().terminal}><button type="button" class="btn btn-primary" aria-busy={busy() ? "true" : undefined} onClick={terminal}>Open sign-in in terminal</button></Show>
     </ActionBar>
+    </Show>
   </form>;
 }

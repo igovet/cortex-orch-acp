@@ -160,6 +160,7 @@ fn build_package(p: &Package) -> Res<()> {
     {
         return Err("invalid runtime dependencies".into());
     }
+    let dependencies = format!("{dependencies}, {}", crate::engines::mcp::DEPS);
     let engines = p
         .engines
         .clone()
@@ -167,6 +168,7 @@ fn build_package(p: &Package) -> Res<()> {
     validate_lock(root)?;
     let manifest = validate_tree(&engines)?;
     crate::engines::language::validate(root, &engines, &manifest)?;
+    crate::engines::mcp::validate(root, &engines, &manifest)?;
     if manifest.get("lock_sha256").and_then(Value::as_str)
         != Some(file_digest(&root.join("packaging/engines/package-lock.json"))?.as_str())
     {

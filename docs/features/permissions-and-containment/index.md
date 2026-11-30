@@ -22,6 +22,14 @@ inside the candidate service process before desktop input. It fails on an
 incomplete receipt rather than substituting a successful bare-host check. See
 [extracted Dev readiness gates](../../cortex-workspace/testing-and-acceptance.md#extracted-dev-readiness-gates).
 
+## Workspace draft proposals
+
+[Agent proposals for saved tasks](../../cortex-workspace/local-task-execution.md#agent-proposals-for-saved-tasks)
+use a separate **Allow once** decision for each exact create or edit. Auto mode
+does not approve them. The Workspace service checks the executing channel, the
+current registered project and saved revisions again when it consumes the
+decision. Draft attachment replacements and title changes on started tasks require their own approval. A repeated request key cannot reapply a mutation.
+
 ## Discovery and bounded read batches
 
 [The additive read API](../tool-discovery-and-read-batch/index.md) requires a
@@ -730,7 +738,7 @@ omitted (`native_command_handles.rs`); exceptional `outside_command` defaults to
 seconds, and a `command_run` rerouted to the host keeps its own timeout or 1800. The
 limits are absolute elapsed deadlines, not output-idle timers; a stop sends SIGKILL to
 the owned process group, with two seconds for output drain, and a descendant that left
-that group is not covered. Preparation before launch has a separate 60-second bound per
+that group is not covered. A surviving outside-command output pipe keeps its scratch directory until the pipe closes. The retained output freezes at settlement. An incomplete drain is recorded separately from the primary stop reason. Keep long-running operations in the foreground and use the returned command wait reference. Preparation before launch has a separate 60-second bound per
 supervisor message, and an external MCP exchange a separate 300-second bound.
 The current Rust tool schema advertises no maximum for `timeout_seconds`; the
 runtime does not implement the former documented ceiling. This is not a

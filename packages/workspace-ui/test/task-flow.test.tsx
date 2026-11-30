@@ -196,8 +196,9 @@ const questions = [
 
 describe("question language from the runtime", () => {
   it.each([
-    { language: "ru", browser: "en-US", heading: "Вопрос", from: "Спрашивает координатор", send: "Отправить ответ",
-      choose: "Выберите или напишите ответ", recommendation: "Рекомендую", label: "Ваш ответ" },
+    // The coordinator's language is only the question's content language: the chrome around it stays English.
+    { language: "ru", browser: "en-US", heading: "Question", from: "Asked by coordinator", send: "Send answer",
+      choose: "Choose or write an answer first", recommendation: "Recommended", label: "Your answer" },
     { language: "en", browser: "ru-RU", heading: "Question", from: "Asked by coordinator", send: "Send answer",
       choose: "Choose or write an answer first", recommendation: "Recommended", label: "Your answer" },
   ])("shows one $language question with a $browser browser", async data => {
@@ -222,9 +223,11 @@ describe("question language from the runtime", () => {
   });
 
   it.each([
-    { language: "ru", browser: "en-US", askedBy: "runtime", from: "Вопрос задан автоматически" },
+    { language: "ru", browser: "en-US", askedBy: "runtime", from: "Asked automatically" },
     { language: "en", browser: "ru-RU", askedBy: "runtime", from: "Asked automatically" },
-    { language: "ru", browser: "en-US", askedBy: "devops-engineer", from: "Спрашивает devops-engineer" },
+    { language: "ru", browser: "en-US", askedBy: "devops-engineer", from: "Asked by Devops engineer" },
+    { language: "en", browser: "en-US", askedBy: "worker-code-reviewer", from: "Asked by Code reviewer" },
+    { language: "ru", browser: "ru-RU", askedBy: "coordinator", from: "Asked by coordinator" },
   ])("labels $askedBy in a $language task with a $browser browser", async data => {
     vi.spyOn(navigator, "language", "get").mockReturnValue(data.browser);
     const d = { ...questions[0], batchId: null, language: data.language, askedBy: data.askedBy };
@@ -237,8 +240,8 @@ describe("question language from the runtime", () => {
   });
 
   it.each([
-    { language: "ru", browser: "en-US", heading: "Вопросы (2)", positions: ["Вопрос 1 из 2", "Вопрос 2 из 2"],
-      send: "Отправить ответы", progress: "Дано ответов: 1 из 2", incomplete: "Сначала ответьте на все вопросы: 1 из 2" },
+    { language: "ru", browser: "en-US", heading: "2 questions", positions: ["Question 1 of 2", "Question 2 of 2"],
+      send: "Send answers", progress: "1 of 2 answered", incomplete: "Answer every question first: 1 of 2 answered" },
     { language: "en", browser: "ru-RU", heading: "2 questions", positions: ["Question 1 of 2", "Question 2 of 2"],
       send: "Send answers", progress: "1 of 2 answered", incomplete: "Answer every question first: 1 of 2 answered" },
   ])("shows a $language batch with a $browser browser", async data => {
@@ -841,7 +844,7 @@ describe("the workers list", () => {
     expect(coordinator.getAttribute("aria-selected")).toBe("true");
     expect(document.querySelector(".ws-worker-picker select")).toBeNull();
     const rows = [...document.querySelectorAll(".ws-worker-pop .wp-open")].map(r => r.getAttribute("aria-label"));
-    expect(rows).toEqual(expect.arrayContaining(["frontend-dev, Working. Open its activity", "frontend-dev, Finished. Open its activity"]));
+    expect(rows).toEqual(expect.arrayContaining(["Frontend dev, Working. Open its activity", "Frontend dev, Finished. Open its activity"]));
     expect(document.querySelector(".ws-worker-pop")!.textContent).toContain("Goal b");
   });
 

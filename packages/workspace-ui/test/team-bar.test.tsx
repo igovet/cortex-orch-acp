@@ -1,7 +1,7 @@
 import { render } from "solid-js/web";
 import { afterEach, expect, it } from "vitest";
 import { emptySession, emptyWorkspace, LOCAL_MACHINE_ID, type Worker, type WorkspaceState } from "@cortex/workspace-domain";
-import { Workspace } from "../src";
+import { Workspace, type PhoneFrame } from "../src";
 import { flush, projection, scriptedPort, withTask } from "./support";
 
 // The task's team stands in one bar pinned above the composer, outside the scrolling feed.
@@ -20,11 +20,11 @@ function world(workers: Worker[]): WorkspaceState {
   state.sessions = [session];
   return state;
 }
-async function mount(state: WorkspaceState) {
+async function mount(state: WorkspaceState, shell?: PhoneFrame) {
   const p = scriptedPort({ capabilities: { everything: true, operations: [] } });
   history.replaceState(null, "", `/m/${LOCAL_MACHINE_ID}/t/t`);
   const root = document.createElement("div"); document.body.append(root);
-  dispose = render(() => <Workspace port={p.port} />, root);
+  dispose = render(() => <Workspace port={p.port} shell={shell} />, root);
   await settle(); p.emit(projection("1", state)); await settle();
   return p;
 }
@@ -42,14 +42,69 @@ it("shows the service role label in the plan, worker list and live status", asyn
   expect(menu().querySelector(".wrow .role")?.textContent).toBe("Frontend / UX developer");
   expect(document.querySelector(".ws-working")?.textContent).toContain("Waiting for Frontend / UX developer");
   [...document.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent?.includes("Plan r3: 0 of 2 done"))!.click();
-  expect([...document.querySelectorAll(".node .who")].map(n => n.textContent)).toEqual(["Frontend / UX developer", "Security investigator"]);
+  expect([...document.querySelectorAll(".timeline .node .who")].map(n => n.textContent)).toEqual(["Frontend / UX developer", "Security investigator"]);
+  // The plan is also pinned in the workers menu, in a box that scrolls on its own, so it stays reachable without scrolling the feed.
+  expect([...menu().querySelectorAll(".ws-team-plan .ws-plan-scroll .node .who")].map(n => n.textContent)).toEqual(["Frontend / UX developer", "Security investigator"]);
+  expect(menu().querySelector(".ws-team-plan summary")?.textContent).toContain("Plan r3");
+});
+
+it("shows one plan heading and lets the owner read a long objective in place", async () => {
+  const title = "Inspect the existing project sources and record the evidence. ".repeat(8).trim();
+  const state = world([worker()]);
+  state.tasks[0].workerPlan = { revision: 1, note: "Initial plan", nodes: [
+    { id: "inspect", title, who: "general", roleLabel: "Architecture + Documentation developer", workerId: "w" },
+  ] };
+  await mount(state);
+  const plan = menu().querySelector(".ws-team-plan")!;
+  expect(plan.textContent?.match(/Plan r1/g)).toHaveLength(1);
+  expect(plan.textContent).toContain("Initial plan");
+  const objective = plan.querySelector(".ws-plan-objective")!;
+  const toggle = plan.querySelector<HTMLButtonElement>(".ws-plan-toggle")!;
+  expect(objective.textContent).toMatch(/…$/);
+  toggle.click();
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  expect(objective.textContent).toBe(title);
+  toggle.click();
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+});
+
+it("shows a role id without hyphens, as a readable name, wherever a worker is named", async () => {
+  await mount(world([worker({ role: "build-verification", roleLabel: "build-verification" })]));
+  expect(bar()?.querySelector(".ws-team-role")?.textContent).toBe("Build verification");
+  expect(menu().querySelector(".wrow .role")?.textContent).toBe("Build verification");
 });
 
 it("shows no team bar and no workers block in the feed while a task has no workers", async () => {
   await mount(world([]));
   expect(document.querySelector(".timeline .ai")).not.toBeNull();
   expect(bar()).toBeNull();
+  expect(document.querySelector(".ws-pane-header .ws-tabstrip")).not.toBeNull();
   expect(document.querySelector(".timeline .wrow, .timeline .ws-team")).toBeNull();
+});
+
+it("does not reserve a desktop tab strip on a connected phone", async () => {
+  await mount(world([]), {
+    kind: "phone", machine: () => ({ name: "Desk", state: "connected", path: "direct", lastConnectedAt: null }),
+    openMachines() {}, openSettings() {}, retry() {}, attach() {},
+  });
+  expect(document.querySelector(".ws-phonebar")).not.toBeNull();
+  expect(document.querySelector(".taskbar")).not.toBeNull();
+  expect(document.querySelector(".ws-pane-header")).toBeNull();
+});
+
+it("keeps a plan pinned above the composer before a worker has started", async () => {
+  const state = world([]);
+  state.tasks[0].workerPlan = {
+    revision: 3, note: "", nodes: [{ id: "ui", title: "Build the page", who: "frontend-dev", roleLabel: "frontend-dev", workerId: null }],
+  };
+  await mount(state);
+  const open = bar()?.querySelector(".ws-team-all");
+  expect(open?.getAttribute("aria-label")).toBe("Task plan");
+  expect(open?.textContent?.trim()).toBe("Plan");
+  expect(bar()?.closest(".task-panel > .dock")).not.toBeNull();
+  expect(menu().querySelector(".ws-plan-scroll .node")?.textContent).toContain("Build the page");
+  expect(menu().querySelector(".ws-plan-scroll .node .who")?.textContent).toBe("Frontend dev");
+  expect(menu().querySelector('[aria-label="Workers"]')).toBeNull();
 });
 
 it("pins one worker's bar above the composer, outside the feed's scroller, naming who works now", async () => {
@@ -63,7 +118,7 @@ it("pins one worker's bar above the composer, outside the feed's scroller, namin
   const after = [...b.parentElement!.children].slice([...b.parentElement!.children].indexOf(b) + 1).find(e => !e.matches("[popover], dialog"));
   expect(after?.matches(".composer, .mc-fold")).toBe(true);
   const lead = b.querySelector(".ws-team-lead")!;
-  expect(lead.querySelector(".ws-team-role")?.textContent).toBe("frontend-dev");
+  expect(lead.querySelector(".ws-team-role")?.textContent).toBe("Frontend dev");
   expect(lead.querySelector(".ws-team-now")?.textContent).toBe("Editing the header");
   expect(lead.querySelector(".i.spin")).not.toBeNull();
   expect(b.querySelector(".ws-team-all")?.textContent).toBe("Workers: 1 of 1 working");
@@ -81,7 +136,7 @@ it("with many workers names the newest one at work first and lists every worker 
   ]));
   const b = bar()!;
   // The newest worker at work leads: workers read newest first everywhere.
-  expect(b.querySelector(".ws-team-role")?.textContent).toBe("frontend-dev");
+  expect(b.querySelector(".ws-team-role")?.textContent).toBe("Frontend dev");
   expect(b.querySelector(".ws-team-more")?.textContent).toBe("+1 working");
   expect(b.querySelector(".ws-team-all")?.textContent).toMatch(/^Workers: 3 of 4 working/);
   const pop = menu();
@@ -89,7 +144,7 @@ it("with many workers names the newest one at work first and lists every worker 
   expect(pop.getAttribute("popover")).toBe("auto");
   expect(document.querySelector(".timeline")!.contains(pop)).toBe(false);
   expect(b.contains(pop)).toBe(false);
-  expect([...pop.querySelectorAll(".wrow .role")].map(r => r.textContent)).toEqual(["code-reviewer", "frontend-dev", "backend-dev", "architect"]);
+  expect([...pop.querySelectorAll(".wrow .role")].map(r => r.textContent)).toEqual(["Code reviewer", "Frontend dev", "Backend dev", "Architect"]);
   const feed = document.querySelector(".timeline .tl-in")!, before = [...feed.querySelectorAll("*")];
   (b.querySelector(".ws-team-all") as HTMLButtonElement).click(); await settle();
   expect([...feed.querySelectorAll("*")]).toEqual(before);
@@ -106,7 +161,7 @@ it("with many workers names the newest one at work first and lists every worker 
   expect(bar()).toBe(b);
   expect(b.querySelector(".ws-team-lead")).toBe(lead);
   expect(pop.querySelector(".wrow")).toBe(row);
-  expect(b.querySelector(".ws-team-role")?.textContent).toBe("frontend-dev");
+  expect(b.querySelector(".ws-team-role")?.textContent).toBe("Frontend dev");
   expect(b.querySelector(".ws-team-now")?.textContent).toBe("Styling the form");
   expect(b.querySelector(".ws-team-more")).toBeNull();
 });

@@ -5,6 +5,7 @@
   "dependencies": {
     "@agentclientprotocol/codex-acp": "2.6.0",
     "@openai/codex": "0.166.0",
+    "@playwright/mcp": "0.0.86",
     "@agentclientprotocol/claude-agent-acp": "0.107.0"
   }
 }

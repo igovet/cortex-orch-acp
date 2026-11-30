@@ -979,6 +979,65 @@ fn validate_amended_graph(
     Ok(())
 }
 
+/// Build a proposal from the digest-bound plan. Omission means no change; only
+/// an explicit cancellation can remove an editable node. Ordinary plan validation
+/// below still checks outcome coverage, dependencies and all locked work.
+fn overlay_active_changes(stored: &Value, changes: &Value) -> CoreResult<Value> {
+    let mut plan = steerable_plan(stored)?;
+    let runtime_ids = runtime_node_ids(plan_nodes(stored)?);
+    let tasks = plan["tasks"].as_array_mut().unwrap();
+    let mut touched = BTreeSet::new();
+    for id in changes["cancel_tasks"].as_array().into_iter().flatten() {
+        let id = id.as_str().ok_or(CoreError::Refused("invalid_arguments"))?;
+        if !touched.insert(id) {
+            return refuse("active_plan_duplicate_change");
+        }
+        let index = tasks.iter().position(|n| n["id"] == id)
+            .ok_or(CoreError::Refused("active_plan_unknown_task"))?;
+        tasks.remove(index);
+    }
+    for node in changes["upsert_tasks"].as_array().into_iter().flatten() {
+        let id = node["id"].as_str().ok_or(CoreError::Refused("invalid_arguments"))?;
+        if !touched.insert(id) {
+            return refuse("active_plan_duplicate_change");
+        }
+        if runtime_ids.contains(id) {
+            return refuse("active_plan_node_already_claimed");
+        }
+        if let Some(previous) = tasks.iter_mut().find(|n| n["id"] == id) {
+            *previous = node.clone();
+        } else {
+            tasks.push(node.clone());
+        }
+    }
+    let deliveries: BTreeSet<String> = tasks.iter()
+        .flat_map(|node| node["delivers"].as_array().into_iter().flatten())
+        .filter_map(|id| id.as_str().map(str::to_owned))
+        .collect();
+    if let Some(outcomes) = plan.get_mut("outcomes").and_then(Value::as_array_mut) {
+        // A previously deferred outcome is still owed. A new delivery lets the
+        // amendment schedule it without rewriting its statement.
+        for outcome in outcomes {
+            if outcome["id"].as_str().is_some_and(|id| deliveries.contains(id)) {
+                if let Some(fields) = outcome.as_object_mut() {
+                    fields.remove("deferred");
+                }
+            }
+        }
+    }
+    if let Some(added) = changes["add_outcomes"].as_array() {
+        let outcomes = plan.as_object_mut().unwrap().entry("outcomes").or_insert_with(|| json!([]));
+        let outcomes = outcomes.as_array_mut().unwrap();
+        for outcome in added {
+            if outcomes.iter().any(|o| o["id"] == outcome["id"]) {
+                return refuse("active_plan_outcome_already_exists");
+            }
+            outcomes.push(outcome.clone());
+        }
+    }
+    Ok(plan)
+}
+
 /// Replace only work that has never been claimed, on the same execution revision.
 /// Keeping both the node rows and active custody unchanged preserves channel and
 /// result authority. The current digest and claim status are checked in the writer transaction.
@@ -996,7 +1055,12 @@ pub fn amend_active_tx(
         return refuse("active_plan_changed");
     }
     let mut old: Value = serde_json::from_str(&raw)?;
-    let carried = carry_outcomes(Some(&old), &args["plan"])?;
+    let proposal = if let Some(changes) = args.get("changes") {
+        overlay_active_changes(&old, changes)?
+    } else {
+        args["plan"].clone()
+    };
+    let carried = carry_outcomes(Some(&old), &proposal)?;
     let mut next = super::sprint_planning::validate_plan(db, task, &carried, validate)?;
     crate::required_reports::validate_existing(db, task, &next)?;
     if old["verification"] != next["verification"] {

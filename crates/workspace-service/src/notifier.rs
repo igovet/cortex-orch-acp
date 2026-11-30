@@ -574,9 +574,48 @@ pub(crate) fn stalls(
         let (Some(since), false) = (w.spend.stalled_since, taken.contains(&place)) else {
             continue;
         };
+        let spend = &w.spend;
         let Some((elapsed, round)) = stall_round(since, now, hours) else {
             continue;
         };
+        if let Some(command) = spend
+            .open_command
+            .as_ref()
+            .filter(|command| command.operation == "outside_command")
+        {
+            let age = (now - command.started_at).max(0);
+            let detail = if command.process_registered {
+                format!(
+                    "Waiting for an outside command result. The runtime recorded its process start, but process liveness is unconfirmed. Command age: {}. {}",
+                    progress::duration(age),
+                    progress::summary(spend)
+                )
+            } else {
+                format!(
+                    "Waiting for an outside command result. The runtime has no process-start record, so launch status is unconfirmed. Command age: {}. {}",
+                    progress::duration(age),
+                    progress::summary(spend)
+                )
+            };
+            out.push(Stall {
+                item: Item {
+                    kind: Kind::Stalled,
+                    place,
+                    decision: None,
+                    label: "Waiting for an outside command result.".into(),
+                    detail: Some(detail),
+                    // One expected command wait gets one stable notification.
+                    state: format!("np-command:{}", command.command_ref),
+                },
+                runtime: w.runtime.clone(),
+                numbers: json!({"threshold_hours":hours,"stalled_ms":elapsed,"round":round,
+                    "working_ms":spend.working_ms,"sessions":spend.sessions(),"turns":spend.turns(),
+                    "reported_turns":spend.reported_turns(),"tokens":spend.tokens(),"failures":spend.reasons.len(),
+                    "open_command":true,"command_process_registered":command.process_registered,
+                    "command_age_ms":age}),
+            });
+            continue;
+        }
         let title = record["title"]
             .as_str()
             .filter(|s| !s.trim().is_empty())

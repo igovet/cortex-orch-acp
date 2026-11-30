@@ -1,0 +1,17 @@
+{
+  "playwright_mcp": "0.0.86",
+  "codebase_memory": {
+    "version": "0.12.1",
+    "sha256": {
+      "x64": "8c3d0341064301e78ecc84cf7348d4e2c6562a0f57448243ea560aaa34de36c1",
+      "arm64": "ed0f1f548cd79b121c401c2e9f7841c189a001af26d3768368088c24f6a53533"
+    }
+  },
+  "chromium": {
+    "version": "159.0.8154.6",
+    "sha256": {
+      "x64": "77a6442fd3c8acd3bef9e1067fc26f5ef464277d22f0e8cb58dc3e4077a3e458",
+      "arm64": "e1262e9f4f244c441dcb54aa0e9abe4cf7b266ab02dc666fd975bd55aba9b3dc"
+    }
+  }
+}

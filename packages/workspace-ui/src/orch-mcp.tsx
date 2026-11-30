@@ -7,7 +7,7 @@ import { share } from "./stable";
 import { ActionBar } from "./layout";
 import { HELP } from "./orch-help";
 import { Catalog } from "./orch-mcp-catalog";
-import { Bar, orchTo, Shell, slug, useMcp, useProjectName, useReadOnly } from "./orch-shared";
+import { Bar, isBuiltInMcp, orchTo, Shell, slug, useMcp, useProjectName, useReadOnly } from "./orch-shared";
 import { clock } from "./selectors";
 import { Adv, Chk, Err, Hint, Lines, Lock, Pick, Seg, SetH, Srow, Sw, Tabs, Tags } from "./settings-kit";
 
@@ -213,7 +213,7 @@ function AddServer(props: { tab?: string }) {
   const templates = () => ws.demo?.connect.templates() ?? [];
   const [template, setTemplate] = createSignal("blank");
   const [hand, setHand] = createSignal(false);
-  const problems = createMemo(() => mcpProblems(s(), d.value(), true).map(p => ({ ...p, path: `new.${p.path}` })));
+  const problems = createMemo(() => mcpProblems(s(), [...d.value(), ...d.builtIns()], true).map(p => ({ ...p, path: `new.${p.path}` })));
   const defined = () => !problems().some(p => /\.(name|command)$/.test(p.path));
   const tab = () => ADD_TABS.some(t => t.id === props.tab) ? props.tab! : "define";
   const go = (id: string) => ws.go(orchTo(m().id, "tools", { server: "new", tab: id }));
@@ -304,7 +304,7 @@ function EditServer(props: { name: string; tab?: string }) {
   const serverName = createMemo(() => props.name);
   createEffect(on(serverName, () => { setObserved(null); setDiff(null); setFailed(null); }, { defer: true }));
   const remove = () => ws.open({ kind: "confirm", title: `Remove ${props.name}?`, danger: true, action: "Remove", note: "It leaves the draft. Save to write that. Running tasks keep their tools.", go() { d.set(d.value().filter(x => x.name !== props.name)); ws.go(orchTo(m().id, "tools")); return true; } });
-  const duplicate = () => ws.open({ kind: "prompt", title: `Duplicate ${props.name}`, label: "New server name", action: "Duplicate", hint: "Use this to give the same server different engines.", go(name) { const copy = { ...structuredClone(s()!), name, enabled: false, env: [] }; if (mcpProblems(copy, d.value(), true).some(p => p.path === "name")) return false; d.set([...d.value(), copy]); ws.go(orchTo(m().id, "tools", { server: name, tab: "tools" })); return true; } });
+  const duplicate = () => ws.open({ kind: "prompt", title: `Duplicate ${props.name}`, label: "New server name", action: "Duplicate", hint: "Use this to give the same server different engines.", go(name) { const copy = { ...structuredClone(s()!), name, enabled: false, env: [] }; if (mcpProblems(copy, [...d.value(), ...d.builtIns()], true).some(p => p.path === "name")) return false; d.set([...d.value(), copy]); ws.go(orchTo(m().id, "tools", { server: name, tab: "tools" })); return true; } });
   return <Show when={s()} fallback={<Shell section="tools" wide back={{ to: orchTo(m().id, "tools"), label: "MCP servers" }} title="No such server" lead={d.scope() ? `${props.name} is not one of this project's own servers.` : `${props.name} is not on this machine.`}><span></span></Shell>}>
     {server => <Shell section="tools" wide back={{ to: orchTo(m().id, "tools"), label: "MCP servers" }} title={server().name} lead={server().command} bar={<Bar d={d.raw} />} head={<div class="row ws-gap4">
       <span class={`st ${serverStatus(server()).tone}`}>{serverStatus(server()).text}</span>
@@ -345,7 +345,7 @@ type Mcp = ReturnType<typeof useMcp>;
 function InheritedServers(props: { d: Mcp }) {
   const ws = useWs();
   const d = props.d, off = d.off, m = () => ws.machine();
-  const servers = () => m().config.surfaces.mcp_servers;
+  const servers = () => m().config.surfaces.mcp_servers.filter(s => !isBuiltInMcp(s));
   const replaced = (s: McpServer) => d.value().some(x => x.name === s.name);
   const on = (s: McpServer) => d.overrides()[s.name] ?? s.enabled;
   const why = (s: McpServer) => off() ?? (!on(s) && s.problem ? s.problem : undefined);
@@ -382,12 +382,18 @@ function ServerList(props: { tab?: string }) {
   const open = (name: string) => ws.go(orchTo(m().id, "tools", { server: name, tab: "tools" }));
   const check = (s: McpServer) => { const r: ConnectResult = ws.demo?.connect.run(s, null, ws.store.clock()) ?? { ok: false, code: "not_supported", message: ws.t("noConnect") }; if (r.ok) ws.run({ type: "record_mcp_tools", machineId: m().id, server: s.name, observation: r.observation }); else open(s.name); };
   const remove = (s: McpServer) => ws.open({ kind: "confirm", title: `Remove ${s.name}?`, danger: true, action: "Remove", note: "It leaves the draft. Save to write that. Running tasks keep their tools.", go() { d.set(d.value().filter(x => x.name !== s.name)); return true; } });
-  const duplicate = (s: McpServer) => ws.open({ kind: "prompt", title: `Duplicate ${s.name}`, label: "New server name", action: "Duplicate", hint: "Use this to give the same server different engines.", go(name) { const copy = { ...structuredClone(s), name, enabled: false, env: [] }; if (mcpProblems(copy, d.value(), true).some(p => p.path === "name")) return false; d.set([...d.value(), copy]); return true; } });
+  const duplicate = (s: McpServer) => ws.open({ kind: "prompt", title: `Duplicate ${s.name}`, label: "New server name", action: "Duplicate", hint: "Use this to give the same server different engines.", go(name) { const copy = { ...structuredClone(s), name, enabled: false, env: [] }; if (mcpProblems(copy, [...d.value(), ...d.builtIns()], true).some(p => p.path === "name")) return false; d.set([...d.value(), copy]); return true; } });
   const add = () => { if (!off()) ws.go(orchTo(m().id, "tools", { server: "new" })); };
   return <Shell section="tools" wide title="MCP servers" lead={d.scope() ? workspaceCopy("mcpProjectLead").replace("{project}", project(d.scope()) ?? "") : "External tools for agents on this machine, and who may use each one. Choose a project to give one project its own servers or switch machine servers on or off there."} bar={<Bar d={d.raw} />}
     head={<button class="btn btn-line btn-sm" aria-disabled={off() ? "true" : undefined} data-why={off()} onClick={add}><I n="plus" s={12} />Add server</button>}>
     <Tabs label="MCP servers" tabs={[{ id: "servers", label: workspaceCopy("mcpTabServers") }, { id: "catalog", label: workspaceCopy("mcpTabCatalog"), off: d.scope() ? workspaceCopy("mcpCatalogMachineOnly") : undefined }]} current={catalog() ? "catalog" : "servers"} route={id => orchTo(m().id, "tools", id === "catalog" ? { tab: "catalog" } : {})} />
     <Show when={!catalog()} fallback={<Catalog taken={taken} dirty={() => d.dirty()} />}>
+    <Show when={d.builtIns().length}>
+      <SetH title="Built-in servers" count={d.builtIns().length} />
+      <div class="surface">
+        <For each={d.builtIns()}>{s => <div class="note-box plain"><I n="lock" s={14} /><span>{s.name} · Built in · Always on for eligible workers</span></div>}</For>
+      </div>
+    </Show>
     <Show when={d.scope()}><InheritedServers d={d} /></Show>
     <SetH title={d.scope() ? workspaceCopy("mcpOwn") : "Servers"} count={d.value().length || undefined}><Hint text={HELP.mcpIntro} label="MCP servers" /></SetH>
     <p class="set-grp-lead">Switching a server on or off is a draft change: it is written when you save.</p>

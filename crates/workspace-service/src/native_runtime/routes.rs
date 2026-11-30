@@ -34,6 +34,10 @@ pub trait NativeRoutes: Send + Sync {
         Ok(false)
     }
     fn route(&self, root: &Path, role: &str) -> CoreResult<SessionRoute>;
+    /// No fallback to the task's more capable route for question translation.
+    fn question_translation_route(&self, _root: &Path) -> CoreResult<crate::native_routes::SelectedRoute> {
+        Err(CoreError::Refused("no_auxiliary_route"))
+    }
     /// The nearest allowed coordinator route for a stored task choice that is no
     /// longer allowed: the same model with its effort moved into the allowed range
     /// when the model is still listed, else the default coordinator.

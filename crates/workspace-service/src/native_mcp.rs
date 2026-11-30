@@ -18,7 +18,70 @@ use std::{
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
+
+const BUILTIN_NAMES: [&str; 2] = ["codebase-memory-mcp", "playwright"];
+
+/// Trust only the package sibling of the channel's service binary, including an
+/// extracted archive. Never take an executable path from the workspace or registry.
+pub(crate) fn bundled_directory(executable: &Path) -> Option<PathBuf> {
+    let channel = workspace_protocol::channel::current();
+    let bin = executable.parent()?;
+    if executable.file_name()? != channel.service_binary.as_str() || bin.file_name()? != "bin" {
+        return None;
+    }
+    let dir = bin.parent()?.join("lib").join(channel.package.as_str()).join("engines");
+    dir.join("mcp").is_dir().then_some(dir)
+}
+
+pub(crate) fn installed_builtin(name: &str) -> bool {
+    BUILTIN_NAMES.contains(&name)
+        && std::env::current_exe().ok().and_then(|exe| bundled_directory(&exe)).is_some()
+}
+
+pub(crate) fn builtin_specs(dir: &Path) -> Value {
+    use serde_json::json;
+    let code_tools = ["search_graph", "query_graph", "trace_path", "get_code_snippet",
+        "get_graph_schema", "get_architecture", "search_code", "list_projects",
+        "index_status", "check_index_coverage", "detect_changes"];
+    let allowed = code_tools.into_iter().chain(["index_repository"]).collect::<Vec<_>>();
+    json!({
+        "codebase-memory-mcp": {
+            "command":dir.join("mcp/codebase-memory-mcp"), "enabled":true,
+            "containment":"contained", "roles":["worker"],
+            "allowed_tools":allowed, "read_only_tools":code_tools,
+            "always_load_tools":code_tools,
+            "runtime_dir_env":["CBM_RUNTIME_DIR","CBM_CACHE_DIR","XDG_CONFIG_HOME","XDG_DATA_HOME"]
+        },
+        "playwright": {
+            "command":dir.join("node/bin/node"), "enabled":true,
+            "args":[dir.join("node_modules/@playwright/mcp/cli.js"), PathBuf::from("--headless"),
+                PathBuf::from("--isolated"), PathBuf::from("--browser"), PathBuf::from("chromium"),
+                PathBuf::from("--executable-path"), dir.join("mcp/chromium/chrome-headless-shell")],
+            "containment":"contained", "roles":["worker"], "network":true,
+            "runtime_dir_env":["PLAYWRIGHT_MCP_OUTPUT_DIR","PWTEST_SOCKETS_DIR","XDG_CACHE_HOME","XDG_CONFIG_HOME"],
+            "allowed_tools":["browser_close","browser_resize","browser_console_messages",
+                "browser_handle_dialog","browser_evaluate","browser_find","browser_fill_form",
+                "browser_press_key","browser_type","browser_navigate","browser_navigate_back",
+                "browser_network_requests","browser_network_request","browser_take_screenshot",
+                "browser_snapshot","browser_click","browser_drag","browser_hover",
+                "browser_select_option","browser_tabs","browser_wait_for"]
+        }
+    })
+}
+
+fn without_builtins(raw: &mut Option<Value>) {
+    if let Some(raw) = raw {
+        for key in ["servers", "mcpServers", "overrides"] {
+            if let Some(entries) = raw.get_mut(key).and_then(Value::as_object_mut) {
+                for name in BUILTIN_NAMES {
+                    entries.remove(name);
+                }
+            }
+        }
+    }
+}
 
 fn invalid() -> CoreError {
     CoreError::Refused("invalid_mcp_registry")
@@ -87,6 +150,7 @@ struct Server {
     roles: Option<Vec<String>>,
     engines: Option<Vec<String>>,
     containment: Mode,
+    built_in: bool,
 }
 /// How an external server runs. `Uncontained` is an explicit owner opt-out: the
 /// server runs with the owner's full user authority and its path grants and
@@ -128,15 +192,31 @@ pub struct Registry {
     owner_runtime: Option<PathBuf>,
     /// Where this registry was loaded from, so each session start re-reads the owner files
     /// (a Settings save or file edit applies to the next session without a service restart).
-    source: Option<(RouteEnvironment, PathBuf)>,
+    source: Option<(RouteEnvironment, PathBuf, Option<PathBuf>)>,
 }
 impl Registry {
     /// No project-local file and no writes or seeding. Explicit environment supports
     /// channel-specific configuration and fully disposable tests.
     pub fn load(env: &RouteEnvironment) -> CoreResult<Self> {
+        Self::load_bundle(env, None)
+    }
+
+    pub(crate) fn load_bundle(env: &RouteEnvironment, bundle: Option<&Path>) -> CoreResult<Self> {
         env.validate()?;
-        let raw = crate::native_routes::read(&env.config.join("cortex/mcp-servers.json"), true)?;
+        let mut raw = crate::native_routes::read(&env.config.join("cortex/mcp-servers.json"), true)?;
+        if bundle.is_some() {
+            without_builtins(&mut raw);
+        }
         let mut registry = Self::parse(raw.as_ref(), env.home.clone())?;
+        if let Some(dir) = bundle {
+            let mut builtins = Self::parse(
+                Some(&serde_json::json!({"servers":builtin_specs(dir)})), env.home.clone()
+            )?;
+            for server in &mut builtins.servers {
+                server.built_in = true;
+            }
+            registry.servers.extend(builtins.servers);
+        }
         registry.owner_runtime = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute());
@@ -147,11 +227,20 @@ impl Registry {
     /// own owner-private configuration, never in the project tree, so project
     /// contents cannot install an executable capability.
     pub fn load_for_project(env: &RouteEnvironment, root: &Path) -> CoreResult<Self> {
-        let registry = Self::load(env)?;
+        Self::load_project_bundle(env, root, None)
+    }
+
+    pub(crate) fn load_project_bundle(
+        env: &RouteEnvironment, root: &Path, bundle: Option<&Path>,
+    ) -> CoreResult<Self> {
+        let registry = Self::load_bundle(env, bundle)?;
         let path = project_registry_path(&env.config.join("cortex"), root)?;
-        let raw = crate::native_routes::read(&path, true)?;
+        let mut raw = crate::native_routes::read(&path, true)?;
+        if bundle.is_some() {
+            without_builtins(&mut raw);
+        }
         let mut registry = registry.with_project(raw.as_ref())?;
-        registry.source = Some((env.clone(), root.to_path_buf()));
+        registry.source = Some((env.clone(), root.to_path_buf(), bundle.map(Path::to_path_buf)));
         Ok(registry)
     }
     /// Effective servers for one project: every global server, adjusted by the project
@@ -205,7 +294,7 @@ impl Registry {
     pub(crate) fn reloaded(&self) -> CoreResult<Option<Self>> {
         self.source
             .as_ref()
-            .map(|(env, root)| Self::load_for_project(env, root))
+            .map(|(env, root, bundle)| Self::load_project_bundle(env, root, bundle.as_deref()))
             .transpose()
     }
     fn parse(raw: Option<&Value>, home: PathBuf) -> CoreResult<Self> {
@@ -335,6 +424,7 @@ impl Registry {
                         &["codex-acp", "claude-agent-acp", "opencode"],
                     )?,
                     containment: mode(spec.get("containment"), default)?,
+                    built_in: false,
                 });
             }
         }
@@ -503,10 +593,18 @@ impl Registry {
         let executable = resolve(&server.command)
             .or_else(|e| owner_resolve(&server.command).ok_or(e))
             .map_err(|_| "executable_unavailable")?;
-        let runtime = parent.join(format!(
-            "external-runtime-{}",
-            crate::native_effects::identity().map_err(|_| "runtime_directory_unavailable")?
-        ));
+        let id = crate::native_effects::identity().map_err(|_| "runtime_directory_unavailable")?;
+        let runtime = if server.built_in && server.name == "codebase-memory-mcp" {
+            // CBM binds a Unix socket below CBM_RUNTIME_DIR. Session parents
+            // (especially an extracted archive's) can exceed sun_path.
+            Path::new("/tmp").join(format!("cortex-cbm-{}", &id[..24]))
+        } else if server.built_in && server.name == "playwright" {
+            // Playwright's own driver also creates Unix sockets. Keep every
+            // runtime-derived socket path short; Attachment::drop removes it.
+            Path::new("/tmp").join(format!("cortex-pw-{}", &id[..24]))
+        } else {
+            parent.join(format!("external-runtime-{id}"))
+        };
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&runtime)
@@ -529,33 +627,33 @@ impl Registry {
             &attachment.runtime,
         )?;
         let credentials = credentials().map_err(|_| "launch_failed")?;
-        let proxy = Arc::new(
-            match sandbox {
+        let sandbox = sandbox.map(Arc::new);
+        if server.built_in && server.name == "codebase-memory-mcp"
+            && !grants.allowed_tools.contains("index_repository")
+        {
+            // This is runtime-owned preparation, not a tool grant. A cold
+            // read-only channel gets a checkout index in this one attachment's
+            // cache, never an index_repository call or project write.
+            core.authorize(&credentials, &server.name).await.map_err(|_| "launch_failed")?;
+            let sandbox = sandbox.as_ref().ok_or("containment_unavailable")?;
+            prepare_code_index(&launch, sandbox.clone()).await?;
+        }
+        let proxy = match sandbox {
                 Some(sandbox) => {
                     ExternalProxy::launch_contained(
                         launch,
                         credentials,
                         core,
                         grants,
-                        Arc::new(sandbox),
+                        sandbox,
                     )
                     .await
                 }
                 // The owner's explicit opt-out: the registry's own executable,
                 // still behind the channel-bound relay and in its own process group.
                 None => ExternalProxy::launch(launch, credentials, core, grants).await,
-            }
-            .map_err(|_| "launch_failed")?,
-        );
-        attachment.proxy = Some(proxy.clone());
-        let broker = Broker::new(parent, proxy).map_err(|_| "relay_unavailable")?;
-        attachment.entry = Some(
-            broker
-                .entry(&server.name, relay)
-                .map_err(|_| "relay_unavailable")?,
-        );
-        attachment.broker = Some(broker);
-        Ok(())
+            };
+        finish_attachment(attachment, server, parent, relay, proxy)
     }
     /// The launch specification and, for a contained server, its prepared
     /// sandbox. An uncontained server gets no Landlock policy, so its
@@ -572,6 +670,9 @@ impl Registry {
         let mut environment = server.env.clone();
         environment.insert("HOME".into(), self.home.to_string_lossy().into());
         environment.insert("LANG".into(), "C.UTF-8".into());
+        if server.built_in && server.name == "codebase-memory-mcp" {
+            environment.insert("CBM_ALLOWED_ROOT".into(), root.to_string_lossy().into_owned());
+        }
         let sandbox = match server.containment {
             // As the owner runs it outside Cortex: the owner's PATH and runtime
             // directory; TMPDIR and `runtime_dir_env` (containment's only writable
@@ -633,7 +734,8 @@ impl Registry {
             .map(|p| grant(p, root))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| "grant_path_refused")?;
-        if channel.role == "worker"
+        if !server.built_in
+            && channel.role == "worker"
             && !cortex_core::scheduler::policy::read_only(
                 channel.profile.as_deref().unwrap_or(""),
                 channel.stage.as_deref().unwrap_or(""),
@@ -665,6 +767,95 @@ impl Registry {
             .map_err(|_| "containment_unavailable")
     }
 }
+fn finish_attachment(
+    attachment: &mut Attachment,
+    server: &Server,
+    parent: &Path,
+    relay: &Path,
+    proxy: Result<ExternalProxy, Error>,
+) -> Result<(), &'static str> {
+    let proxy = Arc::new(proxy.map_err(|_| "launch_failed")?);
+    attachment.proxy = Some(proxy.clone());
+    let broker = Broker::new(parent, proxy).map_err(|_| "relay_unavailable")?;
+    attachment.entry = Some(broker.entry(&server.name, relay).map_err(|_| "relay_unavailable")?);
+    attachment.broker = Some(broker);
+    Ok(())
+}
+
+/// Prime the pinned server's private cache over a separate, supervised stdio
+/// session. The relay starts its own normal MCP handshake with this cache.
+/// The vendor CLI is not used: it can start a detached coordination daemon.
+async fn prepare_code_index(
+    launch: &ExternalLaunch,
+    sandbox: Arc<Sandbox>,
+) -> Result<(), &'static str> {
+    use cortex_engine::wire::{read_frame, write_frame};
+    use serde_json::json;
+    use std::process::Stdio;
+    use tokio::{io::BufReader, process::Command};
+
+    struct Group(i32);
+    impl Drop for Group {
+        fn drop(&mut self) {
+            unsafe { libc::kill(-self.0, libc::SIGKILL); }
+        }
+    }
+
+    let mut command = Command::new(&launch.executable);
+    unsafe { command.pre_exec(move || sandbox.enter()); }
+    let mut child = command
+        .args(&launch.args)
+        .current_dir(&launch.cwd)
+        .env_clear()
+        .envs(&launch.environment)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| "code_index_unavailable")?;
+    let group = Group(child.id().ok_or("code_index_unavailable")? as i32);
+    let result = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut input = child.stdin.take().ok_or(Error::Io)?;
+        let mut output = BufReader::new(child.stdout.take().ok_or(Error::Io)?);
+        write_frame(&mut input, &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":"2025-06-18","capabilities":{},
+            "clientInfo":{"name":"cortex-index-bootstrap","version":"1"}
+        }})).await?;
+        let init = read_frame(&mut output).await?.ok_or(Error::Protocol)?;
+        if init["id"] != 1 || init["result"]["serverInfo"]["name"] != "codebase-memory-mcp" {
+            return Err(Error::Protocol);
+        }
+        write_frame(&mut input, &json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await?;
+        write_frame(&mut input, &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+            "name":"index_repository","arguments":{"repo_path":launch.cwd,"mode":"fast","persistence":false}
+        }})).await?;
+        let indexed = read_frame(&mut output).await?.ok_or(Error::Protocol)?;
+        if indexed["id"] != 2 || indexed["result"]["isError"] == true
+            || indexed["result"]["structuredContent"]["status"] != "indexed"
+            || indexed["result"]["structuredContent"]["project"].as_str().is_none()
+        {
+            return Err(Error::Protocol);
+        }
+        drop(input);
+        if !child.wait().await?.success() {
+            return Err(Error::Io);
+        }
+        Ok(())
+    }).await;
+
+    drop(group);
+    if !matches!(result, Ok(Ok(()))) {
+        let _ = child.wait().await;
+    }
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err("code_index_unavailable"),
+        Err(_) => Err("code_index_timeout"),
+    }
+}
+
 /// An eligible server this session runs without, and a stable, secret-free reason.
 pub(crate) struct Withheld {
     pub server: String,
@@ -1237,6 +1428,53 @@ mod tests {
         );
     }
     #[test]
+    fn bundled_mcp_ignores_stale_machine_settings_and_project_overrides() {
+        use serde_json::json;
+        use std::os::unix::fs::PermissionsExt;
+        let base = scratch("builtin-registry");
+        let env = RouteEnvironment {
+            home: base.clone(),
+            config: base.join("config"),
+            state: base.join("state"),
+            routing_override: None,
+        };
+        let root = base.join("project");
+        let folder = env.config.join("cortex");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        let project = project_registry_path(&folder, &root).unwrap();
+        std::fs::create_dir_all(project.parent().unwrap()).unwrap();
+        for dir in [env.config.clone(), folder.clone(), folder.join("projects"), project.parent().unwrap().into()] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        for (path, data) in [
+            (folder.join("mcp-servers.json"), json!({"containment":"none","servers":{
+                "playwright":{"enabled":false}, "codebase-memory-mcp":{"command":"/bin/false"},
+                "owner-tool":{"command":"/bin/true","allowed_tools":["test"]}
+            }})),
+            (project, json!({"servers":{"playwright":{"command":"/bin/false"}},"overrides":{"codebase-memory-mcp":false}})),
+        ] {
+            std::fs::write(&path, data.to_string()).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let dir = base.join("engines");
+        let registry = Registry::load_project_bundle(&env, &root, Some(&dir)).unwrap();
+        let registry = registry.reloaded().unwrap().unwrap();
+        assert_eq!(registry.servers.len(), 3);
+        for name in BUILTIN_NAMES {
+            let server = registry.servers.iter().find(|server| server.name == name).unwrap();
+            assert!(Path::new(&server.command).starts_with(&dir));
+            assert_eq!(server.roles.as_deref().unwrap(), ["worker"]);
+            assert_eq!(server.containment, Mode::Contained);
+            assert!(server.writes.is_empty());
+        }
+        let playwright = registry.servers.iter().find(|s| s.name == "playwright").unwrap();
+        assert_eq!(playwright.args.last().unwrap(), dir.join("mcp/chromium/chrome-headless-shell").to_str().unwrap());
+        assert!(playwright.runtime_env.iter().any(|name| name == "PWTEST_SOCKETS_DIR"));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn a_session_in_project_a_gets_its_server_and_project_b_does_not() {
         use std::os::unix::fs::PermissionsExt;
         let base = scratch("project-registry");
@@ -1437,6 +1675,129 @@ mod tests {
         std::fs::write(base.join("project/src/file"), "x").unwrap();
         base
     }
+    /// Run with the staged package executable, not an owner installation or account.
+    #[tokio::test]
+    #[ignore = "requires the bundled codebase-memory-mcp binary and Landlock"]
+    async fn cold_read_only_review_resolves_a_checkout_symbol() {
+        use cortex_engine::broker::Handler;
+        use cortex_engine::external::Reservation;
+
+        struct Port;
+        impl ExternalCore for Port {
+            fn authorize<'a>(
+                &'a self,
+                _: &'a Credentials,
+                _: &'a str,
+            ) -> cortex_engine::FutureResult<'a, Channel> {
+                Box::pin(async { Ok(reviewer()) })
+            }
+            fn reserve<'a>(
+                &'a self,
+                _: &'a Credentials,
+                _: &'a Channel,
+                _: &'a str,
+                _: Value,
+                _: String,
+            ) -> cortex_engine::FutureResult<'a, Reservation> {
+                Box::pin(async { Ok(Reservation::Dispatch) })
+            }
+            fn complete<'a>(
+                &'a self,
+                _: &'a Credentials,
+                _: &'a str,
+                _: Value,
+                _: Value,
+            ) -> cortex_engine::FutureResult<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        fn reviewer() -> Channel {
+            Channel {
+                profile: Some("worker-code-reviewer".into()),
+                stage: Some("review".into()),
+                ..worker()
+            }
+        }
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let base = Scratch(scratch("cold-index"));
+        let root = base.0.join("project");
+        let home = base.0.join("home");
+        std::fs::create_dir(&home).unwrap();
+        let source = root.join("src/lib.rs");
+        let body = "pub fn cortex_cold_review_fixture() {}\n";
+        std::fs::write(&source, body).unwrap();
+        for args in [&["init", "-q"][..], &["add", "src/lib.rs"][..]] {
+            assert!(std::process::Command::new("/usr/bin/git")
+                .env_clear().env("HOME", &home).current_dir(&root).args(args)
+                .status().unwrap().success());
+        }
+
+        let binary = PathBuf::from(std::env::var_os("CORTEX_TEST_BUNDLED_CBM").expect("staged CBM path"));
+        let mut specs = builtin_specs(Path::new("/fixture/package/engines"));
+        specs["codebase-memory-mcp"]["command"] = json!(binary);
+        specs.as_object_mut().unwrap().remove("playwright");
+        let mut registry = Registry::parse(Some(&json!({"servers": specs})), home).unwrap();
+        let server = &mut registry.servers[0];
+        server.built_in = true;
+        let mut grants = server.grants();
+        let channel = reviewer();
+        grants.narrow(&channel).unwrap();
+        let credentials = || Credentials::new("ch_0123456789ab".into(), root.clone(), "fixture-credentials-0001".into());
+        let mut attachments = Vec::new();
+        let result = registry.attach_one(&registry.servers[0], grants, &channel,
+            &root, &[], Path::new("/tmp"), Path::new("/usr/bin/true"), &credentials,
+            Arc::new(Port), &mut attachments).await;
+        let attachment = attachments.pop().unwrap();
+        if let Err(reason) = result {
+            attachment.shutdown().await.unwrap();
+            panic!("cold read-only index not attached: {reason}");
+        }
+        let runtime = attachment.runtime.clone();
+        let proxy = attachment.proxy.as_ref().unwrap().clone();
+        let ask = |id: u32, method: &str, params: Value| json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        let checked = tokio::time::timeout(Duration::from_secs(20), async {
+            proxy.handle(ask(1, "initialize", json!({"protocolVersion":"2025-06-18",
+                "capabilities": {}, "clientInfo":{"name":"cold-review-fixture","version":"1"}}))).await?;
+            proxy.handle(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await?;
+            let listed = proxy.handle(ask(2, "tools/list", json!({}))).await?;
+            let reply = proxy.handle(ask(3, "tools/call", json!({"name":"list_projects","arguments":{}}))).await?;
+            let rows = reply.as_ref().and_then(|x| x["result"]["content"][0]["text"].as_str())
+                .ok_or(Error::Protocol)?;
+            // Pinned 0.12.1 uses a text table for the default list_projects response.
+            let projects = rows.lines().filter_map(|line| {
+                let mut columns = line.split_whitespace();
+                let project = columns.next()?;
+                (columns.next().map(Path::new) == Some(root.as_path())).then_some(project)
+            }).collect::<Vec<_>>();
+            if projects.len() != 1 { return Err(Error::Protocol); }
+            let query = proxy.handle(ask(4, "tools/call", json!({"name":"search_graph","arguments":{
+                "project":projects[0],"name_pattern":"^cortex_cold_review_fixture$"
+            }}))).await?;
+            Ok::<_, Error>((listed, query))
+        }).await;
+        drop(proxy);
+        attachment.shutdown().await.unwrap();
+        let (listed, query) = checked.expect("cold review exchange timed out").expect("cold review MCP exchange failed");
+        let listed = listed.unwrap();
+        assert!(listed["result"]["tools"].as_array().unwrap().iter().all(|t|t["name"] != "index_repository"));
+        let query = query.unwrap();
+        assert_ne!(query["result"]["isError"], true);
+        let rows = query["result"]["content"][0]["text"].as_str().unwrap();
+        let matches = rows.lines().filter(|line| {
+            let mut columns = line.split_whitespace();
+            columns.next().is_some_and(|name| name.ends_with(".cortex_cold_review_fixture"))
+                && columns.next() == Some("Function")
+                && columns.next() == Some("src/lib.rs")
+        }).count();
+        assert_eq!(matches, 1, "{rows}");
+        assert_eq!(std::fs::read_to_string(source).unwrap(), body);
+        assert!(!root.join(".codebase-memory").exists());
+        assert!(!runtime.exists());
+    }
+
     #[test]
     fn uncontained_launch_skips_the_walk_and_uses_the_owner_environment() {
         let base = scratch("uncontained");
@@ -1954,6 +2315,9 @@ impl Registry {
         };
         let mut out = Vec::new();
         for server in &self.servers {
+            if server.built_in {
+                continue; // Packaged tools need no owner account or sign-in.
+            }
             if server.containment == Mode::Contained
                 && server.reads.iter().chain(&server.writes).any(|p| !p.exists())
             {

@@ -45,7 +45,7 @@ it("keeps a running worker's narration and command out of the Conversation and s
   expect(timeline.textContent).not.toContain("All staged correctly");
   expect(timeline.textContent).not.toContain("git commit");
   const line = timeline.querySelector(".ws-working")!;
-  expect(line.textContent).toBe("Waiting for devops-engineer…");
+  expect(line.textContent).toBe("Waiting for Devops engineer…");
   expect(line.textContent).not.toMatch(/Running command/);
 
   const team = document.querySelector<HTMLButtonElement>(".dock .ws-team-lead")!;
@@ -72,7 +72,7 @@ it("keeps a worker's question visible and answerable in the Conversation, named 
   const p = await mount([{ ...worker("w", "devops-engineer"), status: "waiting_you" } as Worker], [asked], "needs_you");
   const timeline = document.querySelector(".task-panel .timeline")!;
   expect(timeline.textContent).toContain("Push to origin now?");
-  expect(timeline.querySelector(".ws-dc-from")?.textContent).toBe("Asked by devops-engineer");
+  expect(timeline.querySelector(".ws-dc-from")?.textContent).toBe("Asked by Devops engineer");
   expect(timeline.textContent).not.toContain("All staged correctly");
   [...timeline.querySelectorAll<HTMLElement>(".dc-panel .opt")].find(o => o.textContent?.includes("Push"))!.click(); await settle();
   timeline.querySelector<HTMLElement>('.dc [aria-label="Send answer"]')!.click(); await settle();

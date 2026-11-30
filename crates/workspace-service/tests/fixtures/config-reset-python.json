@@ -26,7 +26,7 @@
           "changed": true,
           "files": {
             "defaults": {
-              "revision": "sha256:d13988754e5e7ae92b6af8ecb8983ca4519e364a3e181c71c272edf90acfb214",
+              "revision": "sha256:7bd8a89404499fe2110987b1ecdbccc7e23f4ed2beb21ca378ec7c4ddd113bd2",
               "status": "existing"
             },
             "mcp_servers": {
@@ -42,7 +42,7 @@
               "status": "absent"
             }
           },
-          "revision": "sha256:cc07c1444cc3f5da06e650013da0855534e0611f271ce483896b6659f045e0ae",
+          "revision": "sha256:43bf872efaaebd66b2efb4795f42a2597c6cb480e769eb9c6a4996b9983d81bc",
           "surface": "default_preset"
         }
       },
@@ -56,7 +56,7 @@
           "mode": 384
         },
         "defaults.json": {
-          "content": "{\n  \"defaults\": {\n    \"coordinator\": {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"parameters\": {\n        \"thought_level\": \"medium\"\n      }\n    },\n    \"language\": \"ru\"\n  }\n}\n",
+          "content": "{\n  \"defaults\": {\n    \"coordinator\": {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"parameters\": {\n        \"thought_level\": \"medium\"\n      }\n    },\n    \"language\": null\n  }\n}\n",
           "mode": 384
         },
         "routing.json": {
@@ -83,7 +83,7 @@
           "changed": true,
           "files": {
             "defaults": {
-              "revision": "sha256:d13988754e5e7ae92b6af8ecb8983ca4519e364a3e181c71c272edf90acfb214",
+              "revision": "sha256:7bd8a89404499fe2110987b1ecdbccc7e23f4ed2beb21ca378ec7c4ddd113bd2",
               "status": "existing"
             },
             "mcp_servers": {
@@ -99,7 +99,7 @@
               "status": "absent"
             }
           },
-          "revision": "sha256:cc07c1444cc3f5da06e650013da0855534e0611f271ce483896b6659f045e0ae",
+          "revision": "sha256:43bf872efaaebd66b2efb4795f42a2597c6cb480e769eb9c6a4996b9983d81bc",
           "surface": "default_preset"
         }
       },
@@ -113,7 +113,7 @@
           "mode": 384
         },
         "defaults.json": {
-          "content": "{\n  \"defaults\": {\n    \"coordinator\": {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"parameters\": {\n        \"thought_level\": \"medium\"\n      }\n    },\n    \"language\": \"ru\"\n  }\n}\n",
+          "content": "{\n  \"defaults\": {\n    \"coordinator\": {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"parameters\": {\n        \"thought_level\": \"medium\"\n      }\n    },\n    \"language\": null\n  }\n}\n",
           "mode": 384
         },
         "routing.json": {
@@ -144,7 +144,7 @@
           "changed": true,
           "files": {
             "defaults": {
-              "revision": "sha256:d13988754e5e7ae92b6af8ecb8983ca4519e364a3e181c71c272edf90acfb214",
+              "revision": "sha256:7bd8a89404499fe2110987b1ecdbccc7e23f4ed2beb21ca378ec7c4ddd113bd2",
               "status": "existing"
             },
             "mcp_servers": {
@@ -160,7 +160,7 @@
               "status": "absent"
             }
           },
-          "revision": "sha256:cc07c1444cc3f5da06e650013da0855534e0611f271ce483896b6659f045e0ae",
+          "revision": "sha256:43bf872efaaebd66b2efb4795f42a2597c6cb480e769eb9c6a4996b9983d81bc",
           "surface": "default_preset"
         }
       },
@@ -174,7 +174,7 @@
           "mode": 384
         },
         "defaults.json": {
-          "content": "{\n  \"defaults\": {\n    \"coordinator\": {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"parameters\": {\n        \"thought_level\": \"medium\"\n      }\n    },\n    \"language\": \"ru\"\n  }\n}\n",
+          "content": "{\n  \"defaults\": {\n    \"coordinator\": {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"parameters\": {\n        \"thought_level\": \"medium\"\n      }\n    },\n    \"language\": null\n  }\n}\n",
           "mode": 384
         },
         "defaults.json.cortex-backup-1800000000123456789": {
@@ -207,7 +207,7 @@
           "changed": true,
           "files": {
             "defaults": {
-              "revision": "sha256:d13988754e5e7ae92b6af8ecb8983ca4519e364a3e181c71c272edf90acfb214",
+              "revision": "sha256:7bd8a89404499fe2110987b1ecdbccc7e23f4ed2beb21ca378ec7c4ddd113bd2",
               "status": "existing"
             },
             "mcp_servers": {
@@ -223,7 +223,7 @@
               "status": "absent"
             }
           },
-          "revision": "sha256:cc07c1444cc3f5da06e650013da0855534e0611f271ce483896b6659f045e0ae",
+          "revision": "sha256:43bf872efaaebd66b2efb4795f42a2597c6cb480e769eb9c6a4996b9983d81bc",
           "surface": "default_preset"
         }
       },
@@ -237,7 +237,7 @@
           "mode": 384
         },
         "defaults.json": {
-          "content": "{\n  \"defaults\": {\n    \"coordinator\": {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"parameters\": {\n        \"thought_level\": \"medium\"\n      }\n    },\n    \"language\": \"ru\"\n  }\n}\n",
+          "content": "{\n  \"defaults\": {\n    \"coordinator\": {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"parameters\": {\n        \"thought_level\": \"medium\"\n      }\n    },\n    \"language\": null\n  }\n}\n",
           "mode": 384
         },
         "defaults.json.cortex-backup-1800000000123456789": {
@@ -258,7 +258,7 @@
       "name": "no-change-still-backs-up",
       "initial": {
         "routing.json": "{\n  \"model_policy_version\": 2,\n  \"deny\": [\n    \"opencode/*\"\n  ],\n  \"enabled\": {\n    \"claude-agent-acp\": [\n      \"opus\",\n      \"haiku\",\n      \"sonnet\"\n    ],\n    \"codex-acp\": [\n      \"gpt-6.2-sol\",\n      \"gpt-6.2-astra\",\n      \"gpt-6-luna\",\n      \"gpt-6.1-terra\"\n    ],\n    \"opencode\": []\n  },\n  \"providers\": [\n    \"claude-agent-acp\",\n    \"codex-acp\"\n  ],\n  \"models\": {\n    \"claude-agent-acp\": {\n      \"auto\": [\n        \"opus\",\n        \"fable\",\n        \"claude-sonnet-5\",\n        \"haiku\",\n        \"sonnet\"\n      ],\n      \"tiers\": {\n        \"claude-sonnet-5\": [\n          \"standard\",\n          \"light\"\n        ],\n        \"fable\": \"flagship\",\n        \"haiku\": \"light\",\n        \"opus\": [\n          \"flagship\",\n          \"deep\"\n        ],\n        \"sonnet\": [\n          \"deep\",\n          \"standard\"\n        ]\n      },\n      \"policy\": {\n        \"claude-sonnet-5\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"preferred_for\": [\n            \"implementation_frontend\",\n            \"investigation\",\n            \"review\",\n            \"analysis\",\n            \"operations\",\n            \"writing\",\n            \"debugging\",\n            \"testing\",\n            \"design\",\n            \"planning\",\n            \"implementation_backend\"\n          ]\n        },\n        \"fable\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"high\",\n          \"preferred_for\": [\n            \"design\"\n          ],\n          \"request_names\": [\n            \"fable\",\n            \"фейбл\",\n            \"фэйбл\"\n          ]\n        },\n        \"haiku\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"effort_ladder\": [\n            \"high\",\n            \"xhigh\",\n            \"max\"\n          ],\n          \"preferred_for\": [\n            \"investigation\"\n          ],\n          \"tier_efforts\": {\n            \"light\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            }\n          }\n        },\n        \"opus\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"preferred_for\": [\n            \"design\",\n            \"planning\",\n            \"implementation_frontend_design\",\n            \"review\",\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"consultation\"\n          ],\n          \"request_names\": [\n            \"opus\",\n            \"опус\"\n          ],\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"xhigh\",\n              \"min\": \"medium\"\n            },\n            \"flagship\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            }\n          }\n        },\n        \"sonnet\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"min\": \"high\",\n              \"max\": \"xhigh\"\n            },\n            \"standard\": {\n              \"min\": \"medium\",\n              \"max\": \"xhigh\"\n            }\n          },\n          \"preferred_for\": [\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"operations\",\n            \"debugging\",\n            \"planning\",\n            \"analysis\",\n            \"review\",\n            \"testing\",\n            \"writing\",\n            \"implementation_frontend_design\"\n          ]\n        }\n      }\n    },\n    \"codex-acp\": {\n      \"auto\": [\n        \"gpt-6.2-sol\",\n        \"gpt-6.2-astra\",\n        \"gpt-6-luna\",\n        \"gpt-6.1-terra\"\n      ],\n      \"tiers\": {\n        \"gpt-6-luna\": \"light\",\n        \"gpt-6.1-terra\": \"light\",\n        \"gpt-6.2-astra\": [\n          \"flagship\",\n          \"deep\"\n        ],\n        \"gpt-6.2-sol\": [\n          \"deep\",\n          \"standard\"\n        ]\n      },\n      \"policy\": {\n        \"gpt-6-luna\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"effort_ladder\": [\n            \"high\",\n            \"xhigh\",\n            \"max\"\n          ],\n          \"preferred_for\": [\n            \"investigation\"\n          ],\n          \"tier_efforts\": {\n            \"light\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            }\n          }\n        },\n        \"gpt-6.1-terra\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"high\",\n          \"preferred_for\": [\n            \"testing\",\n            \"debugging\",\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"operations\",\n            \"review\",\n            \"design\",\n            \"planning\",\n            \"analysis\"\n          ],\n          \"tier_efforts\": {\n            \"light\": {\n              \"max\": \"xhigh\",\n              \"min\": \"medium\"\n            }\n          }\n        },\n        \"gpt-6.2-astra\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"high\",\n          \"preferred_for\": [\n            \"design\",\n            \"planning\",\n            \"review\",\n            \"implementation_frontend_design\",\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"consultation\"\n          ],\n          \"request_names\": [\n            \"astra\",\n            \"астр\"\n          ],\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"xhigh\",\n              \"min\": \"medium\"\n            },\n            \"flagship\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            }\n          }\n        },\n        \"gpt-6.2-sol\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"min\": \"high\",\n              \"max\": \"xhigh\"\n            },\n            \"standard\": {\n              \"min\": \"medium\",\n              \"max\": \"xhigh\"\n            }\n          },\n          \"preferred_for\": [\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"planning\",\n            \"review\",\n            \"operations\",\n            \"analysis\",\n            \"writing\",\n            \"debugging\",\n            \"testing\",\n            \"implementation_frontend_design\"\n          ]\n        }\n      }\n    }\n  },\n  \"quota_windows\": {\n    \"claude-agent-acp\": [\n      {\n        \"models\": [\n          \"opus\"\n        ],\n        \"window\": \"seven_day_opus\"\n      },\n      {\n        \"models\": [\n          \"sonnet\",\n          \"claude-sonnet-5\"\n        ],\n        \"window\": \"seven_day_sonnet\"\n      },\n      {\n        \"models\": [\n          \"fable\"\n        ],\n        \"window\": \"seven_day_fable\"\n      },\n      {\n        \"models\": [\n          \"haiku\"\n        ],\n        \"window\": \"seven_day_haiku\"\n      }\n    ]\n  },\n  \"coordinator_models\": [\n    {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"tiers\": {\n        \"flagship\": {\n          \"min\": \"high\",\n          \"max\": \"xhigh\"\n        },\n        \"deep\": {\n          \"min\": \"medium\",\n          \"max\": \"high\"\n        },\n        \"standard\": {\n          \"min\": \"medium\",\n          \"max\": \"medium\"\n        },\n        \"light\": {\n          \"min\": \"low\",\n          \"max\": \"low\"\n        }\n      }\n    },\n    {\n      \"engine\": \"codex-acp\",\n      \"model\": \"gpt-6.2-astra\",\n      \"tiers\": {\n        \"flagship\": {\n          \"min\": \"high\",\n          \"max\": \"xhigh\"\n        },\n        \"deep\": {\n          \"min\": \"medium\",\n          \"max\": \"high\"\n        },\n        \"standard\": {\n          \"min\": \"medium\",\n          \"max\": \"medium\"\n        },\n        \"light\": {\n          \"min\": \"low\",\n          \"max\": \"low\"\n        }\n      }\n    }\n  ]\n}\n",
-        "defaults.json": "{\n  \"defaults\": {\n    \"coordinator\": {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"parameters\": {\n        \"thought_level\": \"medium\"\n      }\n    },\n    \"language\": \"ru\"\n  }\n}\n"
+        "defaults.json": "{\n  \"defaults\": {\n    \"coordinator\": {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"parameters\": {\n        \"thought_level\": \"medium\"\n      }\n    },\n    \"language\": null\n  }\n}\n"
       },
       "params": {
         "action": "reset_default_preset",
@@ -274,7 +274,7 @@
           "changed": false,
           "files": {
             "defaults": {
-              "revision": "sha256:d13988754e5e7ae92b6af8ecb8983ca4519e364a3e181c71c272edf90acfb214",
+              "revision": "sha256:7bd8a89404499fe2110987b1ecdbccc7e23f4ed2beb21ca378ec7c4ddd113bd2",
               "status": "existing"
             },
             "mcp_servers": {
@@ -290,7 +290,7 @@
               "status": "absent"
             }
           },
-          "revision": "sha256:cc07c1444cc3f5da06e650013da0855534e0611f271ce483896b6659f045e0ae",
+          "revision": "sha256:43bf872efaaebd66b2efb4795f42a2597c6cb480e769eb9c6a4996b9983d81bc",
           "surface": "default_preset"
         }
       },
@@ -304,11 +304,11 @@
           "mode": 384
         },
         "defaults.json": {
-          "content": "{\n  \"defaults\": {\n    \"coordinator\": {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"parameters\": {\n        \"thought_level\": \"medium\"\n      }\n    },\n    \"language\": \"ru\"\n  }\n}\n",
+          "content": "{\n  \"defaults\": {\n    \"coordinator\": {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"parameters\": {\n        \"thought_level\": \"medium\"\n      }\n    },\n    \"language\": null\n  }\n}\n",
           "mode": 384
         },
         "defaults.json.cortex-backup-1800000000123456789": {
-          "content": "{\n  \"defaults\": {\n    \"coordinator\": {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"parameters\": {\n        \"thought_level\": \"medium\"\n      }\n    },\n    \"language\": \"ru\"\n  }\n}\n",
+          "content": "{\n  \"defaults\": {\n    \"coordinator\": {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"parameters\": {\n        \"thought_level\": \"medium\"\n      }\n    },\n    \"language\": null\n  }\n}\n",
           "mode": 384
         },
         "routing.json": {
@@ -339,7 +339,7 @@
           "changed": true,
           "files": {
             "defaults": {
-              "revision": "sha256:d13988754e5e7ae92b6af8ecb8983ca4519e364a3e181c71c272edf90acfb214",
+              "revision": "sha256:7bd8a89404499fe2110987b1ecdbccc7e23f4ed2beb21ca378ec7c4ddd113bd2",
               "status": "existing"
             },
             "mcp_servers": {
@@ -355,7 +355,7 @@
               "status": "existing"
             }
           },
-          "revision": "sha256:cc07c1444cc3f5da06e650013da0855534e0611f271ce483896b6659f045e0ae",
+          "revision": "sha256:43bf872efaaebd66b2efb4795f42a2597c6cb480e769eb9c6a4996b9983d81bc",
           "surface": "default_preset"
         }
       },
@@ -373,7 +373,7 @@
           "mode": 384
         },
         "defaults.json": {
-          "content": "{\n  \"defaults\": {\n    \"coordinator\": {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"parameters\": {\n        \"thought_level\": \"medium\"\n      }\n    },\n    \"language\": \"ru\"\n  }\n}\n",
+          "content": "{\n  \"defaults\": {\n    \"coordinator\": {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"parameters\": {\n        \"thought_level\": \"medium\"\n      }\n    },\n    \"language\": null\n  }\n}\n",
           "mode": 384
         },
         "mcp-servers.json": {
@@ -405,7 +405,7 @@
           "changed": true,
           "files": {
             "defaults": {
-              "revision": "sha256:d13988754e5e7ae92b6af8ecb8983ca4519e364a3e181c71c272edf90acfb214",
+              "revision": "sha256:7bd8a89404499fe2110987b1ecdbccc7e23f4ed2beb21ca378ec7c4ddd113bd2",
               "status": "existing"
             },
             "mcp_servers": {
@@ -421,7 +421,7 @@
               "status": "absent"
             }
           },
-          "revision": "sha256:cc07c1444cc3f5da06e650013da0855534e0611f271ce483896b6659f045e0ae",
+          "revision": "sha256:43bf872efaaebd66b2efb4795f42a2597c6cb480e769eb9c6a4996b9983d81bc",
           "surface": "default_preset"
         }
       },
@@ -435,7 +435,7 @@
           "mode": 384
         },
         "defaults.json": {
-          "content": "{\n  \"defaults\": {\n    \"coordinator\": {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"parameters\": {\n        \"thought_level\": \"medium\"\n      }\n    },\n    \"language\": \"ru\"\n  }\n}\n",
+          "content": "{\n  \"defaults\": {\n    \"coordinator\": {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"parameters\": {\n        \"thought_level\": \"medium\"\n      }\n    },\n    \"language\": null\n  }\n}\n",
           "mode": 384
         },
         "routing.json": {
@@ -460,7 +460,7 @@
           "changed": true,
           "files": {
             "defaults": {
-              "revision": "sha256:d13988754e5e7ae92b6af8ecb8983ca4519e364a3e181c71c272edf90acfb214",
+              "revision": "sha256:7bd8a89404499fe2110987b1ecdbccc7e23f4ed2beb21ca378ec7c4ddd113bd2",
               "status": "existing"
             },
             "mcp_servers": {
@@ -476,7 +476,7 @@
               "status": "absent"
             }
           },
-          "revision": "sha256:cc07c1444cc3f5da06e650013da0855534e0611f271ce483896b6659f045e0ae",
+          "revision": "sha256:43bf872efaaebd66b2efb4795f42a2597c6cb480e769eb9c6a4996b9983d81bc",
           "surface": "default_preset"
         }
       },
@@ -490,7 +490,7 @@
           "mode": 384
         },
         "defaults.json": {
-          "content": "{\n  \"defaults\": {\n    \"coordinator\": {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"parameters\": {\n        \"thought_level\": \"medium\"\n      }\n    },\n    \"language\": \"ru\"\n  }\n}\n",
+          "content": "{\n  \"defaults\": {\n    \"coordinator\": {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"parameters\": {\n        \"thought_level\": \"medium\"\n      }\n    },\n    \"language\": null\n  }\n}\n",
           "mode": 384
         },
         "routing.json": {

@@ -67,14 +67,51 @@ fn apply_the_recorded_oracle_complete_replies_files_and_modes() {
             )
             .unwrap()
         };
-        assert_eq!(actual, expand(&case["reply"]), "{}", case["name"]);
+        // Keep the historical corpus intact. Overlay only the two intentional
+        // contract changes: Automatic for newly written defaults, and a private
+        // baseline for a freshly created pair. Still compare every byte and mode.
+        use preset::oracle_delta as delta;
+        let mut expected_reply = expand(&case["reply"]);
+        let mut expected_files = expand(&case["files"]);
+        let had_defaults = case["initial"]["defaults.json"].is_string();
+        let had_routing = case["initial"]["routing.json"].is_string();
+        let old_defaults_revision = expected_reply["result"]["files"]["defaults"]["revision"].clone();
+        if !had_defaults {
+            delta::defaults_changed(&mut expected_reply, &mut expected_files);
+        }
+        let result = &mut expected_reply["result"];
+        if result["settings"]["routing_profiles"]["status"] == "created" {
+            if had_defaults {
+                // The existing Russian default is now a customization. Do not
+                // seed an applied default profile from it.
+                expected_files.as_object_mut().unwrap().remove("routing-profiles.json");
+                result["files"]["routing_profiles"] = json!({"revision":"absent","status":"absent"});
+                result["settings"]["routing_profiles"]["status"] = json!("custom_settings");
+                result["settings"]["routing_profiles"]["changed"] = json!(false);
+                result["changed"] = json!(result["settings"].as_object().unwrap().values()
+                    .any(|file| file["changed"] == true));
+            } else {
+                // The profile capture omits the Automatic language preference.
+                let old = expected_files["routing-profiles.json"]["content"].as_str().unwrap();
+                let language = ",\n            \"language\": \"ru\"";
+                assert_eq!(old.matches(language).count(), 1);
+                let profile = old.replace(language, "")
+                    .replace(old_defaults_revision.as_str().unwrap(), result["files"]["defaults"]["revision"].as_str().unwrap());
+                result["files"]["routing_profiles"]["revision"] = json!(delta::token(&profile));
+                expected_files["routing-profiles.json"]["content"] = json!(profile);
+            }
+        }
+        if !had_defaults && !had_routing {
+            delta::baseline(&mut expected_files);
+        }
+        assert_eq!(actual, expected_reply, "{}", case["name"]);
         let mut files = json!({});
         for e in fs::read_dir(f.folder()).unwrap() {
             let p = e.unwrap().path();
             files[p.file_name().unwrap().to_str().unwrap()] = json!({"content":fs::read_to_string(&p).unwrap(),
                 "mode":fs::metadata(&p).unwrap().permissions().mode() & 0o777});
         }
-        assert_eq!(files, expand(&case["files"]), "{}", case["name"]);
+        assert_eq!(files, expected_files, "{}", case["name"]);
         assert_eq!(
             fs::metadata(f.folder()).unwrap().permissions().mode() & 0o777,
             0o700

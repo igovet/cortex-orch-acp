@@ -129,7 +129,7 @@ pub(crate) fn python_now() -> String {
 fn python_isoformat(rfc3339_micros: &str) -> String {
     rfc3339_micros.replacen(".000000+", "+", 1)
 }
-fn create_absent(path: &Path, bytes: &[u8]) -> CoreResult<()> {
+fn create_absent(path: &Path, bytes: &[u8]) -> CoreResult<bool> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let temporary = path.with_file_name(format!(
         ".startup-{}-{}.tmp",
@@ -142,12 +142,15 @@ fn create_absent(path: &Path, bytes: &[u8]) -> CoreResult<()> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&temporary)?;
-    let result = (|| -> CoreResult<()> {
+    let result = (|| -> CoreResult<bool> {
         file.write_all(bytes)?;
         file.sync_all()?;
         match fs::hard_link(&temporary, path) {
-            Ok(()) => locks::sync_directory(path.parent().unwrap()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Ok(()) => {
+                locks::sync_directory(path.parent().unwrap())?;
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
             Err(e) => Err(e.into()),
         }
     })();
@@ -236,21 +239,32 @@ pub fn seed_defaults(environment: &RouteEnvironment) -> CoreResult<()> {
     if let Some(language) = template.get("language") {
         defaults["language"] = language.clone();
     }
-    for (name, payload) in [
+    let mut created_pair = [false; 2];
+    for (index, (name, payload)) in [
         ("routing.json", template["routing"].clone()),
         ("defaults.json", json!({"defaults":defaults})),
         (
             "mcp-servers.json",
             json!({"version":1,"servers":template.get("mcp_servers").cloned().unwrap_or(json!({}))}),
         ),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let path = folder.join(name);
         if path.symlink_metadata().is_ok() {
             continue;
         }
         let mut bytes = serde_json::to_vec_pretty(&payload)?;
         bytes.push(b'\n');
-        create_absent(&path, &bytes)?;
+        let created = create_absent(&path, &bytes)?;
+        if index < created_pair.len() {
+            created_pair[index] = created;
+        }
+    }
+    if created_pair == [true, true] {
+        let baseline = workspace_service::native_runtime::bundled_preset_baseline()?;
+        create_absent(&folder.join("preset-review.json"), &baseline)?;
     }
     let profile = folder.join("routing-profiles.json");
     if profile.symlink_metadata().is_err() {
@@ -549,6 +563,60 @@ mod tests {
         owner_root(&root.join("project/config/cortex"), &root.join("project")).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn startup_records_only_a_fresh_preset_pair_and_preserves_history() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let path = std::env::temp_dir().join(format!("cortex-startup-preset-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let scratch = Scratch(path);
+        let environment = |scope: &str| RouteEnvironment {
+            home: scratch.0.clone(),
+            config: scratch.0.join(scope),
+            state: scratch.0.join("state"),
+            routing_override: None,
+        };
+        let fresh = environment("fresh");
+        let folder = fresh.config.join("cortex");
+        seed_defaults(&fresh).unwrap();
+        let history = folder.join("preset-review.json");
+        assert_eq!(
+            fs::read(&history).unwrap(),
+            workspace_service::native_runtime::bundled_preset_baseline().unwrap()
+        );
+        assert_eq!(fs::metadata(&history).unwrap().permissions().mode() & 0o777, 0o600);
+
+        let prior = br#"{"baseline":"sha256:prior","reviewed":"sha256:prior"}"#;
+        fs::write(&history, prior).unwrap();
+        seed_defaults(&fresh).unwrap();
+        assert_eq!(fs::read(&history).unwrap(), prior);
+
+        let known = environment("known");
+        let folder = known.config.join("cortex");
+        owner_root(&folder, &known.home).unwrap();
+        create_absent(&folder.join("preset-review.json"), prior).unwrap();
+        seed_defaults(&known).unwrap();
+        assert_eq!(fs::read(folder.join("preset-review.json")).unwrap(), prior);
+
+        let partial = environment("partial");
+        let folder = partial.config.join("cortex");
+        owner_root(&folder, &partial.home).unwrap();
+        let custom = br#"{"defaults":{"language":"ru"}}"#;
+        create_absent(&folder.join("defaults.json"), custom).unwrap();
+        seed_defaults(&partial).unwrap();
+        assert_eq!(fs::read(folder.join("defaults.json")).unwrap(), custom);
+        assert!(folder.join("routing.json").is_file());
+        assert!(!folder.join("preset-review.json").exists());
+        seed_defaults(&partial).unwrap();
+        assert!(!folder.join("preset-review.json").exists());
+    }
+
     #[test]
     fn manifest_findings_are_ordered_and_fail_closed() {
         // Fields the native entry does not own are ignored, never enforced.

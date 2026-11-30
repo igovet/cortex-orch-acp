@@ -636,6 +636,28 @@ fn stuck(task: &str, state: &str, since: i64) -> progress::Working {
         ),
     }
 }
+fn waiting_outside_command(task: &str, since: i64, process_registered: bool) -> progress::Working {
+    progress::Working {
+        task: task.into(),
+        runtime: format!("rt-{task}"),
+        spend: progress::compute_with_open(
+            "EXECUTING",
+            &[progress::Event {
+                kind: "TASK_STATE_CHANGED".into(),
+                payload: json!({"previous":"CREATED","state":"EXECUTING"}),
+                at: since,
+            }],
+            &[],
+            since + 3 * HOUR,
+            Some(progress::OpenCommand {
+                command_ref: "native-command:long-run".into(),
+                operation: "outside_command".into(),
+                started_at: since,
+                process_registered,
+            }),
+        ),
+    }
+}
 const HOUR: i64 = 3_600_000;
 
 #[test]
@@ -691,6 +713,34 @@ fn a_task_without_progress_is_announced_once_past_the_threshold_and_again_every_
         .filter(|k| *k != Kind::Stalled)
         .collect();
     assert!(raised(9 * HOUR, &off, &mut book).is_empty());
+}
+#[test]
+fn an_open_outside_command_gets_one_truthful_status_without_repeated_stall_warnings() {
+    let tasks = [task("a", "working")];
+    let product = json!({"tasks":{"a":{"title":"Import the backup"}},"sprints":[]});
+    let working = [waiting_outside_command("a", 0, true)];
+    let none = BTreeSet::new();
+    let mut book = Book::default();
+    let at = |now: i64, book: &mut Book| {
+        let found = stalls("p", &tasks, &product, &working, &none, now, 3)
+            .into_iter()
+            .map(|s| s.item)
+            .collect::<Vec<_>>();
+        book.plan("p", found, None, &all(), false)
+    };
+    let first = at(3 * HOUR, &mut book);
+    assert_eq!(first.len(), 1);
+    let Action::Raise { item, .. } = &first[0] else {
+        panic!("expected a first notification");
+    };
+    assert_eq!(item.kind, Kind::Stalled);
+    assert_eq!(item.label, "Waiting for an outside command result.");
+    assert!(item
+        .detail
+        .as_deref()
+        .is_some_and(|d| d.contains("process liveness is unconfirmed")));
+    book.raised(item, 7);
+    assert!(at(6 * HOUR, &mut book).is_empty());
 }
 
 #[test]

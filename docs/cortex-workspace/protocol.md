@@ -170,6 +170,15 @@ Send `product.sprint` with `action: "close"`, `sprintId` and `confirmed: true`. 
 
 **Git text drafts.** The local machine helper accepts `product.task` actions `draft_checkout_commit {checkoutId}` and `draft_push_summary {checkoutId, remote, branch}`. Both return `{jobId}`; poll via `short_text_poll {jobId}` (no `taskId`). As with the task-bound `draft_integration_text`, the terminal reply has `source`, `reason`, `text` and `route`. Commit and squash return `message` (subject, blank line and body on model success); Push returns `body` only, and PR text has `title` and `body`. Model drafts report `source: "model"` or `source: "fallback"` with a reason. A fallback with no draft may omit all text fields. Local checkout drafts and their polls are not exposed to paired devices. A confirmed `git` action `push` accepts optional `summary` (visible text, up to 8,000 UTF-8 bytes); the summary is not part of Git's arguments or the push witness. A subsequent successful push to the same destination with no summary clears it. A task PR draft may return `source: "saved"` when its body comes from the confirmed Push summary. No generated wire schema change is required.
 
+**Auxiliary model settings.** Machine `config.read` returns
+`config.surfaces.auxiliary_models` (the saved `AuxiliaryModelOverrides`),
+`config.auxiliaryModels` (observed options and the current Automatic choice),
+and the surface's revision token. Machine `config.save` takes
+`surface: "auxiliary_models"`, `value: AuxiliaryModelOverrides` and the
+tokens from the read. A missing purpose means Automatic; the service checks a
+new exact engine/model/effort and refuses stale writes. The revision and save
+surface are not project-scoped. See [Auxiliary models](../configuration.md#auxiliary-models).
+
 **Action acknowledgement and refresh.** The window settles receipts before projection synchronization.
 Task/sprint actions reread only their project and show Updating confirmed state separately; registry
 changes still refresh capabilities and project membership. A read begun before a newer command reply

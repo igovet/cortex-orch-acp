@@ -1,0 +1,110 @@
+#!/bin/bash
+# Root-owned administrator helper. Install this file as
+# /usr/local/sbin/cortex-install-local-deb after saving the existing Release
+# helper unchanged as /usr/local/libexec/cortex-install-local-deb-release.
+# No sudoers rule is created by this helper.
+set -Eeuo pipefail
+umask 022
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+release_helper=/usr/local/libexec/cortex-install-local-deb-release
+key_file=/usr/lib/cortex-workspace/runtime/packaging/update-signing/release-ed25519.pub
+staging_dir=/var/lib/cortex-workspace/package-staging
+dev_root_file=/etc/cortex-workspace/local-dev-build-root
+pinned_key=15a6e1eeee1d6dc8725b035957cf3568889f0f9d1e890e9d5395d7c821768634
+fail() { printf 'cortex-install-local-deb: %s\n' "$*" >&2; exit 1; }
+delegate_release() {
+    [[ -x $release_helper && ! -L $release_helper && $(/usr/bin/stat -c %u -- "$release_helper") == 0 ]] ||
+        fail 'saved Release helper is unavailable or not root-owned.'
+    exec "$release_helper" "$archive"
+}
+
+[[ ${EUID:-$(id -u)} == 0 ]] || fail 'this helper must be installed and run by the administrator.'
+[[ $# == 1 ]] || fail 'usage: cortex-install-local-deb ABSOLUTE_ARCHIVE'
+archive=$1
+[[ $archive = /* ]] || fail 'archive must be an absolute path.'
+
+# Preserve the existing Release route byte-for-byte. Its original path and
+# policy remain authoritative for production installation. Only the canonical
+# local-dev build tree selects the additional Dev route.
+[[ -f $dev_root_file && ! -L $dev_root_file && $(/usr/bin/stat -c %u -- "$dev_root_file") == 0 ]] || delegate_release
+dev_root=$(/usr/bin/head -c 4097 -- "$dev_root_file")
+[[ $dev_root = /* && $dev_root != *$'\n'* ]] || fail 'invalid Dev build-root configuration.'
+dev_root=$(/usr/bin/realpath -e -- "$dev_root") || fail 'Dev build-root does not resolve.'
+[[ -d $dev_root && ! -L $dev_root ]] || fail 'Dev build-root is not a directory.'
+real_archive=$(/usr/bin/realpath -e -- "$archive") || delegate_release
+dev_pattern='^build-[a-z0-9_]{8}/cortex-workspace-dev_[A-Za-z0-9.+~_-]+_amd64\.deb$'
+if [[ $real_archive != "$archive" || $archive != "$dev_root/"* || ! ${archive#"$dev_root/"} =~ $dev_pattern ]]; then
+    delegate_release
+fi
+
+[[ -x /usr/bin/dpkg-deb && -x /usr/bin/sha256sum && -x /usr/bin/openssl && -x /usr/bin/apt-get ]] ||
+    fail 'required system tools are unavailable.'
+[[ -f $key_file && ! -L $key_file && $(/usr/bin/stat -c %u -- "$key_file") == 0 ]] ||
+    fail 'trusted public key is not a root-owned regular file.'
+key=$(/usr/bin/tr -d '[:space:]' <"$key_file")
+[[ $key == "$pinned_key" ]] || fail 'trusted public key does not match the pinned key.'
+
+caller_uid=${SUDO_UID:-}
+[[ $caller_uid =~ ^[1-9][0-9]*$ ]] || fail 'Dev install requires an authenticated invoking user.'
+owner_uid=$(/usr/bin/stat -c %u -- "$archive")
+[[ $owner_uid == "$caller_uid" ]] || fail 'Dev archive is not owned by the authenticated invoking user.'
+owner_name=$(/usr/bin/getent passwd "$caller_uid" | /usr/bin/cut -d: -f1)
+[[ -n $owner_name ]] || fail 'Dev archive owner cannot be resolved.'
+copy_bounded() {
+    local source=$1 destination=$2 limit=$3 size
+    [[ -f $source && ! -L $source && -r $source ]] || fail "input is not a regular file: $source"
+    size=$(/usr/bin/stat -c %s -- "$source")
+    ((size <= limit)) || fail "input exceeds bounded size: $source"
+    /usr/sbin/runuser -u "$owner_name" -- /usr/bin/timeout --kill-after=2 60 \
+        /usr/bin/head -c "$((limit + 1))" -- "$source" >"$destination" ||
+        fail "bounded input read failed: $source"
+    [[ $(/usr/bin/stat -c %s -- "$destination") == "$size" ]] || fail "input changed while staged: $source"
+}
+archive_name=$(/usr/bin/basename -- "$archive")
+[[ -f $archive.sha256 && ! -L $archive.sha256 ]] || fail 'signed checksum sidecar is missing.'
+[[ -f $archive.sha256.sig && ! -L $archive.sha256.sig ]] || fail 'signed signature sidecar is missing.'
+if [[ -e $staging_dir || -L $staging_dir ]]; then
+    [[ -d $staging_dir && ! -L $staging_dir && $(/usr/bin/stat -c %u -- "$staging_dir") == 0 ]] ||
+        fail 'staging directory is not a root-owned directory.'
+else
+    /usr/bin/mkdir -p -- "$staging_dir"
+fi
+/usr/bin/chown root:root -- "$staging_dir"
+/usr/bin/chmod 0700 -- "$staging_dir"
+stage=$(/usr/bin/mktemp "$staging_dir/cortex-workspace-dev.XXXXXX.deb")
+checksum=$stage.sha256
+signature=$stage.sha256.sig
+public_der=$stage.pub.der
+expected=$stage.expected
+cleanup() { /usr/bin/rm -f -- "$stage" "$checksum" "$signature" "$public_der" "$expected"; }
+trap cleanup EXIT
+
+# Copy before verification into a root-owned, mode-0600 snapshot. apt never
+# consumes the caller's mutable path, and every digest below is recomputed from
+# this snapshot.
+copy_bounded "$archive" "$stage" $((512 * 1024 * 1024))
+copy_bounded "$archive.sha256" "$checksum" 1024
+copy_bounded "$archive.sha256.sig" "$signature" 64
+[[ $(/usr/bin/stat -c %s -- "$checksum") -le 1024 && $(/usr/bin/stat -c %s -- "$signature") == 64 ]] ||
+    fail 'signature sidecars have invalid sizes.'
+digest=$(/usr/bin/sha256sum -- "$stage" | /usr/bin/awk '{print $1}')
+/usr/bin/printf '%s\n' "$digest  $archive_name" >"$expected"
+/usr/bin/cmp -s -- "$expected" "$checksum" || fail 'checksum sidecar does not bind the staged archive.'
+
+# SubjectPublicKeyInfo for Ed25519 is fixed by the algorithm identifier and
+# the 32-byte pinned key. The verifier is the system OpenSSL binary, never a
+# checkout or environment-selected executable.
+printf '%b' "$(printf '%s' "302a300506032b6570032100$key" | /usr/bin/sed 's/../\\x&/g')" >"$public_der"
+/usr/bin/openssl pkeyutl -verify -pubin -keyform DER -inkey "$public_der" -rawin -in "$checksum" -sigfile "$signature" >/dev/null 2>&1 ||
+    fail 'archive signature verification failed.'
+[[ $(/usr/bin/dpkg-deb -f -- "$stage" Package) == cortex-workspace-dev ]] ||
+    fail 'staged archive is not a Cortex Workspace Dev package.'
+[[ $(/usr/bin/dpkg-deb -f -- "$stage" Architecture) == amd64 ]] ||
+    fail 'staged archive architecture is not amd64.'
+version=$(/usr/bin/dpkg-deb -f -- "$stage" Version)
+[[ $archive_name == "cortex-workspace-dev_${version}_amd64.deb" ]] ||
+    fail 'signed archive filename does not match its package version.'
+printf 'Verified signed Dev archive %s (%s)\n' "$archive_name" "$digest"
+/usr/bin/apt-get install -y --no-install-recommends -- "$stage"

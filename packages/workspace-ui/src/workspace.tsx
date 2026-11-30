@@ -4,6 +4,8 @@ import { capabilityOf, FEATURES, type WorkspaceCommand, type WorkspacePort, type
 import { MachineBoard, ProjectPage, TaskMenu } from "./board";
 import { UnsavedOnClose } from "./code";
 import { ReviewDialogs, type WsDialog } from "./dialogs";
+import { AttachmentViewer } from "./attachment-viewer";
+import { nativeHistoryKey } from "./markdown-field";
 import { createBuffers } from "./editor-buffers";
 import { QuestionNotifications } from "./notifications";
 import { NewPage } from "./newtask";
@@ -278,7 +280,9 @@ export function Workspace(props: WorkspaceProps) {
   const [helpOpen, setHelpOpen] = createSignal(false);
   const [menuSprint, setMenuSprint] = createSignal<{ id: string; projectId: string }>();
   const [menuTask, setMenuTask] = createSignal<string | null>(null);
-  const [dialog, setDialog] = createSignal<WsDialog | null>(null);
+  const [dialog, setDialog] = createSignal<Exclude<WsDialog, { kind: "attachment" }> | null>(null);
+  // A viewer opened from a form must leave the form mounted beneath it.
+  const [attachment, setAttachment] = createSignal<Extract<WsDialog, { kind: "attachment" }> | null>(null);
   const settings = createSettingsState();
   const buffers = createBuffers({ read: store.readFile, lease: store.codeLease, taskTitle: id => store.index().byId.get(id)?.task.title, remember: store.rememberSource });
   const [closingWindow, setClosingWindow] = createSignal(false);
@@ -375,7 +379,7 @@ export function Workspace(props: WorkspaceProps) {
     },
     closeTask: (id, how, refused) => { closeRefused = refused; setExternalClose(how ?? null); setClosing(id); },
     run: (command: WorkspaceCommand) => store.dispatch(command),
-    dialog, open: setDialog, closeDialog: () => setDialog(null),
+    dialog, open: d => { if (d.kind === "attachment") setAttachment(d); else setDialog(d); }, closeDialog: () => setDialog(null),
     accept(taskId) {
       const task = store.state().tasks.find(t => t.id === taskId), result = task?.result;
       if (!task || !result) return;
@@ -453,7 +457,7 @@ export function Workspace(props: WorkspaceProps) {
   createEffect(() => shell?.toggleAttribute("inert", modal()));
 
   const onKey = (e: KeyboardEvent) => {
-    if (!store.ready() || document.querySelector("dialog[open]")) return;
+    if (nativeHistoryKey(e) || !store.ready() || document.querySelector("dialog[open]")) return;
     const ctrl = e.ctrlKey || e.metaKey, key = e.key.toLowerCase();
     const act = (run: () => void) => { e.preventDefault(); run(); };
     if (e.altKey && !ctrl && !e.shiftKey && e.key === "ArrowLeft") return act(() => { if (router.canBack()) router.back(); });
@@ -574,6 +578,7 @@ export function Workspace(props: WorkspaceProps) {
   // The machine's own settings (the composer's models and efforts) are part of the first screen: the logo stays until they are in, or
   // until waiting for them has run out, so the interface is never first shown with its pickers still empty.
   const framed = createMemo<boolean>(was => was || store.loaded() || unreachable(), false);
+  const syncing = () => store.ready() && store.syncing();
   const savedOnScreen = () => {
     const r = router.route();
     const projectId = "project" in r ? r.project
@@ -591,14 +596,16 @@ export function Workspace(props: WorkspaceProps) {
         <div class="workspace" inert={drawer()}>
           <Show when={!drawerMode()}><Nav /></Show>
           <main class="main" ref={main} tabindex="-1">
-            <div class="ws-pane-header">
-              <Show when={!phone}><TabStrip tabs={tabs} title={titleOf} onSelect={selectTab} onClose={askClose} /></Show>
-              <div class="ws-sync-slot">
-                <Show when={store.ready() && store.syncing()}>
-                  <div class="ws-sync" role="status">Updating confirmed state…</div>
-                </Show>
+            <Show when={!phone || syncing()}>
+              <div class="ws-pane-header">
+                <Show when={!phone}><TabStrip tabs={tabs} title={titleOf} onSelect={selectTab} onClose={askClose} /></Show>
+                <div class="ws-sync-slot">
+                  <Show when={syncing()}>
+                    <div class="ws-sync" role="status">Updating confirmed state…</div>
+                  </Show>
+                </div>
               </div>
-            </div>
+            </Show>
             <Show when={phone} fallback={<ConnectionNotice />}><PhoneConnection /></Show>
             {/* While the live reads are under way the saved view is shown as it is, with no line: a slow read is no issue.
                 Only a genuine failure (offline, a refused or unreadable read) says the live state is unavailable. */}
@@ -652,6 +659,7 @@ export function Workspace(props: WorkspaceProps) {
       </Show>
       <UnsavedOnClose open={closingWindow()} onClose={() => setClosingWindow(false)} />
       <ReviewDialogs />
+      <Show when={attachment()} keyed>{d => <AttachmentViewer file={d.file} onClose={() => setAttachment(null)} />}</Show>
       <MachineDialogs />
       <Show when={store.ready()}><SudoPrompts /></Show>
       <Show when={store.ready()}><OwnerActions /></Show>

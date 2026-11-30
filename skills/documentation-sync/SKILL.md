@@ -30,6 +30,27 @@ a supported no-impact conclusion needs no token edit or extra worker. If
 inspection is incomplete, gather bounded missing evidence or leave the impact
 unresolved.
 
+## Assess impact before planning
+
+- Follow the target project's documentation conventions. Inspect relevant indexes,
+  existing guidance and bounded source evidence. Affects documentation if the
+  change would make a durable claim wrong or leave a material new behavior
+  unexplained: for example an interface, default, example, workflow, deployment,
+  security boundary, or architecture that maintainers rely on.
+- **Updates needed:** include affected paths or a bounded discovery scope, ownership
+  and checks in the plan. Assign the smallest coherent update, normally with the
+  implementation, and verify claims against the change actually delivered.
+- **No updates needed:** record a short, evidence-based reason in the plan, for
+  example an internal refactor preserving the behavior and architecture described
+  by the relevant pages. Do not add a documentation edit or assignment just to
+  show that the assessment happened.
+- **Unclear:** plan bounded inspection and revisit the assessment once evidence
+  arrives. Ask the owner only when an unresolved requirement or permission
+  actually needs their decision, not for routine documentation synchronization.
+- Reassess during plan revisions and when results establish a different impact.
+  Do not leave known stale guidance for a separate harvest. Explicit harvest or
+  refresh still owns broad documentation census and rebuilding.
+
 ## Inputs for the assigned worker
 
 - Verified behavior, architecture, interface, command or ownership changes.

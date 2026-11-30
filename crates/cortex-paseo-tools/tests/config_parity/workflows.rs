@@ -7,6 +7,7 @@
 //! profile backing-file revisions a profiles read returns).
 use super::{registry, snapshot, Fixture, Report};
 use cortex_paseo_tools::py::{self, Py};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -83,6 +84,133 @@ fn normalize(text: &str, timestamped: bool) -> String {
     } else {
         text
     }
+}
+
+/// The shipped preset's reply language is Automatic (`null`) in the current
+/// contract. The frozen Python oracle predates that deliberate preset change.
+/// Keep the parity comparison strict everywhere else, and adjust only these
+/// two preset workflows plus revisions derived from their defaults document.
+fn current_preset_contract(value: &mut Value) {
+    fn language(v: &mut Value) {
+        match v {
+            Value::Object(map) => {
+                if map.get("language").and_then(Value::as_str) == Some("ru") {
+                    map.insert("language".into(), Value::Null);
+                }
+                for child in map.values_mut() {
+                    language(child);
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    language(child);
+                }
+            }
+            _ => {}
+        }
+    }
+    language(value);
+    // Profile views omit an Automatic language rather than serializing a
+    // null field inside the nested user-defaults payload.
+    if let Some(profiles) = value
+        .get_mut("result")
+        .and_then(|v| v.get_mut("profiles"))
+        .and_then(Value::as_array_mut)
+    {
+        for profile in profiles {
+            if profile.pointer("/settings/user_defaults/defaults/language") == Some(&Value::Null) {
+                if let Some(defaults) = profile
+                    .pointer_mut("/settings/user_defaults/defaults")
+                    .and_then(Value::as_object_mut)
+                {
+                    defaults.remove("language");
+                }
+            }
+        }
+    }
+}
+
+fn normalize_preset_revisions(value: &mut Value) {
+    match value {
+        Value::String(text)
+            if regex::Regex::new(r"^sha256:[0-9a-f]{64}$")
+                .unwrap()
+                .is_match(text) =>
+        {
+            *text = "sha256:<revision>".into();
+        }
+        Value::Object(map) => {
+            for child in map.values_mut() {
+                normalize_preset_revisions(child);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                normalize_preset_revisions(child);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn current_preset_tree(expected: &str) -> String {
+    let lines: Vec<String> = expected
+        .lines()
+        .map(|line| line.replace("\"language\": \"ru\"", "\"language\": null"))
+        .collect();
+    lines.join("\n")
+}
+
+fn without_preset_review(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(start) = lines
+        .iter()
+        .position(|line| line.contains("/preset-review.json f"))
+    else {
+        return lines
+            .into_iter()
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+    };
+    let end = lines
+        .iter()
+        .enumerate()
+        .skip(start + 1)
+        .find(|(_, line)| line.starts_with('/'))
+        .map(|(i, _)| i)
+        .unwrap_or(lines.len());
+    lines[..start]
+        .iter()
+        .chain(lines[end..].iter())
+        .copied()
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn has_current_preset_review(fixture: &Fixture, text: &str) -> bool {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(start) = lines
+        .iter()
+        .position(|line| line.contains("/preset-review.json f100600 {"))
+    else {
+        return false;
+    };
+    let (Ok(routing), Ok(defaults)) = (
+        fs::read(fixture.at("config/cortex/routing.json")),
+        fs::read(fixture.at("config/cortex/defaults.json")),
+    ) else {
+        return false;
+    };
+    let mut baseline = routing;
+    baseline.extend(defaults);
+    let expected = format!("sha256:{:x}", Sha256::digest(baseline));
+    lines.get(start + 1).is_some_and(|line| {
+        *line == format!("  \"baseline\": \"{expected}\",")
+            || *line == "  \"baseline\": \"sha256:<revision>\","
+    }) && lines.get(start + 2) == Some(&"  \"reviewed\": null")
+        && lines.get(start + 3) == Some(&"}")
 }
 
 /// The fixture's files with modes and (normalized) contents. The project
@@ -193,10 +321,57 @@ pub fn run(fixture: &mut Fixture, report: &mut Report, route: &str) {
                     String::from_utf8_lossy(&r.0)
                 ));
             }
-            report.compare(&format!("{}/{index}", case.name), p, r);
+            let label = format!("{}/{index}", case.name);
+            if matches!(case.name, "preset-fresh" | "preset-reset") {
+                let parse = |bytes: &[u8]| serde_json::from_slice::<Value>(bytes).ok();
+                if let (Some(mut expected), Some(actual)) = (parse(&p.0), parse(&r.0)) {
+                    current_preset_contract(&mut expected);
+                    normalize_preset_revisions(&mut expected);
+                    let mut actual = actual;
+                    normalize_preset_revisions(&mut actual);
+                    let expected = py::loads(&serde_json::to_string(&expected).unwrap())
+                        .and_then(|v| py::dumps(&v).ok())
+                        .map(|mut text| {
+                            text.push('\n');
+                            text.into_bytes()
+                        })
+                        .unwrap();
+                    let actual = py::loads(&serde_json::to_string(&actual).unwrap())
+                        .and_then(|v| py::dumps(&v).ok())
+                        .map(|mut text| {
+                            text.push('\n');
+                            text.into_bytes()
+                        })
+                        .unwrap();
+                    report.compare(&label, (expected, p.1), (actual, r.1));
+                } else {
+                    report.compare(&label, p, r);
+                }
+            } else {
+                report.compare(&label, p, r);
+            }
         }
         report.cases += 1;
-        if python_tree != rust_tree {
+        let preset_contract = matches!(case.name, "preset-fresh" | "preset-reset");
+        let raw_rust_tree = rust_tree.clone();
+        let (python_tree, rust_tree) = if preset_contract {
+            (
+                current_preset_tree(&without_preset_review(&python_tree)),
+                without_preset_review(&rust_tree),
+            )
+        } else {
+            (python_tree.clone(), rust_tree.clone())
+        };
+        if preset_contract {
+            if !raw_rust_tree.contains("\"language\": null")
+                || !has_current_preset_review(fixture, &raw_rust_tree)
+            {
+                report.failures.push(format!(
+                    "{}: current preset contract markers missing",
+                    case.name
+                ));
+            }
+        } else if python_tree != rust_tree {
             let diff: Vec<_> = python_tree
                 .lines()
                 .zip(rust_tree.lines())

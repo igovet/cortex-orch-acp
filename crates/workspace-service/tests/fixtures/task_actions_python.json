@@ -1115,7 +1115,8 @@
           [
             "t1",
             {
-              "draftTitle": "New"
+              "draftTitle": "New",
+              "startedRenameMarker": 1
             }
           ]
         ],

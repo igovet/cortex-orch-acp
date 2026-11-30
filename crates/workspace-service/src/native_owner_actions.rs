@@ -8,7 +8,7 @@
 //! `OWNER_ACTION_RESOLVED` (`{"id":…,"how":"terminal_login"|"token"|"recheck"|"dismissed"}`),
 //! on which the runtime retries the blocked work. An action resolves only on evidence: the
 //! service's own probe ([`crate::native_preflight::recheck`], exit codes only) sees the access,
-//! a `sudo` prompt of the same task was answered, or the owner dismissed it.
+//! or the owner explicitly dismisses it.
 //!
 //! What the owner can do depends on the service ([`access`]): open the CLI's own login in the
 //! desktop's project terminal (`gh auth login`, `codex login`, `claude auth login`), paste a
@@ -28,7 +28,7 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     io,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::Stdio,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -93,7 +93,7 @@ pub(crate) fn access(service: &str) -> Access {
         },
         "sudo" => Access {
             probe: Some("sudo"),
-            title: "sudo needs your password",
+            title: "Administrator access required",
             terminal: None,
             token: None,
         },
@@ -118,7 +118,6 @@ pub(crate) struct Open {
     pub task: Option<String>,
     pub execution: Option<String>,
     pub task_title: Option<String>,
-    ru: bool,
 }
 
 fn printable(text: &str, limit: usize) -> String {
@@ -181,11 +180,9 @@ pub(crate) fn open_actions(db: &rusqlite::Connection) -> cortex_core::CoreResult
         if payload["kind"] != "access" || !seen.insert((runtime_task.clone(), service.to_owned())) {
             continue;
         }
-        let ru = cortex_core::lifecycle::domain::task_language_tx(db, &runtime_task)? == "ru";
         out.push(Open {
             id: id.to_owned(),
             runtime_task,
-            ru,
             service: service.to_owned(),
             detail: printable(payload["detail"].as_str().unwrap_or(""), 600),
             created_at,
@@ -238,26 +235,11 @@ pub(crate) fn resolve_tx(
 struct Marks {
     checks: BTreeMap<(String, String), (u64, String)>,
     terminals: BTreeMap<(String, String), u64>,
-    /// `sudo` prompts answered with a password: project root, runtime task, when (store time).
-    sudo: Vec<(PathBuf, String, String)>,
 }
 static MARKS: Mutex<Option<Marks>> = Mutex::new(None);
-static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 fn marks<T>(f: impl FnOnce(&mut Marks) -> T) -> T {
     let mut guard = MARKS.lock().unwrap_or_else(|e| e.into_inner());
     f(guard.get_or_insert_with(Marks::default))
-}
-
-/// A `sudo` prompt of `task` (runtime task) in `root` was answered with a password: its
-/// open sudo action resolves on the next pass, which starts now.
-pub(crate) fn sudo_answered(root: &Path, task: &str) {
-    let at = cortex_core::now();
-    marks(|m| {
-        m.sudo.push((root.to_owned(), task.to_owned(), at));
-        let excess = m.sudo.len().saturating_sub(64);
-        m.sudo.drain(..excess);
-    });
-    WAKE.notify_one();
 }
 
 /// One active project: where its store is and its runtime to wake.
@@ -265,7 +247,6 @@ pub(crate) fn sudo_answered(root: &Path, task: &str) {
 pub(crate) struct Place {
     pub project: String,
     pub name: String,
-    pub root: PathBuf,
     pub executor: Arc<StoreExecutor>,
     pub runtime: Option<Arc<crate::native_runtime::Runtime>>,
 }
@@ -286,24 +267,20 @@ fn view(place: &Place, open: &Open) -> Value {
     let access = access(&open.service);
     let key = (place.project.clone(), open.id.clone());
     let check = marks(|m| m.checks.get(&key).cloned());
+    // Workspace chrome is English whatever language the coordinator replies in. A detail stored in Russian before this rule is translated back
+    // to its English text when it is one of the runtime's own phrases.
     let detail = if open.detail.is_empty() {
-        match (open.service.as_str(), open.ru) {
-            ("sudo", false) => "A command in this task needs sudo.".to_owned(),
-            ("sudo", true) => "Для команды нужен sudo.".to_owned(),
-            (other, false) => format!("This task needs access to {other}."),
-            (other, true) => format!("Для продолжения нужен доступ к {other}."),
+        match open.service.as_str() {
+            "sudo" => "A command in this task needs sudo.".to_owned(),
+            other => format!("This task needs access to {other}."),
         }
     } else {
-        cortex_core::lifecycle::obstacles::owner_access_detail(&open.service, &open.detail, open.ru)
+        cortex_core::lifecycle::obstacles::owner_access_detail_en(&open.service, &open.detail)
     };
-    let title = match (open.service.as_str(), open.ru) {
-        ("github", true) => "Войдите в GitHub".to_owned(),
-        ("codex", true) => "Войдите в Codex".to_owned(),
-        ("claude", true) => "Войдите в Claude".to_owned(),
-        ("sudo", true) => "Для sudo нужен ваш пароль".to_owned(),
-        (service, true) => format!("Нужен доступ: {service}"),
-        (service, false) if access.probe.is_none() => format!("{}: {service}", access.title),
-        (_, false) => access.title.to_owned(),
+    let title = if access.probe.is_none() {
+        format!("{}: {}", access.title, open.service)
+    } else {
+        access.title.to_owned()
     };
     json!({
         "actionId": open.id,
@@ -314,15 +291,12 @@ fn view(place: &Place, open: &Open) -> Value {
         "kind": "access",
         "service": open.service,
         "title": title,
+        "language": "en",
         "detail": detail,
         "terminal": access.terminal.map(|argv| json!({"command": argv.join(" "), "argv": argv})),
         "token": access.token.as_ref().map(|t| json!({
-            "label": if open.ru { "Токен GitHub" } else { t.label },
-            "hint": if open.ru {
-                "Персональный токен доступа (classic) с правами repo, read:org и gist. Он передаётся один раз команде gh auth login на компьютере, не сохраняется и не показывается модели."
-            } else {
-                t.hint
-            },
+            "label": t.label,
+            "hint": t.hint,
         })),
         "recheck": access.probe.is_some(),
         "openedAt": open.opened_ms,
@@ -458,9 +432,6 @@ async fn check(
     probed: &mut BTreeMap<&'static str, Option<Value>>,
 ) -> Checked {
     let key = (place.project.clone(), open.id.clone());
-    if sudo_was_answered(place, open) {
-        return Checked::Resolved("recheck");
-    }
     let Some(name) = access(&open.service).probe else {
         return Checked::Needed("not_checkable".into());
     };
@@ -511,10 +482,6 @@ async fn resolve(place: &Place, open: &Open, how: &'static str) -> io::Result<bo
     marks(|m| {
         m.checks.remove(&key);
         m.terminals.remove(&key);
-        if open.service == "sudo" {
-            m.sudo
-                .retain(|(root, task, _)| !(*root == place.root && *task == open.runtime_task));
-        }
     });
     if let Some(runtime) = &place.runtime {
         runtime.wake.notify_waiters();
@@ -522,16 +489,8 @@ async fn resolve(place: &Place, open: &Open, how: &'static str) -> io::Result<bo
     Ok(resolved)
 }
 
-fn sudo_was_answered(place: &Place, open: &Open) -> bool {
-    open.service == "sudo" && marks(|m| {
-        m.sudo.iter().any(|(root, task, at)| {
-            *root == place.root && *task == open.runtime_task && *at >= open.created_at
-        })
-    })
-}
-
-/// Claim the same durable deadlines as the task driver. A confirmed sudo answer
-/// is new evidence, not a periodic probe, so it may resolve the card immediately.
+/// Claim the same durable deadlines as the task driver. A probe is evidence, not
+/// a periodic owner-action UI update.
 pub(crate) async fn pass(places: &[Place]) -> usize {
     pass_at(places, (now_ms() / 1000) as i64).await
 }
@@ -555,7 +514,7 @@ async fn pass_at(places: &[Place], now: i64) -> usize {
             Err(_) => Default::default(),
         };
         for open in &opens {
-            if !sudo_was_answered(place, open) && !claimed.contains(&open.id) {
+            if !claimed.contains(&open.id) {
                 continue;
             }
             if let Checked::Resolved(how) = check(place, open, &mut probed).await {
@@ -643,7 +602,6 @@ impl crate::Service {
                 Some(Place {
                     project: id.clone(),
                     name: project.display_name.clone(),
-                    root: project.canonical_root.clone(),
                     executor: runtime.host.executor.clone(),
                     runtime: Some(runtime.clone()),
                 })
@@ -686,7 +644,6 @@ impl crate::Service {
                 tokio::select! {
                     _ = shutdown.changed() => {}
                     _ = tokio::time::sleep(RECHECK_EVERY) => {}
-                    _ = WAKE.notified() => {}
                 }
                 if *shutdown.borrow() {
                     break;
@@ -702,6 +659,7 @@ mod tests {
     use super::*;
     use cortex_core::store::{OpenMode, ProjectKey, Store, StoreChannel};
     use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
 
     struct Fixture {
         root: PathBuf,
@@ -748,7 +706,6 @@ mod tests {
             place: Place {
                 project: format!("wp_{name}"),
                 name: "Cedar".into(),
-                root: root.clone(),
                 executor,
                 runtime: None,
             },
@@ -809,12 +766,12 @@ mod tests {
     static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn owner_access_card_uses_effective_language_and_keeps_command() {
+    async fn owner_access_card_is_english_in_every_coordinator_language_and_keeps_command() {
         let f = fixture("access-language");
         require(&f.place, "oa_gh", "github").await;
         for (language, title, label) in [
             ("en", "Sign in to GitHub", "GitHub token"),
-            ("ru", "Войдите в GitHub", "Токен GitHub"),
+            ("ru", "Sign in to GitHub", "GitHub token"),
         ] {
             f.place.executor.write(move |db| {
                 cortex_core::lifecycle::event_tx(
@@ -825,6 +782,7 @@ mod tests {
             let listed = list(std::slice::from_ref(&f.place)).await;
             let card = &listed["actions"][0];
             assert_eq!(card["title"], title);
+            assert_eq!(card["language"], "en");
             assert_eq!(card["token"]["label"], label);
             assert_eq!(card["terminal"]["command"], "gh auth login");
             assert_eq!(card["detail"], "gh is not logged in, so the pull request cannot be opened.");
@@ -1157,8 +1115,7 @@ mod tests {
         }
     }
 
-    /// The background pass resolves an action once its probe sees the access, and an
-    /// answered `sudo` prompt of the same task resolves its sudo action.
+    /// The background pass resolves an action once its probe sees the access.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_background_pass_resolves_when_access_appears() {
         let _one = SERIAL.lock().await;
@@ -1179,22 +1136,15 @@ mod tests {
         assert_eq!(pass_at(&places, 160).await, 1);
         let left = list(&places).await["actions"].clone();
         assert_eq!(left[0]["actionId"], "oa_su1", "{left}");
-        sudo_answered(&f.root, "rt1");
-        assert_eq!(pass_at(&places, 161).await, 1);
-        assert_eq!(list(&places).await["actions"], json!([]));
+        assert_eq!(pass_at(&places, 161).await, 0);
+        assert_eq!(list(&places).await["actions"][0]["actionId"], "oa_su1");
         let hows: Vec<Value> = events(&f.place)
             .await
             .into_iter()
             .filter(|(t, _)| t == "OWNER_ACTION_RESOLVED")
             .map(|(_, p)| serde_json::from_str(&p).unwrap())
             .collect();
-        assert_eq!(
-            hows,
-            [
-                json!({"id":"oa_gh1","how":"recheck"}),
-                json!({"id":"oa_su1","how":"recheck"})
-            ]
-        );
+        assert_eq!(hows, [json!({"id":"oa_gh1","how":"recheck"})]);
         TEST_PROGRAMS.lock().unwrap().clear();
     }
 }

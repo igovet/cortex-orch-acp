@@ -1,3 +1,6 @@
+import type { AuxiliaryModelChoice, AuxiliaryModelOverrides } from "@cortex/workspace-contract";
+
+export type { AuxiliaryModelChoice, AuxiliaryModelOverrides };
 export type Connection = "connected" | "disconnected";
 export type EngineId = "claude" | "codex" | "opencode";
 export type PairedDevice = { id: string; name: string; paired: string; lastSeen: string | null };
@@ -65,7 +68,7 @@ export type McpServer = {
 export type ProjectMcp = { servers: McpServer[]; overrides: Record<string, boolean>; problem?: string };
 export type SecretAction = "keep" | "replace" | "remove";
 export type RoleAccess = "writing" | "read_only" | "consultant";
-export type Surfaces = { routing: RoutingRules; user_defaults: UserDefaults; mcp_servers: McpServer[] };
+export type Surfaces = { routing: RoutingRules; user_defaults: UserDefaults; mcp_servers: McpServer[]; auxiliary_models?: AuxiliaryModelOverrides };
 export type SurfaceKey = keyof Surfaces | "project_ceiling";
 export type McpPolicy = Omit<McpServer, "command" | "args" | "env" | "handTools" | "unsupportedKeys" | "problem" | "containment">;
 /** A profile never holds project settings, MCP commands, arguments, environment or credentials. */
@@ -74,9 +77,16 @@ export type ProfileSection = keyof ProfileSections;
 export type Profile = { id: string; name: string; description: string; updatedAt: number | null; sections: Partial<ProfileSections> };
 export type ConfigFault = "env_routing" | "invalid_routing" | "migration" | "interrupted" | "unavailable" | "catalogue" | "engine_missing" | "preset_missing";
 export type ConfigFiles = { envRouting: string | null; invalidRouting: boolean; migration: boolean; missing: string[]; backups: number; preservedRouting: string[]; preservedDefaults: string[]; askpass: boolean; env: { engineUpdate: string | null; engineFollow: string | null; opencodeBinary: string | null } };
+/** One field of the shipped default preset the owner's routing.json / defaults.json lacks or sets differently. Values are display text. */
+export type PresetDifference = { id: string; file: string; path: string; kind: "changed" | "added"; yours: string | null; shipped: string; truncated: boolean };
+/** `review`: known shipped revision changed. `comparison`: differences without a known update. `reviewed`: dismissed. `none`: nothing differs. */
+export type PresetReviewBasis = { shippedRevision: string; revisions: { routing: string; user_defaults: string } };
+export type PresetReview = { state: "none" | "review" | "reviewed" | "comparison"; entries: PresetDifference[]; total: number; revisions?: { routing: string; user_defaults: string }; shippedRevision?: string; problem?: string };
 export type MachineConfig = {
-  revisions: Record<SurfaceKey, number>; surfaces: Surfaces; projects: Record<string, { routing?: RoutingRules; ceiling?: Ceiling; mcp?: ProjectMcp; revisions?: Partial<Record<SurfaceKey,number>> }>;
+  revisions: Record<Exclude<SurfaceKey, "auxiliary_models">, number> & Partial<Record<"auxiliary_models", number>>; surfaces: Surfaces; projects: Record<string, { routing?: RoutingRules; ceiling?: Ceiling; mcp?: ProjectMcp; revisions?: Partial<Record<SurfaceKey,number>> }>;
   active: string | null; interrupted: boolean; unavailable: string | null; profiles: Profile[];
+  presetReview?: PresetReview;
+  auxiliaryModels?: { options: (Pick<AuxiliaryModelChoice, "engine" | "model"> & { efforts: AuxiliaryModelChoice["effort"][] })[]; automatic: AuxiliaryModelChoice | null; problem?: string };
   catalogue: Record<EngineKey, EngineCatalogue>; quotaObserved: Record<EngineKey, { window: string; percent: number; windowMinutes?: number; connectionId?: string }[]>;
   mcpObserved: Record<string, McpObservation>; setup: Record<EngineKey, EngineSetup>; files: ConfigFiles;
 };
@@ -238,6 +248,10 @@ export type TaskSpend = {
   sessions: number; turns: number; reportedTurns: number; tokens: number | null;
   engines: { engine: string; model: string; modelLabel?: string; sessions: number; turns: number; reportedTurns: number; tokens: number | null }[];
   lastFailures: string[];
+  /** Unix milliseconds until which the runtime is deliberately waiting before an infrastructure retry. */
+  retryNotBefore?: number | null;
+  /** Exact engine connection that lost authorization, as observed by the runtime. */
+  authIncident?: { engine: EngineKey; model?: string | null; connectionId?: string | null; at: number } | null;
 };
 /** The route and access of one task. Machine defaults fill a new task; changing them here never touches other tasks. */
 export type TaskSettings = { model: string; effort: string; mode: "development" | "guarded" | "auto"; language: "auto" | "en" | "ru" };
@@ -563,6 +577,8 @@ export type WorkspaceCommand =
   | { type: "delete_profile"; machineId: string; profileId: string }
   | { type: "apply_preset"; machineId: string }
   | { type: "reset_preset"; machineId: string; confirmed: boolean }
+  | ({ type: "apply_preset_differences"; machineId: string; ids: string[] } & PresetReviewBasis)
+  | ({ type: "dismiss_preset_review"; machineId: string } & PresetReviewBasis)
   | { type: "migrate_policy"; machineId: string; confirmed: boolean }
   | { type: "record_mcp_tools"; machineId: string; server: string; observation: McpObservation | null }
   | { type: "rename_connection"; machineId: string; connectionId: string; name: string }

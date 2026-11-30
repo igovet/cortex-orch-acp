@@ -350,6 +350,16 @@ pub fn run(channel: &Channel, backend: &str, phase: &str, close_cycles: u32) -> 
             // Coordinator is a group inside Defaults, not a navigation tab. Returning through
             // the Defaults link keeps the check on the owner-visible settings route.
             click("Defaults", "Exact default route", &["link"], false)?;
+            // The exact route's value can sit below the viewport when the preset
+            // section grows. Tab from the focused Defaults heading so WebKit
+            // scrolls the actual controls into view without changing any setting.
+            for _ in 0..32 {
+                if coordinator_visible(&input.nodes()?) {
+                    break;
+                }
+                input.key("Tab")?;
+                sleep_ms(80);
+            }
             wait("saved coordinator model and effort in Settings", || {
                 Ok(coordinator_visible(&input.nodes()?))
             })?;

@@ -23,6 +23,8 @@ mod keyring;
 pub(crate) mod opencode_engine;
 #[path = "config_preset.rs"]
 mod preset;
+#[path = "config_preset_review.rs"]
+mod preset_review;
 #[path = "config_profiles.rs"]
 mod profiles;
 
@@ -37,12 +39,21 @@ pub(super) fn seed_default_profile(
     profiles::seed_default(bytes, now)
 }
 
+/// Canonical baseline bytes for the first-run host seeder. This function
+/// neither reads nor changes owner settings.
+pub fn bundled_preset_baseline() -> std::io::Result<Vec<u8>> {
+    let [routing, defaults] = preset::payloads().map_err(|e| std::io::Error::other(e.code))?;
+    Ok(preset_review::baseline_body([&routing, &defaults]))
+}
+
 fn unavailable(message: &'static str) -> Refused {
     refuse("config_action_unavailable", message)
 }
-const ACTIONS: [&str; 7] = [
+const ACTIONS: [&str; 9] = [
     "apply_default_preset",
     "reset_default_preset",
+    "apply_preset_differences",
+    "dismiss_preset_review",
     "refresh",
     "connection_update",
     "install_engine",
@@ -100,6 +111,8 @@ pub(super) fn action(
         Some("connection_update") => update(config, params, &cortex_core::now(), write::replace),
         Some("reset_default_preset") => preset::reset(config, params),
         Some("apply_default_preset") => apply::apply(config),
+        Some("apply_preset_differences") => preset_review::apply(config, params),
+        Some("dismiss_preset_review") => preset_review::dismiss(config, params),
         Some("refresh") => management_refresh(config),
         Some("install_engine" | "onboard_opencode") if install::refusal(params).is_some() => {
             Err(install::refusal(params).unwrap())
@@ -169,6 +182,10 @@ pub(super) fn management_preset_snapshot(config: &crate::Config) -> Result<Value
 }
 pub(super) fn management_preset_reset(config: &crate::Config, expected: &str) -> Result<Value> {
     preset::reset_expected(config, expected)
+}
+/// The shipped preset compared with the owner's files, for `config.read`.
+pub(super) fn preset_review_view(config: &crate::Config) -> Value {
+    preset_review::view(config)
 }
 pub(super) fn management_preset_apply(config: &crate::Config) -> Result<Value> {
     apply::apply_management(config)

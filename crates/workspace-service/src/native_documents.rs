@@ -4,7 +4,7 @@ use cortex_core::{
     channels::{self, Credential, Identity},
     deliverables::{bound_report_for_consumer, BoundReport},
     lifecycle::{self, waits},
-    store::documents::{ContentPage, Publication, Publisher},
+    store::documents::{Catalogue, ContentPage, Publication, Publisher, ReportMetadata},
     CoreError, CoreResult, Store,
 };
 use rusqlite::OptionalExtension;
@@ -97,7 +97,7 @@ fn page(id_key: &str, id: &str, p: ContentPage) -> Value {
     v[id_key] = json!(id);
     v
 }
-fn report_id(args: &Value) -> CoreResult<String> {
+pub(super) fn report_id(args: &Value) -> CoreResult<String> {
     if let Some(id) = args["report_id"].as_str() {
         return Ok(id.into());
     }
@@ -111,6 +111,71 @@ fn report_id(args: &Value) -> CoreResult<String> {
     }
     // Publisher validates the task, selected report and content fingerprint.
     Ok(format!("r_{}", parts[2]))
+}
+
+/// Project-scoped immutable catalogue. Each report keeps its producer task ID
+/// so a caller can immediately open the exact document. The cursor binds the
+/// caller and snapshot ceiling, while the store remains the authorization
+/// boundary for the registered project.
+fn project_report_list(
+    store: &Store,
+    i: &Identity,
+    cursor: Option<&str>,
+    count: usize,
+) -> CoreResult<Catalogue> {
+    if count == 0 || count > 100 {
+        return Err(CoreError::Refused("number_out_of_bounds"));
+    }
+    let binding = digest(
+        serde_json::to_string(&(&i.task, &i.principal, &i.attempt, i.epoch)).unwrap().as_bytes(),
+    )[..24]
+        .to_owned();
+    let (before, high) = if let Some(cursor) = cursor {
+        let parts: Vec<_> = cursor.split('.').collect();
+        if parts.len() != 4 || parts[0] != "lp" || parts[1] != binding {
+            return Err(CoreError::Refused("invalid_cursor"));
+        }
+        let before = parts[2].parse::<i64>().map_err(|_| CoreError::Refused("invalid_cursor"))?;
+        let high = parts[3].parse::<i64>().map_err(|_| CoreError::Refused("invalid_cursor"))?;
+        if before < 1 || high < 0 || before > high.saturating_add(1) {
+            return Err(CoreError::Refused("invalid_cursor"));
+        }
+        (before, high)
+    } else {
+        let high = store.read(|db| Ok(db.query_row(
+            "SELECT coalesce(max(e.sequence),0) FROM editions e JOIN reports r ON r.id=e.report_id WHERE r.kind IN ('report','pipeline')",
+            [], |r| r.get::<_, i64>(0))?))?;
+        (high.saturating_add(1), high)
+    };
+    let rows = store.read(|db| {
+        let mut stmt = db.prepare(
+            "SELECT r.id,r.task_id,r.kind,e.title,e.summary,e.author,e.digest,e.size_bytes,
+             coalesce(p.source_revision,0),coalesce(p.artifacts,'[]'),e.sequence
+             FROM reports r JOIN editions e ON e.report_id=r.id
+             LEFT JOIN report_provenance p ON p.edition_sequence=e.sequence
+             WHERE r.kind IN ('report','pipeline')
+               AND e.sequence=(SELECT max(sequence) FROM editions WHERE report_id=r.id AND sequence<=?)
+               AND e.sequence<? ORDER BY e.sequence DESC LIMIT ?",
+        )?;
+        let mut rows = stmt.query((high, before, (count + 1) as i64))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push((row.get::<_, String>(0)?, row.get::<_, String>(1)?, ReportMetadata {
+                report_id: row.get(0)?, kind: row.get(2)?, title: row.get(3)?, summary: row.get(4)?,
+                author: row.get(5)?, sha256: row.get(6)?, size_bytes: row.get::<_, i64>(7)? as u64,
+                source_revision: row.get(8)?, artifacts: serde_json::from_str(&row.get::<_, String>(9)?)?,
+            }, row.get::<_, i64>(10)?));
+        }
+        Ok(out)
+    })?;
+    let more = rows.len() > count;
+    let mut rows = rows;
+    rows.truncate(count);
+    let next_cursor = if more {
+        Some(format!("lp.{binding}.{}.{}", rows.last().unwrap().3, high))
+    } else { None };
+    let reports = rows.into_iter().map(|(_, _, report, _)| report).collect();
+    Ok(Catalogue { reports, next_cursor })
 }
 fn discover(i: &Identity, args: &Value) -> CoreResult<Value> {
     let tools = catalogue(i)?;
@@ -209,20 +274,37 @@ fn read_report(
     } else {
         report_id(args)?
     };
-    let bound = store.read(|db| {
+    let (bound, published_task) = store.read(|db| {
         let local: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM reports WHERE task_id=? AND id=?)",
-            (&i.task, &id),
-            |r| r.get(0),
+            (&i.task, &id), |r| r.get(0),
         )?;
         if local {
-            return Ok(None);
+            return Ok((None, None));
         }
-        bound_report_for_consumer(store, db, &i.task, &id)
+        let bound = bound_report_for_consumer(store, db, &i.task, &id)?;
+        if bound.is_some() {
+            return Ok((bound, None));
+        }
+        // Published reports are project-scoped documents. The store is already
+        // private to one project, so a report discovered through the project's
+        // catalogue or related-read surface may be read directly by any
+        // coordinator or worker. Drafts and other private document kinds never
+        // enter this path.
+        let task: Option<String> = db
+            .query_row(
+                "SELECT task_id FROM reports WHERE id=? AND kind IN ('report','pipeline')",
+                [&id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok((None, task))
     })?;
     let report_task = bound
         .as_ref()
-        .map_or(i.task.as_str(), |report| report.task_id.as_str());
+        .map(|report| report.task_id.as_str())
+        .or(published_task.as_deref())
+        .unwrap_or(i.task.as_str());
     let p = match start {
         Some(start) => publisher.immutable_report_from(report_task, &id, start, count)?,
         None if bound.is_some() => {
@@ -262,7 +344,14 @@ fn read_report(
     })?;
     value["created_at"] = json!(created);
     value["updated_at"] = json!(updated);
+    value["task_id"] = json!(report_task);
     value["source_attachments"] = source_attachments(store, report_task, &id)?;
+    if bound.is_none() && published_task.is_some() {
+        // A published report from another task is a background read. It is
+        // immutable project context and must not satisfy or create a receipt
+        // in the caller's task.
+        value["_external_report"] = json!(true);
+    }
     for (k, v) in metadata.as_object().unwrap() {
         value[k] = v.clone();
     }
@@ -292,16 +381,23 @@ fn read(store: &Store, i: &Identity, name: &str, args: &Value) -> CoreResult<Val
             Ok(value)
         }
         "list_reports" => {
-            let reports = publisher.list(&i.task, cursor, count)?;
+            let project_scope = args["scope"].as_str() == Some("project");
+            let reports = if project_scope {
+                project_report_list(store, i, cursor, count)?
+            } else {
+                publisher.list(&i.task, cursor, count)?
+            };
             let mut metadata = serde_json::to_value(&reports.reports)?;
             for report in metadata.as_array_mut().unwrap() {
-                let (created,updated)=store.read(|db|Ok(db.query_row(
-                    "SELECT r.created_at,e.updated_at FROM reports r JOIN editions e ON e.report_id=r.id
-                     WHERE r.id=? AND r.task_id=? ORDER BY e.sequence DESC LIMIT 1",
-                    (text(report,"report_id")?,&i.task),|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?))?;
+                let (report_task_owned, created, updated) = store.read(|db| Ok(db.query_row(
+                    "SELECT r.task_id,r.created_at,e.updated_at FROM reports r JOIN editions e ON e.report_id=r.id
+                     WHERE r.id=? ORDER BY e.sequence DESC LIMIT 1",
+                    [text(report, "report_id")?], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?))?;
+                let report_task = report_task_owned.as_str();
+                if project_scope { report["task_id"] = json!(report_task); }
                 report["created_at"] = json!(created);
                 report["updated_at"] = json!(updated);
-                let attachments = source_attachments(store, &i.task, text(report, "report_id")?)?;
+                let attachments = source_attachments(store, report_task, text(report, "report_id")?)?;
                 report["source_attachments"] = attachments;
             }
             let drafts = publisher.own_drafts(
@@ -351,7 +447,7 @@ fn read(store: &Store, i: &Identity, name: &str, args: &Value) -> CoreResult<Val
         _ => Err(CoreError::Refused("tool_refused")),
     }
 }
-fn finish(store: &Store, i: &Identity, name: &str, mut value: Value) -> CoreResult<Value> {
+pub(super) fn finish(store: &Store, i: &Identity, name: &str, mut value: Value) -> CoreResult<Value> {
     let tools = catalogue(i)?;
     let tool = tools
         .iter()
@@ -413,6 +509,39 @@ impl PageReceipt {
         Ok(())
     }
 }
+/// Resolve a published report in the Workspace without turning a background
+/// read into evidence for the caller's task. Both execution lanes call here.
+pub(super) fn workspace_read_tool(
+    store: &Store, state: Option<&std::path::Path>, c: &Credential, i: &Identity,
+    name: &str, args: &Value,
+) -> CoreResult<(Value, Option<PageReceipt>)> {
+    if name != "read_report" {
+        return read_tool(store, c, i, name, args);
+    }
+    let project = args["project_id"].as_str();
+    let explicit_foreign = if let Some(project) = project {
+        authenticate(store, c, i)?;
+        validate(i, name, args)?;
+        if args["report_id"].is_null() && args["cursor"].is_null() {
+            return Err(CoreError::Refused("invalid_arguments"));
+        }
+        !store.read(|db| Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspace_projects WHERE project_id=? AND project_root=? AND activated_by=?)",
+            (project, store.key().checkout_root().to_str(), crate::actor()), |r| r.get::<_, bool>(0),
+        )?))?
+    } else { false };
+    if !explicit_foreign {
+        match read_tool(store, c, i, name, args) {
+            Err(e) if e.code() == "not_found" && state.is_some() && project.is_none() => {}
+            other => return other,
+        }
+    }
+    let state = state.ok_or(CoreError::Refused("related_workspace_registry_unavailable"))?;
+    let value = crate::native_related::read_report_content(store, state, i, args)?;
+    authenticate(store, c, i)?;
+    Ok((finish(store, i, name, value)?, None))
+}
+
 /// An authenticated, schema-checked read tool, with no write of its own: the reply
 /// before any oversized-output deferral, and the page receipt the caller records
 /// (`read_report`). On a reader-pool store, an operation that needs a write (a crash
@@ -427,11 +556,12 @@ pub(super) fn read_tool(
 ) -> CoreResult<(Value, Option<PageReceipt>)> {
     authenticate(store, c, i)?;
     validate(i, name, args)?;
-    let (value, bound) = if name == "read_report" {
+    let (mut value, bound) = if name == "read_report" {
         read_report(store, i, args)?
     } else {
         (read(store, i, name, args)?, None)
     };
+    let external_report = value.as_object_mut().and_then(|v| v.remove("_external_report")).is_some();
     let value = finish(store, i, name, value)?;
     store.read(|db| {
         let current = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
@@ -458,7 +588,7 @@ pub(super) fn read_tool(
         args["cursor"].as_str().map(cortex_core::store::documents::report_cursor_offset)
             .transpose()?.or(args["start"].as_u64()).unwrap_or(0)
     } else { 0 };
-    let receipt = (name == "read_report" && !report_id.is_empty()).then(|| {
+    let receipt = (name == "read_report" && !report_id.is_empty() && !external_report).then(|| {
         let mut payload = json!({
             "channel_id": c.channel_id,
             "assignment_ref": i.assignment,
@@ -636,7 +766,14 @@ pub(super) fn execute(
 pub(super) fn execute_read(
     store: &Store, c: &Credential, i: &Identity, name: &str, args: &Value, batched: bool,
 ) -> CoreResult<Value> {
-    let (value, receipt) = read_tool(store, c, i, name, args)?;
+    execute_workspace_read(store, None, c, i, name, args, batched)
+}
+
+pub(super) fn execute_workspace_read(
+    store: &Store, state: Option<&std::path::Path>, c: &Credential,
+    i: &Identity, name: &str, args: &Value, batched: bool,
+) -> CoreResult<Value> {
+    let (value, receipt) = workspace_read_tool(store, state, c, i, name, args)?;
     if let Some(receipt) = receipt {
         if receipt.required() && batched {
             return Err(CoreError::Refused("required_report_direct_read"));
@@ -720,6 +857,46 @@ mod tests {
             "discovery_cursor_stale"
         );
         assert!(discover(&i, &json!({"name":"command_run"})).is_err());
+    }
+
+    #[test]
+    fn published_report_from_another_task_is_readable_in_the_same_project_store() {
+        let tmp = std::env::temp_dir().join(format!("cross-task-report-{}", crate::identity().unwrap()));
+        std::fs::create_dir(&tmp).unwrap();
+        let key = cortex_core::ProjectKey::new(&tmp, cortex_core::StoreChannel::Dev).unwrap();
+        let store = Store::open(key, cortex_core::OpenMode::Initialize).unwrap();
+        let machine = cortex_core::lifecycle::TaskMachine::new(&store);
+        machine.create("t", "reader", "owner").unwrap();
+        machine.create("other", "producer", "owner").unwrap();
+        let publisher = Publisher::new(&store);
+        let draft = publisher.create_draft("other", "producer", "general", "report").unwrap();
+        let body = format!("{}\n\nPublished evidence", draft.markdown.lines().next().unwrap());
+        publisher.write_draft("other", "producer", &draft.draft_id, &body).unwrap();
+        let published = publisher.publish(
+            "other", "producer", &draft.draft_id, "report",
+            Publication { title: "Report", summary: "Evidence", author: "producer", source_revision: 0, artifacts: json!([]) },
+        ).unwrap();
+        let value = read_report(&store, &identity(), &json!({"report_id":published.report_id})).unwrap().0;
+        assert_eq!(value["markdown"].as_str().unwrap(), body);
+        assert_eq!(value["task_id"], "other");
+
+        let draft2 = publisher.create_draft("t", "p", "general", "report").unwrap();
+        let body2 = format!("{}\n\nCurrent evidence", draft2.markdown.lines().next().unwrap());
+        publisher.write_draft("t", "p", &draft2.draft_id, &body2).unwrap();
+        let published2 = publisher.publish(
+            "t", "p", &draft2.draft_id, "report",
+            Publication { title: "Current", summary: "Current evidence", author: "reader", source_revision: 0, artifacts: json!([]) },
+        ).unwrap();
+        let first = read(&store, &identity(), "list_reports", &json!({"scope":"project","limit":1})).unwrap();
+        let first_reports = first["reports"].as_array().unwrap();
+        assert_eq!(first_reports.len(), 1);
+        assert!(first_reports[0]["task_id"].is_string());
+        let cursor = first["next_cursor"].as_str().expect("second report page");
+        let second = read(&store, &identity(), "list_reports", &json!({"scope":"project","limit":1,"cursor":cursor})).unwrap();
+        assert_eq!(second["reports"].as_array().unwrap().len(), 1);
+        assert_ne!(first_reports[0]["report_id"], second["reports"][0]["report_id"]);
+        assert!(read(&store, &identity(), "list_reports", &json!({"scope":"project","limit":1,"cursor":"lp.invalid"})).is_err());
+        assert!(published2.report_id != published.report_id);
     }
 }
 

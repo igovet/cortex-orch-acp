@@ -1,6 +1,5 @@
 import { createEffect, createMemo, createSignal, createUniqueId, For, on, onCleanup, Show, type JSX } from "solid-js";
 import { capabilityOf, type Attachment, type Check, type WorkspaceCommand } from "@cortex/workspace-domain";
-import { attachmentPreview } from "./attachments";
 import { draftNotice, WRITING_CHANGES } from "./copy";
 import { autoGrow } from "./autogrow";
 import { EditTask } from "./task-edit";
@@ -11,7 +10,7 @@ import { createRequestFeedback, REQUESTING, RequestStatus } from "./request-feed
 import { I, MenuItem, Modal, Pop, useWantOverview } from "./kit";
 import { ActionBar, Row, Whole } from "./layout";
 import { behindTarget, checksLine, conflictFacts, fileName, mergeControls, finishBlocked, needsOverride, repoOf, targetOptions, taskCheckout, worktreeWork } from "./review-model";
-import { automaticFinishOffer, clock, ownerHold, sameBranch } from "./selectors";
+import { automaticFinishBranch, automaticFinishOffer, clock, ownerHold, sameBranch } from "./selectors";
 import { same as sameData } from "./stable";
 import { acceptBlocked } from "./review-model";
 import { CHECK_ICON } from "./worker";
@@ -71,7 +70,8 @@ function Accept(props: { d: Of<"accept">; onClose: () => void }) {
     // The service decided that this hold asks for the finish; the approval stays bound to the exact result shown.
     if (consent) {
       const r = view().task.result, hold = ownerHold(view());
-      return hold?.actions.includes("allow_finish") && r?.digest === consent.digest && r.sourceVersion === consent.sourceVersion && view().target === consent.targetBranch
+      return hold?.actions.includes("allow_finish") && hold.sprintId === consent.sprintId && r?.digest === consent.digest &&
+        r.sourceVersion === consent.sourceVersion && automaticFinishBranch(view()) === consent.targetBranch
         ? null : "This result or target changed. Close and reopen the approval.";
     }
     // Hybrid: the queue asks for the owner's acceptance of this result with its recorded checks.
@@ -96,7 +96,7 @@ function Accept(props: { d: Of<"accept">; onClose: () => void }) {
         <div class="pre ws-rows"><For each={shownChecks()}>{c => <ReviewCheckRow check={c} />}</For></div>
       </Show>
       <Show when={automaticFinish()} fallback={<label class="ck"><input type="checkbox" checked={sure()} onChange={e => setSure(e.currentTarget.checked)} /><span>I accept v{r().version} knowing these checks did not pass<span class="hint ws-block">They stay on the record, and acceptance applies to exactly this version.</span></span></label>}>
-        <div class="note-box plain"><I n="check-circle" s={14} /><span>Allow Automatic to verify this exact result, commit the task's local changes on <span class="mono">{automaticFinish()!.targetBranch ?? "the current branch"}</span>, and close the task after verification succeeds. No push, merge, or other result is included.</span></div>
+        <div class="note-box plain"><I n="check-circle" s={14} /><span>Allow Automatic to verify this exact result, commit the task's local changes on <span class="mono">{automaticFinish()!.targetBranch}</span>, and close the task after verification succeeds. No push, merge, or other result is included.</span></div>
         <label class="ck"><input type="checkbox" checked={sure()} onChange={e => setSure(e.currentTarget.checked)} /><span>I approve this Automatic finish for result v{initial.version}<span class="hint ws-block">Open or skipped checks remain recorded and are not silently marked passed.</span></span></label>
       </Show>
     </div>
@@ -330,29 +330,6 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
       <button class="btn btn-line btn-lg" data-autofocus onClick={() => props.onClose()}>Cancel</button>
       <button class="btn btn-primary btn-lg" aria-label={label()} aria-disabled={blocked() ? "true" : undefined} data-why={blocked() ?? undefined} onClick={e => { if (!blocked()) confirm(e); }}>
         <Show when={same() || how() === "squash"} fallback={label()}>{same() ? "Confirm commit to " : pending() ? `Accept v${t().result?.version} and merge into ` : "Confirm merge into "}<span class="l-branch">{target()}</span></Show></button></ActionBar>
-  </>;
-}
-
-/** A saved attachment: an image shows here, and anything can be saved as a copy. Nothing is executed or handed to another program. */
-function AttachmentView(props: { d: Of<"attachment">; onClose: () => void }) {
-  const ws = useWs();
-  const [saved, setSaved] = createSignal(""), [failure, setFailure] = createSignal(""), [saving, setSaving] = createSignal(false);
-  const preview = () => attachmentPreview(props.d.file);
-  const save = async () => {
-    if (saving()) return;
-    setSaving(true); setSaved(""); setFailure("");
-    try { const where = await ws.store.saveAttachment(props.d.file); if (where.path) setSaved(`Saved to ${where.path}.`); }
-    catch (e) { setFailure(e instanceof Error ? e.message : "The file could not be saved."); }
-    finally { setSaving(false); }
-  };
-  return <>
-    <Head title={props.d.file.name} close="Close" onClose={props.onClose} />
-    <div class="dlg-b">
-      <Show when={preview()} fallback={<div class="cap muted">{ws.store.canSaveAttachment() ? "There is no preview for this kind of file. Save a copy to open it." : "There is no preview for this kind of file."}</div>}>{src => <img class="ws-att-big" src={src()} alt={props.d.file.name} />}</Show>
-      <Show when={saved()}><div class="cap muted" role="status">{saved()}</div></Show>
-      <Show when={failure()}><div class="cap st-warn" role="alert">{failure()}</div></Show>
-    </div>
-    <ActionBar place="dialog"><button class="btn btn-line btn-lg" data-autofocus onClick={() => props.onClose()}>Close</button><Show when={ws.store.canSaveAttachment()}><button class="btn btn-primary btn-lg" aria-disabled={saving() ? "true" : undefined} data-why={saving() ? "Saving this file" : undefined} onClick={() => void save()}>Save a copy</button></Show></ActionBar>
   </>;
 }
 
@@ -595,7 +572,6 @@ export function ReviewDialogs() {
     <Modal open={open("edit-task")} onClose={close} label="Edit task"><Show when={of("edit-task")} keyed>{x => <EditTask taskId={x.taskId} onClose={close} />}</Show></Modal>
     <Modal open={open("accept")} onClose={close} label={of("accept")?.automaticFinish ? "Allow Automatic to finish" : "Accept with open checks"}><Show when={of("accept")} keyed>{x => <Accept d={x} onClose={close} />}</Show></Modal>
     <Modal open={open("changes")} onClose={close} label="Request changes"><Show when={of("changes")} keyed>{x => <Changes d={x} onClose={close} />}</Show></Modal>
-    <Modal open={open("attachment")} onClose={close} label="Attachment"><Show when={of("attachment")} keyed>{x => <AttachmentView d={x} onClose={close} />}</Show></Modal>
     <Modal open={open("merge")} onClose={close} label="Finish task" class="wide"><Show when={of("merge")} keyed>{x => <Merge d={x} onClose={close} />}</Show></Modal>
     <Modal open={open("cortex")} onClose={close} label="Resolve automatically"><Show when={of("cortex")} keyed>{x => <AutoResolve d={x} onClose={close} />}</Show></Modal>
     <Modal open={open("delete")} onClose={close} label="Delete worktree"><Show when={of("delete")} keyed>{x => <DeleteWorktree d={x} onClose={close} />}</Show></Modal>

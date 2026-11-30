@@ -500,7 +500,7 @@ fn combined_model_option(
     decorate(&mut option, description, state, revision);
     Some(option)
 }
-fn effort_rank(value: &str) -> (usize, String) {
+pub(super) fn effort_rank(value: &str) -> (usize, String) {
     let folded = value.to_lowercase();
     (
         EFFORTS

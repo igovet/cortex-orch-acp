@@ -353,7 +353,7 @@ async fn a_started_task_can_still_be_renamed() {
     );
     assert_eq!(
         serde_json::from_str::<Value>(&options).unwrap(),
-        json!({"draftTitle":"Started name"})
+        json!({"draftTitle":"Started name","startedRenameMarker":1})
     );
     let read = f
         .service

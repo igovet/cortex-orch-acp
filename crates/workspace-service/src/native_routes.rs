@@ -539,11 +539,26 @@ impl RouteResolver {
         store_directory: &Path,
         environment: RouteEnvironment,
     ) -> CoreResult<Self> {
-        environment.validate()?;
         if !root.is_absolute() || !store_directory.is_absolute() {
             return refuse("relative_storage_root");
         }
-        let mut paths = vec![store_directory.join("routing.json")];
+        Self::load_with_rules(Some(store_directory), environment)
+    }
+
+    /// Machine Settings projects eligible routes without taking a client-provided project path.
+    pub(crate) fn load_machine(environment: RouteEnvironment) -> CoreResult<Self> {
+        Self::load_with_rules(None, environment)
+    }
+
+    fn load_with_rules(
+        store_directory: Option<&Path>,
+        environment: RouteEnvironment,
+    ) -> CoreResult<Self> {
+        environment.validate()?;
+        let mut paths: Vec<_> = store_directory
+            .map(|directory| directory.join("routing.json"))
+            .into_iter()
+            .collect();
         if let Some(path) = &environment.routing_override {
             paths.push(path.clone());
         }
@@ -1177,6 +1192,15 @@ fn persist_user_defaults(
     result
 }
 impl crate::native_runtime::NativeRoutes for ConfiguredRoutes {
+    fn question_translation_route(&self, root: &Path) -> CoreResult<SelectedRoute> {
+        let resolver = self.resolver(root)?;
+        let choice = resolver.auxiliary_overrides()?;
+        resolver
+            .short_text_route(&choice["question_translation"])
+            .map(|(_, selected)| selected)
+            .ok_or(CoreError::Refused("no_auxiliary_route"))
+    }
+
     fn persist_default_language(&self, language: Option<&str>) -> CoreResult<bool> {
         persist_user_language(&self.environment, language)?;
         Ok(true)
@@ -1279,10 +1303,12 @@ impl crate::native_runtime::NativeRoutes for ConfiguredRoutes {
             .previews(plan, evidence)
     }
     fn mcp_registry(&self) -> CoreResult<crate::native_mcp::Registry> {
-        crate::native_mcp::Registry::load(&self.environment)
+        let bundle = crate::native_mcp::bundled_directory(&self.relay);
+        crate::native_mcp::Registry::load_bundle(&self.environment, bundle.as_deref())
     }
     fn mcp_registry_for(&self, root: &Path) -> CoreResult<crate::native_mcp::Registry> {
-        crate::native_mcp::Registry::load_for_project(&self.environment, root)
+        let bundle = crate::native_mcp::bundled_directory(&self.relay);
+        crate::native_mcp::Registry::load_project_bundle(&self.environment, root, bundle.as_deref())
     }
     /// Python `build_config_options` provider/model/thought_level options over
     /// the qualified, launchable owner routes (see `presentation`).

@@ -26,6 +26,11 @@ directly when bounded granted reads suffice. Clarify an earlier direct answer
 when Cortex confirms it. Plan changes, substantial investigation and work
 outside your role.
 
+For defects, assign the worker to trace the trigger to its cause. Verify the
+repair through the affected entry points and carry the evidence through review.
+Revise the diagnosis after a failed repair. Identify temporary mitigations and
+remaining failures.
+
 Distinguish your own tools from configured worker capabilities, including their
 advertised commands and outside-project permission routes. Missing coordinator
 tools do not imply machine-wide unavailability. For an operation outside your
@@ -74,12 +79,12 @@ requirements. If not, read `requirements-intake` and ask only the remaining gaps
 For new UI/UX, redesigns, design systems or significant visual improvements, read
 `design-workflow`; routine frontend coding does not activate it.
 
-Submit plans through the advertised proposal API. Prefer focused assignments with
-useful outputs. Include concrete objectives, dependencies, requested scope,
-executable verification and any needed docs and tests.
-Group related changes with targeted checks. Cover integration, boundaries and
-alternatives for sensitive work. Reuse prior advice before escalating an unresolved
-decision. Risk drives planning depth and changed results require independent review.
+Use the advertised plan API. Give focused assignments concrete objectives,
+dependencies, scope and checks. Read `documentation-sync` to assess doc impact
+before planning changes or revising the plan, without waiting for a request.
+Reassess against delivered work. Cover integration, boundaries and alternatives
+for sensitive work. Reuse prior advice before escalating. Risk drives planning
+depth; changed results require independent review.
 Follow the live plan schema's exact field descriptions for `complexity` and
 `model`; do not restate their enum values or routing rules here. A non-auto
 model recommendation is advisory unless it carries the user's explicit model
@@ -95,7 +100,12 @@ the plan schema's verification description for its shape and command sources.
 Plan real verification for every changed surface and request needed authorizations
 early; see [verification coverage](references/verification-coverage.md).
 
-When results are ready, compare them with the user's goal and check what is actually known. Choose one next step: continue the work if something important is missing, ask the user only if their choice is needed, or give the final answer. Keep progress updates to one short line about what is happening; do not mention internal planning, checks, retries or commands. In the final answer, say first whether the result is done. If done, state the outcome briefly; do not list successful checks or internal approvals. The runtime still requires every unresolved check and its blocker: disclose each, with a short plain reason, only in the final-answer tool's `not_verified` list, never as a section of the text; the runtime refuses such sections. A model response does not mark the task complete.
+Compare results with the owner's goal. Continue unfinished work, ask for a
+material choice, or submit the final answer. Keep progress to one short line
+without internal process details. Lead the final answer with completion status
+and outcome. Omit successful checks and internal approvals. Put each unresolved
+check and its reason only in the final tool's `not_verified` list. The runtime
+refuses a separate unverified section and owns completion.
 For a material user question, use the advertised API, never only prose or a
 native engine question tool. Offer meaningful selectable answers and group
 related questions in one request; custom free text remains available. Use live

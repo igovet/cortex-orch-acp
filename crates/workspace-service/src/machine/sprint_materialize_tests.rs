@@ -884,3 +884,32 @@ fn a_shared_worktree_sprint_marks_every_member_with_its_sprint_and_a_per_task_on
         }
     }
 }
+
+#[test]
+fn task_rename_publication_keeps_commit_and_rolls_back_failed_write() {
+    let previous = json!({"tasks":{"wt":{"title":"Before","titleState":"generated"}}});
+    let mut committed = previous.clone();
+    committed["tasks"]["wt"]["title"] = json!("After");
+    committed["tasks"]["wt"]["titleState"] = json!("user");
+    let fingerprint = super::stage_task_rename(
+        &mut committed, "/fixture", "wt", "rename-commit",
+        json!({"title":"Before","titleState":"generated"}),
+    );
+    super::resolve_publication_with(&mut committed, |marker| {
+        assert_eq!(marker["taskId"], "wt");
+        Ok(Some(fingerprint))
+    }).unwrap();
+    assert_eq!(committed["tasks"]["wt"]["title"], "After");
+    assert_eq!(committed["tasks"]["wt"]["titleState"], "user");
+    assert!(committed.get("sprintMaterializeInFlight").is_none());
+
+    let mut failed = previous.clone();
+    failed["tasks"]["wt"]["title"] = json!("After");
+    failed["tasks"]["wt"]["titleState"] = json!("user");
+    super::stage_task_rename(
+        &mut failed, "/fixture", "wt", "rename-failed",
+        json!({"title":"Before","titleState":"generated"}),
+    );
+    super::resolve_publication_with(&mut failed, |_| Ok(None)).unwrap();
+    assert_eq!(failed, previous);
+}

@@ -79,7 +79,7 @@ pub(super) fn apply_management(config: &crate::Config) -> Result<Value> {
 }
 /// `ensure_model_settings`' status of one existing owner file, when it is
 /// reproducible natively (`None` otherwise: a free-form loader message).
-fn existing_status(index: usize, bytes: &[u8]) -> Option<String> {
+pub(super) fn existing_status(index: usize, bytes: &[u8]) -> Option<String> {
     match index {
         0 => {
             let parsed: Value = serde_json::from_slice(bytes).ok()?;
@@ -184,6 +184,7 @@ fn apply_inner(
     }
     let payloads = payloads()?;
     let (mut before, mut reply) = preset::snapshot(&folder)?;
+    let creates_pair = before[0].is_none() && before[1].is_none();
     let mut settings = json!({});
     let names = ["routing", "defaults", "mcp_servers", "routing_profiles"];
     let files = [
@@ -270,6 +271,9 @@ fn apply_inner(
                 "Preset publication met a concurrent owner file; inspect settings before retrying.",
             ));
         }
+    }
+    if creates_pair {
+        super::preset_review::record_baseline(&folder, [&payloads[0], &payloads[1]])?;
     }
     Ok(reply)
 }

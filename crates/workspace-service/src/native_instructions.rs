@@ -102,7 +102,11 @@ pub(crate) fn supports(stage: Option<&str>, name: &str) -> bool {
         | "scope_request"
         | "escalation_request"
         | "sprint_plan_submit"
-        | "sprint_revision_submit" => true,
+        | "sprint_revision_submit"
+        | crate::native_release_verification::TOOL
+        | crate::native_related::TOOL
+        | crate::native_task_proposals::CREATE
+        | crate::native_task_proposals::EDIT => true,
         "result_submit" | "command_wait" | "external_job_wait" => {
             matches!(stage, Some("execution" | "review"))
         }
@@ -237,6 +241,7 @@ pub(crate) fn compose(name: &str, stage: Option<&str>, engine: EngineKind) -> Co
         let mut tools = tools;
         let priority = [
             "tools_discover",
+            "read_batch",
             "result_submit",
             "command_run",
             "command_status",
@@ -258,6 +263,13 @@ pub(crate) fn compose(name: &str, stage: Option<&str>, engine: EngineKind) -> Co
                 tool["name"].as_str().unwrap(),
                 signature(&tool["inputSchema"])
             );
+            let member_guidance = &tool["inputSchema"]["properties"]["calls"]["items"]
+                ["properties"]["arguments"]["description"];
+            if tool["name"] == "read_batch" {
+                if let Some(guidance) = member_guidance.as_str() {
+                    entry.push_str(&format!("  {guidance}\n"));
+                }
+            }
             if let Some(example) = tool["inputSchema"]["examples"].get(0) {
                 entry.push_str(&format!(
                     "  await tools.mcp__cortex__{}({example})\n",
@@ -418,6 +430,13 @@ mod tests {
         }
     }
     #[test]
+    fn coordinator_does_not_promote_worker_hypotheses_into_owner_constraints() {
+        let instructions = compose("orchestrator", None, EngineKind::Codex).unwrap();
+        assert!(instructions.contains("Keep owner constraints separate from worker hypotheses"));
+        assert!(instructions.contains("Do not promote a worker's requested prerequisite"));
+        assert!(instructions.contains("do not repeat the same question or invent an account-wide"));
+    }
+    #[test]
     fn russian_chat_directive_keeps_publications_english_without_owner_approval() {
         let directive = coordinator_language_directive("ru");
         assert!(directive.contains("Use Russian only for your prose in the owner’s coordinator chat feed"));
@@ -541,7 +560,11 @@ mod tests {
             .split("# Cortex tool cheat sheet")
             .nth(1)
             .unwrap();
+        assert!(sheet.contains("- read_batch:"));
+        assert!(sheet.contains("inputSchema.properties.calls.items.allOf"));
+        assert!(sheet.contains("await tools.mcp__cortex__read_batch("));
         assert!(sheet.contains("- plan_submit:"));
+        assert!(sheet.contains("- release_verification_set:"));
         assert!(sheet.contains("- read_skill:"));
         assert!(!sheet.contains("- result_submit:"));
         assert!(!sheet.contains("- command_run:"));
@@ -552,6 +575,8 @@ mod tests {
         assert!(live.contains("- steer_plan:") && live.contains("- steer_worker:"));
         assert!(!live.contains("- plan_submit:") && !live.contains("- replan_request:"));
         assert!(!live.contains("- command_run:") && !live.contains("- answer_submit:"));
+        assert!(!live.contains("- release_verification_set:"));
+        assert!(live.contains("upsert_tasks") && live.contains("cancel_tasks") && live.contains("add_outcomes"));
         let worker = compose("worker-general", Some("execution"), EngineKind::Codex).unwrap();
         assert!(worker.contains("- result_submit:"));
         assert!(worker.contains("- external_job_wait:"));

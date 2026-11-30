@@ -265,12 +265,43 @@ it.each([false, true])("authorizes Automatic to finish the displayed result from
   confirm.click(); confirm.click(); await settle();
   expect(port.commands.map(c => c.payload)).toEqual([expect.objectContaining({ type: "accept_result", taskId: "t", digest: "digest", sourceVersion: "47", automaticFinish: { sprintId: "sp", targetBranch: "main" }, openChecks: true })]);
 });
-it("expires an open finish approval when a newer source version has the same digest and display number", async () => {
+it("names and sends the working branch when no task or sprint target is saved", async () => {
+  const state = awaitingFinish(false);
+  state.tasks[0].targetBranch = "";
+  state.tasks[0].checkout = { ...state.tasks[0].checkout, branch: "master" };
+  state.sprints[0].targetBranch = null;
+  state.projects[0].defaultBranch = "main";
+  const port = await mount(state, taskPath);
+  buttons("Allow Automatic to finish…")[0].click(); await settle();
+  const dialog = document.querySelector("dialog[open]")!;
+  expect(dialog.textContent).toContain("local changes on master");
+  dialog.querySelector<HTMLInputElement>("input[type=checkbox]")!.click();
+  buttons("Allow Automatic to finish")[0].click(); await settle();
+  expect(port.commands.map(c => c.payload)).toEqual([expect.objectContaining({
+    automaticFinish: { sprintId: "sp", targetBranch: "master" },
+  })]);
+});
+
+it.each(["", "feature"])("links to branch selection when the working branch is %j and cannot be the target", async branch => {
+  const state = awaitingFinish(false);
+  state.tasks[0].checkout = { ...state.tasks[0].checkout, branch };
+  const port = await mount(state, taskPath);
+  const card = document.querySelector('[aria-label="Your decision is needed"]')!;
+  const link = [...card.querySelectorAll("a")].find(a => a.textContent === "Choose a target branch");
+  expect(link?.getAttribute("href")).toContain("sp");
+  expect(buttons("Allow Automatic to finish…")).toHaveLength(0);
+  expect(document.querySelector("dialog[open]")).toBeNull();
+  expect(port.commands).toHaveLength(0);
+});
+
+it.each(["result", "branch"])("expires an open finish approval when the %s changes", async change => {
   const state = awaitingFinish(false);
   const port = await mount(state, taskPath);
   buttons("Allow Automatic to finish…")[0].click(); await settle();
   document.querySelector<HTMLInputElement>("dialog[open] input[type=checkbox]")!.click();
-  const next = structuredClone(state); next.tasks[0].result!.sourceVersion = "48";
+  const next = structuredClone(state);
+  if (change === "result") next.tasks[0].result!.sourceVersion = "48";
+  else next.tasks[0].checkout = { ...next.tasks[0].checkout, branch: "another-branch" };
   port.emit(projection("2", next)); await settle();
   const confirm = buttons("Allow Automatic to finish")[0];
   expect(confirm.getAttribute("aria-disabled")).toBe("true");

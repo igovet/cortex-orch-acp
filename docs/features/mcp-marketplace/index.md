@@ -13,6 +13,9 @@ install action; mixed cards keep their eligible alternatives and original packag
 indexes. This does not change manual MCP, including existing registry entries,
 host Docker or package building.
 
+The [built-in Workspace servers](../../project/packaging.md#built-in-workspace-mcp-servers)
+are already installed and locked; their names are reserved in the Marketplace.
+
 All four operations are `machine.call` operations: the request is
 `{op, params}`, a success is `{ok:true, result}` and an application refusal is
 `{ok:false, code, message}`. Messages are sanitized and never contain env values,

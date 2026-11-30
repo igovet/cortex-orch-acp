@@ -73,7 +73,7 @@ await main(async () => {
     await capture("review-rerun-passed");
     await js("[...document.querySelectorAll('button')].find(e=>e.textContent==='Accept v1').click()");
     await wait("document.querySelector('.ready') && [...document.querySelectorAll('.ready button')].some(e=>e.getClientRects().length && e.textContent==='Commit to main…')");
-    results.check_output_widths = await js("return [...document.querySelectorAll('.ready details.nv > summary')].map(e=>e.getBoundingClientRect().width)");
+    results.check_output_widths = await js("return [...document.querySelectorAll('.ready details.rv-cmd > summary')].map(e=>e.getBoundingClientRect().width)");
     assert.ok(results.check_output_widths.length === 2 && Math.min(...results.check_output_widths) > 200, JSON.stringify(results.check_output_widths));
     await capture("same-branch-commit");
     results.same_branch = await js("return ![...document.querySelectorAll('button')].some(b=>b.textContent==='Merge…')");

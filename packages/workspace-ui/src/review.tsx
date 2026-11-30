@@ -227,7 +227,7 @@ function ResultSummary(props: { m: SessionModel }) {
 }
 
 /** The result in the conversation. It says what is not proven before it offers Accept. */
-export function ResultCard(props: { m: SessionModel; requestChanges?: () => void }) {
+export function ResultCard(props: { m: SessionModel; requestChanges?: () => void; askAboutResult?: () => void }) {
   const ws = useWs();
   const why = createUniqueId();
   const t = () => props.m.view.task;
@@ -256,7 +256,7 @@ export function ResultCard(props: { m: SessionModel; requestChanges?: () => void
     <Show when={stale(t()) && !mergedAndRemoved()}><Row class="rv-stale" lead={<I n="alert" s={14} class="st-warn" />} title="Stale result" detail="The worktree has changed since this result was checked." end={<span>Recorded by runtime</span>} /></Show>
     <Show when={props.m.view.project.hasGit === false}><div class="rcard-note cap muted">{ws.t("changesWithoutGit")}</div></Show>
     <Show when={!automaticAcceptanceHold(props.m.view)}><AcceptBlocker m={props.m} id={why} /></Show>
-    <ActionBar place="card" class="rv-card-f" label="Result actions" start={<><A class="lnk" to={changes()}>Review changes</A><Show when={c()}>{x => <span class="cap muted tnum">{x().files} files, <Counts add={x().add} del={x().del} /></span>}</Show></>}>
+    <ActionBar place="card" class="rv-card-f" label="Result actions" start={<><A class="lnk" to={changes()}>Review changes</A><Show when={props.askAboutResult && !stale(t())}><button type="button" class="lnk" onClick={props.askAboutResult}>{ws.t("askAboutResult")}…</button></Show><Show when={c()}>{x => <span class="cap muted tnum">{x().files} files, <Counts add={x().add} del={x().del} /></span>}</Show></>}>
       <Show when={reviewActionsShown(props.m) && changesOffered(t()) && !stale(t()) && t().reviewActions?.pending !== true}><button class="btn btn-sm" {...ws.needs("request_changes")} onClick={() => props.requestChanges ? props.requestChanges() : ws.open({ kind: "changes", taskId: t().id })}>{ws.t("resultRequestChanges")}…</button></Show>
       <Show when={reviewActionsShown(props.m) && !stale(t()) && !automaticAcceptanceHold(props.m.view)}><Show when={t().status === "ready_to_merge"} fallback={<Show when={acceptOffered(t())}><AcceptButton m={props.m} small describedBy={describedBy()} /></Show>}><Show when={!t().acceptance}><AcceptButton m={props.m} small line describedBy={describedBy()} /></Show><A class="btn btn-primary btn-sm" to={ready()}>{sameBranch(t(), props.m.view.target) ? "Finish task" : "Open Ready to merge"}</A></Show></Show>
     </ActionBar>

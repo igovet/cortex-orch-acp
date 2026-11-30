@@ -779,6 +779,17 @@ pub fn answer_selected_tx(
             "USER_ANSWER_RECEIVED",
             json!({"question_id":saved["question_id"],"answer_source":source}),
         )?;
+        // A coordinator question ends its engine turn while the task waits for
+        // the owner. Persist the relaunch obligation with the answer so the
+        // native host can start a fresh coordinator turn after this transaction.
+        if saved["coordinator"] == true {
+            event_tx(
+                db,
+                task,
+                "NATIVE_COORDINATOR_RELAUNCH_REQUIRED",
+                json!({"question_id": question, "resume_state": "PLANNING"}),
+            )?;
+        }
         super::skill_proposals::record_decision(db, task, &saved, text)?;
         let normalized = text
             .trim()

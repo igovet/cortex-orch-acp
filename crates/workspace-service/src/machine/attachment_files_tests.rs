@@ -1,8 +1,24 @@
 //! Owned fixtures in a private temporary state directory only.
 use super::*;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::{
+    ops::Deref,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+};
 
-fn temp(name: &str) -> PathBuf {
+struct TempState(PathBuf);
+impl Deref for TempState {
+    type Target = Path;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl Drop for TempState {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp(name: &str) -> TempState {
     let root = std::env::temp_dir().join(format!(
         "cw-attachments-{name}-{}-{:?}",
         std::process::id(),
@@ -14,7 +30,7 @@ fn temp(name: &str) -> PathBuf {
         .recursive(true)
         .create(&root)
         .unwrap();
-    root.canonicalize().unwrap()
+    TempState(root.canonicalize().unwrap())
 }
 fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
@@ -103,10 +119,12 @@ fn a_crash_after_the_bodies_before_the_file_is_finished_on_the_next_load() {
     assert!(!saved_text(&state).contains("\"data\""));
     // No temporary file is left behind in either directory.
     for dir in [directory(&state), state.join("product")] {
-        assert!(fs::read_dir(dir)
-            .unwrap()
-            .flatten()
-            .all(|e| !e.file_name().to_string_lossy().starts_with(".tmp-")));
+        assert!(
+            fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .all(|e| !e.file_name().to_string_lossy().starts_with(".tmp-"))
+        );
     }
 }
 
@@ -339,7 +357,11 @@ fn attachment_sweep_respects_configured_age_and_fails_closed_on_directory_errors
     let symlink = directory(&state).join("a".repeat(64));
     std::os::unix::fs::symlink(&target, &symlink).unwrap();
     let lock = settings::Lock::new(&state, "machine.lock").unwrap();
-    settings::write_json(&state.join("machine.json"), &json!({"unreferencedAttachmentRetentionDays":2})).unwrap();
+    settings::write_json(
+        &state.join("machine.json"),
+        &json!({"unreferencedAttachmentRetentionDays":2}),
+    )
+    .unwrap();
     let now = SystemTime::now();
     assert_eq!(sweep_locked(&state, now).unwrap(), 0);
     let product = state.join("product");
@@ -383,7 +405,10 @@ fn answer_sweep_store(state: &Path) -> (crate::Project, cortex_core::Store, Stri
             recorded_at: 0,
         }),
     };
-    assert!(!state.join("product").exists(), "the answer exists only in Core");
+    assert!(
+        !state.join("product").exists(),
+        "the answer exists only in Core"
+    );
     (project, store, answer)
 }
 
@@ -396,8 +421,12 @@ fn attachment_sweep_keeps_a_committed_answer_before_the_product_cache_is_saved()
     age(&state, &orphan);
     let _lock = settings::Lock::new(&state, "machine.lock").unwrap();
     let access = cortex_core::store::locks::AccessLock::acquire(
-        &store.key().directory().join(".access.lock"), false, true, Duration::ZERO,
-    ).unwrap();
+        &store.key().directory().join(".access.lock"),
+        false,
+        true,
+        Duration::ZERO,
+    )
+    .unwrap();
     assert!(sweep_locked(&state, SystemTime::now()).is_err());
     assert!(directory(&state).join(&orphan).exists());
     drop(access);

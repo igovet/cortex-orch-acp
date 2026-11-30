@@ -49,6 +49,7 @@ pub(super) fn register(folder: &Path, home: &Path, engine: &str, adapter: &Value
         engine,
         adapter,
         &cortex_core::now(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| unchecked())?.as_millis() as i64,
         candidate,
         write::replace,
     )
@@ -64,6 +65,7 @@ fn register_with(
     engine: &str,
     adapter: &Value,
     now: &str,
+    observed_ms: i64,
     mut id: impl FnMut() -> Result<String>,
     persist: impl FnOnce(&Path, &[u8]) -> Result<()>,
 ) -> Result<Value> {
@@ -123,6 +125,8 @@ fn register_with(
                 && r["auth_mode"] == "native_account"
                 && r["key_kind"].is_null()
                 && r["endpoint"].is_null()
+                && r["credential_ref"]["kind"] == "engine_native_dir"
+                && r["credential_ref"]["path"].as_str().map(Path::new) == Some(native.as_path())
                 && r["launch_command"] == *adapter
         });
     let chosen = if let Some(existing) = existing {
@@ -143,6 +147,9 @@ fn register_with(
         );
         id
     };
+    if let Some(record) = records.get_mut(&chosen) {
+        record["auth_observed_at_ms"] = json!(observed_ms);
+    }
     let body = input.bytes(&registry);
     // No post-write projection or delegation can replay an uncertain effect.
     if body != original {

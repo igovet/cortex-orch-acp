@@ -120,6 +120,47 @@ fn a_turn_ended_after_refused_results_is_a_quality_retry() {
         .unwrap());
 }
 
+/// A native authority loss is a route outage, not an ordinary transport loss.
+/// The next resolver pass must receive exact connection evidence so it can move
+/// the assignment to another configured engine.
+#[test]
+fn an_expired_native_login_publishes_route_unavailable_for_the_next_dispatch() {
+    let (_p, s) = setup(2);
+    let a = "auth-assignment";
+    let x = "auth-attempt";
+    s.write(|db| {
+        running(db, 2, "_review_1", a, x, "auth-channel")?;
+        event_tx(db, "t", "NATIVE_ROUTE_SELECTED", json!({
+            "assignment_ref": a,
+            "engine": "claude-agent-acp",
+            "model": "sonnet",
+            "connection_id": "cn_claude",
+        }))?;
+        record_attempt_ending_tx(
+            db,
+            "t",
+            a,
+            x,
+            "engine_authentication_required",
+            "authorization_loss",
+            &json!({"transport_close":"authority_refused","auth_replay_safe":true}),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    retry(&s, a, x, 1795214029.0).unwrap();
+    let unavailable = events(&s, "ROUTE_UNAVAILABLE");
+    assert_eq!(unavailable.len(), 1);
+    assert_eq!(unavailable[0]["connection_id"], "cn_claude");
+    assert_eq!(unavailable[0]["engine"], "claude-agent-acp");
+    assert!(unavailable[0]["model"].is_null());
+    assert_eq!(unavailable[0]["observed_model"], "sonnet");
+    assert_eq!(unavailable[0]["reason"], "engine_authentication_required");
+    let retry_event = events(&s, "ASSIGNMENT_RETRIED").pop().unwrap();
+    assert_eq!(retry_event["failure_class"], "authorization_loss");
+    assert_eq!(retry_event["auth_retry"], true);
+}
+
 /// Youtube t_f2c20 24224-24228: the runtime cancelled an `execute` permission under
 /// the read-only rule and the reviewer's process vanished without ending its turn.
 /// That is infrastructure (`worker_lost`): retried on the runtime's backoff, never

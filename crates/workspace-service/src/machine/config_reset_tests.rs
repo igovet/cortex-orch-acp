@@ -74,21 +74,35 @@ fn reset_matches_the_recorded_oracle_replies_all_bytes_and_modes() {
     assert_eq!(c["cases"].as_array().unwrap().len(), 14);
     for case in c["cases"].as_array().unwrap() {
         let f = Fixture::new();
-        f.install(&case["initial"]);
+        let mut initial = case["initial"].clone();
+        let unchanged = case["name"] == "no-change-still-backs-up";
+        if unchanged {
+            initial["defaults.json"] = json!(oracle_delta::automatic(initial["defaults.json"].as_str().unwrap()));
+        }
+        f.install(&initial);
         let actual = super::super::super::native::envelope(reset_with(
             &f.config,
             &case["params"],
             || Ok(c["stamp"].as_str().unwrap().into()),
             write::replace,
         ));
-        let expected: Value = serde_json::from_str(
+        let mut expected: Value = serde_json::from_str(
             &case["reply"]
                 .to_string()
                 .replace("$CONFIG", f.folder().to_str().unwrap()),
         )
         .unwrap();
+        let mut files = case["files"].clone();
+        if expected["ok"] == true {
+            oracle_delta::defaults_changed(&mut expected, &mut files);
+            oracle_delta::baseline(&mut files);
+            if unchanged {
+                let backup = format!("defaults.json.cortex-backup-{}", c["stamp"].as_str().unwrap());
+                files[backup]["content"] = initial["defaults.json"].clone();
+            }
+        }
         assert_eq!(actual, expected, "{}", case["name"]);
-        assert_eq!(f.files(), case["files"], "{}", case["name"]);
+        assert_eq!(f.files(), files, "{}", case["name"]);
         assert!(!f.config.state_dir.exists());
     }
 }

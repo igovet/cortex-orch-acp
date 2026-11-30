@@ -57,12 +57,10 @@ it("shows bound checks before a result exists, and withdraws qualification on mi
   expect(panel()?.textContent).toContain("Installed desktop package testsIncomplete");
 });
 
-it.each(["", "dev", "release"])("saves the selected release intent %s only when requested", async choice => {
+it("never saves a release intent chosen at task creation", async () => {
   const { port } = await mount("/m/local/new?kind=task&project=p");
-  const select = document.querySelector<HTMLSelectElement>("label.fld select")!;
-  expect(select.value).toBe("");
-  select.value = choice;
-  select.dispatchEvent(new Event("change", { bubbles: true }));
+  expect(document.querySelector("label.fld select")).toBeNull();
+  expect(document.body.textContent).not.toContain("Release verification");
   const input = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Describe the task"]')!;
   input.value = "Prepare the package";
   input.dispatchEvent(new Event("input", { bubbles: true }));
@@ -70,13 +68,8 @@ it.each(["", "dev", "release"])("saves the selected release intent %s only when 
   await settle();
   const command = port.commands[0]?.payload;
   expect(command?.type).toBe("create_task");
-  if (choice) expect(command).toMatchObject({ releaseQualification: { profile: "cortex_desktop_deb_v1", channel: choice } });
-  else expect(command).not.toHaveProperty("releaseQualification");
-});
-
-it("keeps the release selector off a machine without the profile", async () => {
-  await mount("/m/local/new?kind=task&project=p", false);
-  expect(document.querySelector("label.fld select")).toBeNull();
+  expect(command).not.toHaveProperty("releaseQualification");
+  expect(command).not.toHaveProperty("projectReleaseQualification");
 });
 
 it("opens only the selected failure log and withdraws it when the evidence changes", async () => {

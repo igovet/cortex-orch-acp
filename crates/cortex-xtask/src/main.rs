@@ -71,7 +71,7 @@ build helpers:
   build-deb             [--release|--local-release|--ci-dev] [--engine docker|podman] [--jobs N] [--build-stamp S]
                         [--test-workspace] [--check-install] [--check-installed --prior-archive P] [--resume ID]
                         [--output-root DIR] [--verified-source-inputs FILE]
-  installed-gate        --archive A --prior-archive P --evidence D [--channel dev|release] [--native-engine F]
+  installed-gate        --archive A (--prior-archive P | --upgrade skip) --evidence D [--channel dev|release] [--native-engine F]
                         [--display both|x11|wayland] [--close-cycles N]   installed real-input acceptance (Docker)
   rendered-image        [--tag T]   the Python-free rendered-check image (WebKitGTK, Xvfb, Openbox, xdotool, session bus)
   check-rendered        --artifacts D [--display x11|wayland] [--only common|lifecycle|controls|wayland|terminal|voice|attachments] [--root DIR] [--image T] [--build-image no]

@@ -6,6 +6,7 @@ pub(in crate::machine) use routing::view::Ordered;
 // Machine-wide sections share the same persistence and revision fences.
 #[cfg(test)]
 mod machine_save_tests;
+pub(super) mod auxiliary_models;
 pub(crate) mod user_defaults;
 pub(crate) mod user_mcp;
 pub(crate) mod user_routing;

@@ -6,7 +6,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 # Ubuntu's minimal-image exclusion otherwise drops the xz and g++ targets.
 RUN sed -i '\|^path-exclude=/usr/share/man/\*$|d' /etc/dpkg/dpkg.cfg.d/excludes \
     && apt-get update && apt-get install -y --no-install-recommends \
-    build-essential ca-certificates curl xz-utils pkg-config file git jq \
+    build-essential ca-certificates curl xz-utils unzip pkg-config file git jq \
     libwebkit2gtk-4.1-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev \
     && test -s /usr/share/man/man1/xz.1.gz \
     && test -s /usr/share/man/man1/g++.1.gz \

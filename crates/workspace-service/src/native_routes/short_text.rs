@@ -1,31 +1,18 @@
-//! The route for one short owner-facing text (a task title, a commit message, a
-//! pull request text): the cheapest model of the connection whose plan limit is
-//! the least used. Only data the runtime already has decides it:
-//!
-//! - "Cheapest" is the owner's routing tier placement (`models.<engine>.tiers`):
-//!   `light` before `standard`, `deep`, `flagship`. A model with no placement has
-//!   no known cost and is never chosen. Ties keep the model id order.
-//! - "Least used" is the same plan-window figure route ranking reads
-//!   (`RouteResolver::usage`): the highest used percentage of a connection's live
-//!   windows. A connection without a reading is unknown, never zero.
-//! - Connections with a reading below 95 % come first, lowest first; then those
-//!   without a reading; then those at or above 95 %. Equal keys keep the fixed
-//!   engine order (`claude-agent-acp`, then `codex-acp`) and then connection id.
-//!
-//! Only routes the owner allows for automatic choice (enabled, not denied, in
-//! `auto`, with a tier) on the Claude and Codex ACP engines are offered. The
-//! result is an ordinary [`SelectedRoute`], so its launch is the same hardened
-//! [`SelectedRoute::session_launch`] every engine session uses. Nothing here
-//! starts a process.
-use super::{Candidate, RouteResolver, SelectedRoute};
-use serde_json::json;
+//! Choose a qualified, enabled native route for one auxiliary model call.
+//! An override is exact; Automatic prefers the light Codex Luna route and never
+//! promotes to a heavier tier. Plan usage only ranks otherwise eligible routes.
+use super::{presentation, Candidate, RouteResolver, SelectedRoute};
+use cortex_core::{CoreError, CoreResult};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 
 const TIER_ORDER: [&str; 4] = ["light", "standard", "deep", "flagship"];
-/// ACP engines a short text may run on.
 pub const ONE_SHOT_ENGINES: [&str; 2] = ["claude-agent-acp", "codex-acp"];
+pub(crate) const FILE: &str = "auxiliary-models.json";
+const LUNA: &str = "gpt-6-luna";
 const HOT: f64 = 95.0;
 
-/// What was chosen and why, for diagnostics. Holds no credential or path.
+/// Non-secret diagnostic identity. An unknown usage reading is never zero.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShortTextRoute {
     pub engine: String,
@@ -33,319 +20,250 @@ pub struct ShortTextRoute {
     pub connection: String,
     pub tier: &'static str,
     pub used: Option<f64>,
-    /// Why this connection: `only_connection`, `least_used`,
-    /// `usage_unknown_fixed_order` or `all_near_limit`.
     pub reason: &'static str,
 }
 
-/// One allowed (connection, model) pair with what is known about it.
-#[derive(Clone, Debug)]
-pub struct Offer {
-    pub engine: String,
-    pub model: String,
-    pub connection: String,
-    /// Index into [`TIER_ORDER`]: 0 is the cheapest.
-    pub tier: usize,
-    pub used: Option<f64>,
-}
-
-fn bucket(used: Option<f64>) -> u8 {
+fn usage_order(used: Option<f64>) -> (u8, u64) {
     match used {
-        Some(n) if n < HOT => 0,
-        None => 1,
-        Some(_) => 2,
+        Some(n) if n < HOT => (0, n.to_bits()),
+        None => (1, 0),
+        Some(n) => (2, n.to_bits()),
     }
-}
-fn engine_rank(engine: &str) -> usize {
-    ONE_SHOT_ENGINES
-        .iter()
-        .position(|e| *e == engine)
-        .unwrap_or(ONE_SHOT_ENGINES.len())
 }
 
-/// The deterministic choice over `offers`: each connection's cheapest model,
-/// then the least used connection. Returns the index and the reason.
-pub fn choose(offers: &[Offer]) -> Option<(usize, &'static str)> {
-    // Cheapest model per connection.
-    let mut best: Vec<usize> = Vec::new();
-    for (i, o) in offers.iter().enumerate() {
-        match best
-            .iter()
-            .position(|b| offers[*b].connection == o.connection)
-        {
-            None => best.push(i),
-            Some(at) => {
-                let b = &offers[best[at]];
-                if (o.tier, &o.model) < (b.tier, &b.model) {
-                    best[at] = i;
-                }
-            }
+fn effort_rank(value: &str) -> (usize, String) {
+    match value {
+        "none" => (0, value.into()),
+        "minimal" => (1, value.into()),
+        _ => {
+            let (rank, name) = presentation::effort_rank(value);
+            (rank + 2, name)
         }
     }
-    best.sort_by(|a, b| {
-        let (a, b) = (&offers[*a], &offers[*b]);
-        bucket(a.used)
-            .cmp(&bucket(b.used))
-            .then(
-                a.used
-                    .unwrap_or(0.0)
-                    .partial_cmp(&b.used.unwrap_or(0.0))
-                    .unwrap_or(std::cmp::Ordering::Equal),
-            )
-            .then(engine_rank(&a.engine).cmp(&engine_rank(&b.engine)))
-            .then(a.connection.cmp(&b.connection))
-    });
-    let first = *best.first()?;
-    let reason = if best.len() == 1 {
-        "only_connection"
+}
+
+fn candidate_efforts(candidate: &Candidate) -> Vec<String> {
+    let mut efforts = presentation::efforts(candidate);
+    efforts.sort_by_key(|e| effort_rank(e));
+    efforts
+}
+
+fn matches_effort(efforts: &[String], effort: &Value) -> bool {
+    if effort.is_null() {
+        efforts.is_empty()
     } else {
-        match bucket(offers[first].used) {
-            0 => "least_used",
-            1 => "usage_unknown_fixed_order",
-            _ => "all_near_limit",
-        }
-    };
-    Some((first, reason))
+        effort
+            .as_str()
+            .is_some_and(|v| efforts.iter().any(|e| e == v))
+    }
+}
+
+pub(crate) fn auxiliary_document(bytes: Option<&[u8]>) -> CoreResult<Value> {
+    let invalid = |_| CoreError::Refused("invalid_auxiliary_models");
+    let overrides = bytes
+        .map(serde_json::from_slice)
+        .transpose()
+        .map_err(invalid)?
+        .unwrap_or_else(|| json!({}));
+    workspace_protocol::validate("AuxiliaryModelOverrides", &overrides)
+        .map_err(|_| CoreError::Refused("invalid_auxiliary_models"))?;
+    Ok(overrides)
 }
 
 impl RouteResolver {
-    fn short_text_offer(&self, c: &Candidate) -> Option<Offer> {
-        if !ONE_SHOT_ENGINES.contains(&c.engine())
-            || !self.allowed(c, false)
-            || self.automatic(c).is_some()
-            || c.connection["credential_ref"]["kind"] != "engine_native_dir"
-        {
-            return None;
-        }
-        let placed = self.placed(c);
-        let tier = TIER_ORDER.iter().position(|t| placed.contains(t))?;
-        Some(Offer {
-            engine: c.engine().to_owned(),
-            model: c.model().to_owned(),
-            connection: c.connection_id().to_owned(),
-            tier,
-            used: self.usage(c).ok().flatten(),
+    pub(crate) fn auxiliary_overrides(&self) -> CoreResult<Value> {
+        let bytes = super::read_bytes(&self.environment.config.join("cortex").join(FILE), true)?;
+        auxiliary_document(bytes.as_deref())
+    }
+
+    fn auxiliary_candidates(&self) -> impl Iterator<Item = (&Candidate, usize)> {
+        self.candidates.iter().filter_map(|c| {
+            if !ONE_SHOT_ENGINES.contains(&c.engine())
+                || !self.allowed(c, false)
+                || c.connection["credential_ref"]["kind"] != "engine_native_dir"
+            {
+                return None;
+            }
+            let placed = self.placed(c);
+            let tier = TIER_ORDER.iter().position(|t| placed.contains(t))?;
+            Some((c, tier))
         })
     }
-    /// The route for one short text, or `None` when no allowed route can run one.
-    /// The selected route carries `thought_level=low` when the catalogue offers it.
-    pub fn short_text_route(&self) -> Option<(ShortTextRoute, SelectedRoute)> {
-        let mut offers = Vec::new();
-        let mut owners = Vec::new();
-        for c in &self.candidates {
-            if let Some(offer) = self.short_text_offer(c) {
-                offers.push(offer);
-                owners.push(c);
+
+    pub(crate) fn accepts_auxiliary_choice(&self, choice: &Value) -> bool {
+        self.auxiliary_candidates().any(|(c, _)| {
+            choice["engine"] == c.engine()
+                && choice["model"] == c.model()
+                && matches_effort(&candidate_efforts(c), &choice["effort"])
+        })
+    }
+
+    /// Only choices with an observed candidate. Efforts are merged for the
+    /// same engine/model across native accounts; dispatch rechecks the pair.
+    pub(crate) fn auxiliary_options(&self) -> Vec<Value> {
+        let mut models = BTreeMap::<_, BTreeSet<Option<String>>>::new();
+        for (c, _) in self.auxiliary_candidates() {
+            let options = models.entry((c.engine(), c.model())).or_default();
+            let efforts = candidate_efforts(c);
+            if efforts.is_empty() {
+                options.insert(None);
+            } else {
+                options.extend(efforts.into_iter().map(Some));
             }
         }
-        let (i, reason) = choose(&offers)?;
-        let (o, c) = (&offers[i], owners[i]);
-        let low_effort = c.entry["route"]["supported_parameters"]
-            .as_array()
-            .is_some_and(|pairs| {
-                pairs
-                    .iter()
-                    .any(|p| p[0] == "thought_level" && p[1] == "low")
-            });
-        let parameters = if low_effort {
-            json!({"thought_level":"low"})
+        models
+            .into_iter()
+            .map(|((engine, model), efforts)| {
+                let mut efforts: Vec<_> = efforts.into_iter().collect();
+                efforts.sort_by_key(|e| e.as_deref().map(effort_rank));
+                json!({"engine":engine,"model":model,"efforts":efforts})
+            })
+            .collect()
+    }
+
+    pub(crate) fn short_text_route(
+        &self,
+        choice: &Value,
+    ) -> Option<(ShortTextRoute, SelectedRoute)> {
+        let automatic = choice.is_null();
+        let (c, tier, used, efforts, luna) = self
+            .auxiliary_candidates()
+            .filter_map(|(c, tier)| {
+                let efforts = candidate_efforts(c);
+                if automatic {
+                    if tier != 0 || self.automatic(c).is_some() {
+                        return None;
+                    }
+                } else if choice["engine"] != c.engine()
+                    || choice["model"] != c.model()
+                    || !matches_effort(&efforts, &choice["effort"])
+                {
+                    return None;
+                }
+                let used = self.usage(c).ok().flatten();
+                let luna = c.engine() == "codex-acp" && c.model() == LUNA;
+                Some((c, tier, used, efforts, luna))
+            })
+            .min_by_key(|(c, _, used, efforts, luna)| {
+                let effort = if automatic {
+                    efforts.first().map_or(usize::MAX, |e| effort_rank(e).0)
+                } else {
+                    0
+                };
+                (
+                    !luna,
+                    effort,
+                    usage_order(*used),
+                    c.engine(),
+                    c.model(),
+                    c.connection_id(),
+                )
+            })?;
+        let effort = if automatic {
+            efforts.first().map(String::as_str)
         } else {
-            json!({})
+            choice["effort"].as_str()
         };
+        let parameters = effort.map_or_else(|| json!({}), |e| json!({"thought_level":e}));
         let selected = self.selected(c, parameters, "short_text").ok()?;
-        let route = ShortTextRoute {
-            engine: o.engine.clone(),
-            model: o.model.clone(),
-            connection: o.connection.clone(),
-            tier: TIER_ORDER[o.tier],
-            used: o.used,
-            reason,
+        let reason = if !automatic {
+            "owner_choice"
+        } else if luna {
+            "preferred_light_luna"
+        } else {
+            "light_fallback"
         };
-        Some((route, selected))
+        Some((
+            ShortTextRoute {
+                engine: c.engine().into(),
+                model: c.model().into(),
+                connection: c.connection_id().into(),
+                tier: TIER_ORDER[tier],
+                used,
+                reason,
+            },
+            selected,
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn offer(engine: &str, model: &str, connection: &str, tier: usize, used: Option<f64>) -> Offer {
-        Offer {
-            engine: engine.into(),
-            model: model.into(),
-            connection: connection.into(),
-            tier,
-            used,
-        }
-    }
-    const CLAUDE: &str = "claude-agent-acp";
-    const CODEX: &str = "codex-acp";
+    use crate::native_routes::RouteEnvironment;
 
-    #[test]
-    fn the_least_used_connection_gives_its_cheapest_model() {
-        let offers = [
-            offer(CLAUDE, "opus", "cn_a", 3, Some(40.0)),
-            offer(CLAUDE, "haiku", "cn_a", 0, Some(40.0)),
-            offer(CODEX, "gpt-luna", "cn_b", 0, Some(12.0)),
-            offer(CODEX, "gpt-sol", "cn_b", 1, Some(12.0)),
-        ];
-        let (i, reason) = choose(&offers).unwrap();
-        assert_eq!(
-            (offers[i].model.as_str(), reason),
-            ("gpt-luna", "least_used")
-        );
-        let offers = [
-            offer(CLAUDE, "haiku", "cn_a", 0, Some(5.0)),
-            offer(CODEX, "gpt-luna", "cn_b", 0, Some(60.0)),
-        ];
-        let (i, reason) = choose(&offers).unwrap();
-        assert_eq!((offers[i].model.as_str(), reason), ("haiku", "least_used"));
-    }
-    #[test]
-    fn without_a_light_model_the_next_cheapest_tier_is_used() {
-        let offers = [
-            offer(CLAUDE, "opus", "cn_a", 3, None),
-            offer(CLAUDE, "sonnet", "cn_a", 1, None),
-        ];
-        let (i, reason) = choose(&offers).unwrap();
-        assert_eq!(
-            (offers[i].model.as_str(), reason),
-            ("sonnet", "only_connection")
-        );
-    }
-    #[test]
-    fn a_missing_reading_is_unknown_not_zero_and_follows_the_fixed_order() {
-        // A known reading wins over an unknown one, however high below the limit.
-        let offers = [
-            offer(CLAUDE, "haiku", "cn_a", 0, None),
-            offer(CODEX, "gpt-luna", "cn_b", 0, Some(80.0)),
-        ];
-        let (i, reason) = choose(&offers).unwrap();
-        assert_eq!(
-            (offers[i].connection.as_str(), reason),
-            ("cn_b", "least_used")
-        );
-        // No readings at all: engine order, then connection id.
-        let offers = [
-            offer(CODEX, "gpt-luna", "cn_a", 0, None),
-            offer(CLAUDE, "haiku", "cn_z", 0, None),
-            offer(CLAUDE, "haiku", "cn_m", 0, None),
-        ];
-        let (i, reason) = choose(&offers).unwrap();
-        assert_eq!(
-            (offers[i].connection.as_str(), reason),
-            ("cn_m", "usage_unknown_fixed_order")
-        );
-        // A connection at its limit goes after an unknown one.
-        let offers = [
-            offer(CLAUDE, "haiku", "cn_a", 0, Some(97.0)),
-            offer(CODEX, "gpt-luna", "cn_b", 0, None),
-        ];
-        let (i, reason) = choose(&offers).unwrap();
-        assert_eq!(
-            (offers[i].connection.as_str(), reason),
-            ("cn_b", "usage_unknown_fixed_order")
-        );
-        let offers = [
-            offer(CLAUDE, "haiku", "cn_a", 0, Some(99.0)),
-            offer(CODEX, "gpt-luna", "cn_b", 0, Some(96.0)),
-        ];
-        let (i, reason) = choose(&offers).unwrap();
-        assert_eq!(
-            (offers[i].connection.as_str(), reason),
-            ("cn_b", "all_near_limit")
-        );
-    }
-    #[test]
-    fn nothing_offered_chooses_nothing() {
-        assert_eq!(choose(&[]), None);
-    }
-}
-
-#[cfg(test)]
-mod resolver_tests {
-    use super::super::{Candidate, RouteEnvironment, RouteResolver};
-    use serde_json::json;
-
-    fn candidate(engine: &str, connection: &str, model: &str, low: bool) -> Candidate {
-        let pairs = if low {
-            json!([["thought_level", "low"]])
-        } else {
-            json!([])
-        };
+    pub(crate) fn candidate(engine: &str, model: &str, efforts: &[&str]) -> Candidate {
+        let pairs: Vec<_> = efforts.iter().map(|e| ["thought_level", *e]).collect();
         Candidate {
-            connection: json!({"id":connection,"credential_ref":{"kind":"engine_native_dir","path":format!("/nonexistent/{connection}")}}),
-            entry: json!({"route":{"engine":engine,"model":model,"id":format!("{engine}/{model}"),"supported_parameters":pairs}}),
+            connection: json!({"id":"cn_000000000001","credential_ref":{"kind":"engine_native_dir"}}),
+            entry: json!({"route":{"engine":engine,"model":model,"supported_parameters":pairs}}),
         }
     }
-    /// Only owner-allowed automatic routes with a tier on a one-shot engine are
-    /// offered; without plan readings the fixed engine order decides.
+
     #[test]
-    fn the_owner_policy_decides_what_may_write_a_short_text() {
-        let rules = json!({
-            "enabled":{"claude-agent-acp":["haiku","opus","manual"],"codex-acp":["luna","sol"],"opencode":["cheap"]},
-            "deny":["claude-agent-acp/haiku"],
-            "models":{
-                "claude-agent-acp":{"tiers":{"haiku":["light"],"opus":["flagship"],"manual":["light"]},"auto":["haiku","opus"]},
-                "codex-acp":{"tiers":{"luna":["light"],"sol":["standard"]},"auto":["luna","sol"]},
-                "opencode":{"tiers":{"cheap":["light"]},"auto":["cheap"]}
-            }
-        });
-        let resolver = RouteResolver {
+    fn short_text_uses_luna_then_a_light_route_but_never_a_heavier_default() {
+        let mut resolver = RouteResolver {
             environment: RouteEnvironment {
                 home: "/nonexistent".into(),
                 config: "/nonexistent".into(),
                 state: "/nonexistent".into(),
                 routing_override: None,
             },
-            rules,
+            rules: json!({
+                "enabled":{"claude-agent-acp":["haiku","opus","manual"],"codex-acp":[LUNA]},
+                "models":{
+                    "claude-agent-acp":{"tiers":{"haiku":["light"],"opus":["flagship"],"manual":["light"]},"auto":["haiku","opus"]},
+                    "codex-acp":{"tiers":{"gpt-6-luna":["light"]},"auto":[LUNA]}
+                }
+            }),
             defaults: json!({}),
             candidates: vec![
-                candidate("opencode", "cn_000000000000", "cheap", false),
-                candidate("codex-acp", "cn_00000000000b", "sol", false),
-                candidate("codex-acp", "cn_00000000000b", "luna", true),
-                candidate("claude-agent-acp", "cn_00000000000a", "haiku", false),
-                candidate("claude-agent-acp", "cn_00000000000a", "manual", false),
-                candidate("claude-agent-acp", "cn_00000000000a", "opus", false),
+                candidate("codex-acp", LUNA, &["high", "medium", "minimal"]),
+                candidate("claude-agent-acp", "haiku", &["low"]),
+                candidate("claude-agent-acp", "manual", &["low"]),
+                candidate("claude-agent-acp", "opus", &["low", "high"]),
+                candidate("codex-acp", "disabled", &["low"]),
             ],
         };
-        // haiku is denied and manual is not automatic: Claude offers only opus,
-        // Codex offers luna. Neither has a reading, so Claude comes first.
-        let (route, selected) = resolver.short_text_route().unwrap();
-        assert_eq!(
-            (
-                route.engine.as_str(),
-                route.model.as_str(),
-                route.tier,
-                route.reason
-            ),
-            (
-                "claude-agent-acp",
-                "opus",
-                "flagship",
-                "usage_unknown_fixed_order"
-            )
-        );
-        assert_eq!(route.used, None);
-        assert_eq!(
-            (selected.engine(), selected.model(), selected.connection()),
-            ("claude-agent-acp", "opus", "cn_00000000000a")
-        );
-        assert!(selected.parameters.is_empty());
-        // Without Claude, Codex gives its cheapest model, with the low effort it offers.
-        let mut resolver = resolver;
-        resolver
-            .candidates
-            .retain(|c| c.engine() != "claude-agent-acp");
-        let (route, selected) = resolver.short_text_route().unwrap();
+        let (route, selected) = resolver.short_text_route(&Value::Null).unwrap();
         assert_eq!(
             (route.model.as_str(), route.reason),
-            ("luna", "only_connection")
+            (LUNA, "preferred_light_luna")
         );
+        assert_eq!(selected.parameters["thought_level"], "minimal");
+
+        resolver.rules["deny"] = json!([format!("codex-acp/{LUNA}")]);
+        let (route, _) = resolver.short_text_route(&Value::Null).unwrap();
         assert_eq!(
-            selected.parameters.get("thought_level").map(String::as_str),
-            Some("low")
+            (route.model.as_str(), route.reason),
+            ("haiku", "light_fallback")
         );
-        resolver.candidates.retain(|c| c.engine() == "opencode");
-        assert!(resolver.short_text_route().is_none());
+
+        let chosen = json!({"engine":"claude-agent-acp","model":"opus","effort":"high"});
+        let (route, selected) = resolver.short_text_route(&chosen).unwrap();
+        assert_eq!(
+            (route.model.as_str(), route.reason),
+            ("opus", "owner_choice")
+        );
+        assert_eq!(selected.parameters["thought_level"], "high");
+
+        resolver.rules["enabled"]["claude-agent-acp"] = json!(["manual", "opus"]);
+        assert!(resolver.short_text_route(&Value::Null).is_none());
+        assert!(resolver
+            .short_text_route(&json!({"engine":"claude-agent-acp","model":"haiku","effort":"low"}))
+            .is_none());
+        assert!(resolver
+            .short_text_route(
+                &json!({"engine":"claude-agent-acp","model":"opus","effort":"medium"})
+            )
+            .is_none());
+        let options = resolver.auxiliary_options();
+        assert_eq!(
+            options,
+            vec![
+                json!({"engine":"claude-agent-acp","model":"manual","efforts":["low"]}),
+                json!({"engine":"claude-agent-acp","model":"opus","efforts":["low","high"]}),
+            ]
+        );
     }
 }
