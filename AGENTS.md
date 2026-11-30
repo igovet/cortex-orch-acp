@@ -67,6 +67,8 @@ toolchain copy or compilation cache, check free space on the filesystem that
 backs the scratch directory. Reuse compatible inputs and retire a superseded
 run before creating its replacement.
 
+For disposable build and verification worktrees on a configured build mount, launch the complete run through `scripts/with-build-storage.sh --worktree COMMAND [ARG ...]`. Write its report and handoff evidence under `$CORTEX_BUILD_EVIDENCE`. In an existing checkout, `scripts/with-build-storage.sh ~/.cargo/bin/cargo ...` selects the shared compiler cache. Use the normal Dev/Release package launchers for archive builds.
+
 Give each run a private scratch directory and a separate private evidence
 directory. Set up cleanup at launch for success, failure and interruption.
 For detached jobs, bind cleanup to the job's lifetime. On restart, reconcile
