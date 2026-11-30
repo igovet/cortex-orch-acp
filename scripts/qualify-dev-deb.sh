@@ -457,6 +457,7 @@ for name in dpkg-deb jq sha256sum setsid; do have "$name" || die "Missing requir
 
 new_evidence
 scratch=$(mktemp -d "${build_tmp:-/tmp}/cwq.XXXXXXXX")
+prefix_root=
 prefix="$scratch/p"
 declare -a groups=()
 teardown() {
@@ -481,6 +482,10 @@ teardown() {
     done
     rm -rf --one-file-system -- "$scratch"
     ledger "teardown scratch removed=$([[ -e $scratch ]] && echo no || echo yes)"
+    if [[ -n $prefix_root ]]; then
+        rm -rf --one-file-system -- "$prefix_root"
+        ledger "teardown prefix removed=$([[ -e $prefix_root ]] && echo no || echo yes)"
+    fi
     if ((rc == 0 && ${#unobserved[@]} > 0)); then rc=3; fi
     if [[ $rc == 0 && $mode == smoke && $display_mode == xvfb ]]; then
         # Publish only after all smoke gates and cleanup, never for exit 3.
@@ -531,6 +536,37 @@ if [[ $marketplace == yes ]]; then
     verify_bundled_evidence
 else
     run_bundled_gate
+fi
+# Machine configuration must be outside every project. A mounted build disk
+# can itself be a registered project. Keep the archive there and choose an
+# unmarked, private extraction prefix for this run in that case.
+inside_project() {
+    local ancestor=$1 marker
+    while [[ $ancestor != / ]]; do
+        for marker in .git .cortex .cortex-dev; do
+            [[ ! -e $ancestor/$marker && ! -L $ancestor/$marker ]] || return 0
+        done
+        ancestor=$(dirname -- "$ancestor")
+    done
+    return 1
+}
+if inside_project "$scratch"; then
+    unpacked=$(dpkg-deb --fsys-tarfile "$candidate_deb" | wc -c) || die 'Could not size the archive.'
+    # Allow room for settings, sockets and live scenario data.
+    required=$((unpacked + 134217728))
+    for base in "${XDG_RUNTIME_DIR:-/run/user/$uid}" /tmp; do
+        [[ -d $base && $(realpath -e -- "$base") == "$base" ]] || continue
+        inside_project "$base" && continue
+        mountopts=$(findmnt -rn -o OPTIONS -T "$base") || continue
+        [[ ,$mountopts, != *,noexec,* ]] || continue
+        available=$(df -B1 --output=avail -- "$base" | awk 'NR==2 {print $1}')
+        [[ $available =~ ^[0-9]+$ && $available -ge $required ]] || continue
+        prefix_root=$(mktemp -d "$base/cortex-qualify.XXXXXXXX") || continue
+        prefix="$prefix_root/p"
+        ledger "isolated prefix=$prefix available=$available required=$required"
+        break
+    done
+    [[ -n $prefix_root ]] || die 'Insufficient space for an isolated extraction prefix.'
 fi
 record extract "$evidence/extract.out" dpkg-deb -x "$candidate_deb" "$prefix" || die 'Extraction failed.'
 chmod 0700 "$prefix"
@@ -755,7 +791,7 @@ fi
 if [[ $mode == drive ]]; then
     [[ -n $window && ${#unobserved[@]} == 0 ]] || die 'Drive prerequisites were not all observed; driver was not started.'
     verify_desktop_window || die 'Display or desktop window identity lost before driver dispatch.'
-    driver_env=("CWQ_PROJECTS=$prefix/projects" "CWQ_SOCKET=$socket" "CWQ_WINDOW=$window" "CWQ_EVIDENCE=$evidence")
+    driver_env=("CWQ_PROJECTS=$prefix/projects" "CWQ_PREFIX=$prefix" "CWQ_CONFIG=$prefix/config" "CWQ_STATE=$prefix/state" "CWQ_SOCKET=$socket" "CWQ_WINDOW=$window" "CWQ_EVIDENCE=$evidence")
     record driver "$evidence/driver.out" timeout --kill-after=10 2400 \
         env "${candidate[@]}" "${view[@]}" "${driver_env[@]}" "$@" || die "Foreground driver failed (see $evidence/driver.out)."
 fi

@@ -25,4 +25,15 @@ if [ "${1:-}" = build-deb ] && [ -n "$build_storage_mount" ]; then
     case " $* " in *" --output-root "*) ;; *) set -- "$@" --output-root "$build_output" ;; esac
     reserve_package_space
 fi
+if [ "${1:-}" = test-fast ] && [ -n "$build_storage_mount" ]; then
+    # Keep compiler output on the configured build disk, but put account and
+    # fixture temp roots on a private filesystem outside project markers.
+    test_tmp=$(mktemp -d /tmp/ct.XXXXXXXX)
+    trap 'rm -rf --one-file-system -- "$test_tmp"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    export TMPDIR="$test_tmp"
+    "$xtask_bin" "$@"
+    exit $?
+fi
 exec "$xtask_bin" "$@"
