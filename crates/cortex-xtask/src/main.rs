@@ -78,7 +78,7 @@ build helpers:
                         rendered owner journey and visual audit of the built desktop binary (Docker)
   journey-series        --artifacts D --logs D [--runs N] [--display x11|wayland] [--expect-sha256 H]
   rendered-scrollbar    <label> --artifacts D --checkout D --evidence D   scrollbar grab and window-edge input check (run inside the rendered image)
-  clean-builds          [--keep N] [--dry-run]   keep the newest N (default 2) build-* dirs and .cache/<channel>-<image>
+  clean-builds          [--keep N] [--dry-run] [--output-root DIR]   keep the newest N (default 2) build-* dirs and .cache/<channel>-<image>
                         caches per channel in .workspace-build (never target/); build-deb runs it after success
   new-build-dir         <parent>
   snapshot              <destination>   copy the container build inputs
@@ -172,8 +172,9 @@ fn run(raw: &[String]) -> Res<i32> {
         // Boolean `--dry-run` makes the generic `--name value` parser unsuitable here.
         let root = package::absolute_root(&args_root_for_build(raw)?)?;
         let o = builds::Options::parse(&strip_root(&raw[1..]))?;
+        let output_root = o.output_root.unwrap_or_else(|| root.join(".workspace-build"));
         builds::clean(
-            &root.join(".workspace-build"),
+            &output_root,
             o.keep,
             None,
             o.dry_run,

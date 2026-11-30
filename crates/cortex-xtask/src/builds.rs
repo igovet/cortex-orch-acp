@@ -208,7 +208,9 @@ pub fn inventory(output_root: &Path) -> Res<Vec<Item>> {
                     .and_then(Value::as_str)
                     .map(str::to_owned)
                     .unwrap_or(stamp_file);
-                let image = m.get("image").and_then(Value::as_str).and_then(digest_of);
+                let image = ["cache_key", "image"].iter().find_map(|field| {
+                    m.get(field).and_then(Value::as_str).and_then(digest_of)
+                });
                 let artifacts = m
                     .get("artifacts")
                     .and_then(Value::as_arr)
@@ -612,6 +614,7 @@ pub fn clean_quiet(output_root: &Path, keep: usize, current: &Path) -> Res<u64> 
 pub struct Options {
     pub keep: usize,
     pub dry_run: bool,
+    pub output_root: Option<PathBuf>,
 }
 
 impl Options {
@@ -619,11 +622,17 @@ impl Options {
         let mut o = Options {
             keep: KEEP,
             dry_run: false,
+            output_root: None,
         };
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
             match arg.as_str() {
                 "--dry-run" => o.dry_run = true,
+                "--output-root" => {
+                    o.output_root = Some(PathBuf::from(
+                        iter.next().ok_or("--output-root requires a value")?,
+                    ));
+                }
                 "--keep" => {
                     o.keep = iter
                         .next()
@@ -683,12 +692,35 @@ mod tests {
     fn img(c: char) -> String {
         std::iter::repeat_n(c, 64).collect()
     }
+
+    #[test]
+    fn clean_options_consume_output_root_without_build_options() {
+        let args = vec!["--output-root".to_owned(), "/mnt/owned/packages".to_owned(), "--dry-run".to_owned()];
+        let parsed = Options::parse(&args).unwrap();
+        assert_eq!(parsed.output_root, Some(PathBuf::from("/mnt/owned/packages")));
+        assert!(parsed.dry_run);
+    }
     fn removed(decisions: &[Decision], root: &Path) -> BTreeSet<String> {
         decisions
             .iter()
             .filter(|d| d.remove)
             .map(|d| d.path.strip_prefix(root).unwrap().display().to_string())
             .collect()
+    }
+
+    #[test]
+    fn manifest_cache_key_takes_precedence_over_the_image_index() {
+        let temp = TempDir::new("build-cache-key").unwrap();
+        let image = img('a');
+        let platform = img('b');
+        let dir = build(&temp.0, "build-abcdefgh", None, 1);
+        let write_manifest = |fields: &str| fs::write(dir.join("manifest.json"), format!(
+            r#"{{"channel":"dev","image":"sha256:{image}"{fields}}}"#
+        )).unwrap();
+        write_manifest(&format!(r#","cache_key":"sha256:{platform}""#));
+        assert_eq!(inventory(&temp.0).unwrap()[0].image.as_deref(), Some(platform.as_str()));
+        write_manifest("");
+        assert_eq!(inventory(&temp.0).unwrap()[0].image.as_deref(), Some(image.as_str()));
     }
 
     /// The newest two per channel survive, and so does every protected directory:

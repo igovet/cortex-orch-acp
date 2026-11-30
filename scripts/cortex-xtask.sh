@@ -7,8 +7,22 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 umask 022
 command -v cargo >/dev/null 2>&1 || PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 "$HOME/.cargo/bin/cargo" build --locked --offline --quiet --manifest-path "$root/Cargo.toml" -p cortex-xtask
+xtask_bin="${CARGO_TARGET_DIR:-$root/target}/debug/cortex-xtask"
+if [ "${1:-}" = clean-builds ] && [ -n "$build_storage_mount" ]; then
+    # The package store and the checkout publication tree have separate retention
+    # roots. Reconcile both so a direct hygiene invocation cannot leave the HDD
+    # catalogue growing behind the checkout copies.
+    shift
+    for arg do
+        case "$arg" in
+            --root|--root=*|--output-root|--output-root=*) exec "$xtask_bin" clean-builds "$@" ;;
+        esac
+    done
+    "$xtask_bin" clean-builds --output-root "$build_output" "$@"
+    exec "$xtask_bin" clean-builds --output-root "$root/.workspace-build" "$@"
+fi
 if [ "${1:-}" = build-deb ] && [ -n "$build_storage_mount" ]; then
     case " $* " in *" --output-root "*) ;; *) set -- "$@" --output-root "$build_output" ;; esac
     reserve_package_space
 fi
-exec "${CARGO_TARGET_DIR:-$root/target}/debug/cortex-xtask" "$@"
+exec "$xtask_bin" "$@"

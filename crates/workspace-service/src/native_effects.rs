@@ -385,14 +385,19 @@ async fn verify_with_deadline(
     let r = root.clone();
     let sandbox = tokio::task::spawn_blocking(move || {
         let environment = environment.unwrap_or_else(crate::tool_path::environment);
-        let prepared = ignored_directories(&r).and_then(|ignored|
-            Sandbox::with_environment(&r, Profile::ReadOnly, &ignored, &[], false, environment.clone())
-        );
-        match prepared {
-            Err(_) if environment.get(std::ffi::OsStr::new("HOME"))
-                .is_some_and(|home| std::path::Path::new(home) == r) =>
-                Sandbox::system_verifier(&r, environment),
-            result => result,
+        // A HOME-rooted project is itself the owner's broad host view. Do not
+        // recursively enumerate its ignored directories or secret index before
+        // entering the read-only system profile. That scan is both unnecessary
+        // for this profile and can fail or become very expensive on a large HOME.
+        let home_is_root = environment.get(std::ffi::OsStr::new("HOME"))
+            .and_then(|home| std::path::Path::new(home).canonicalize().ok())
+            .is_some_and(|home| home == r.canonicalize().unwrap_or_else(|_| r.clone()));
+        if home_is_root {
+            Sandbox::system_verifier(&r, environment)
+        } else {
+            ignored_directories(&r).and_then(|ignored|
+                Sandbox::with_environment(&r, Profile::ReadOnly, &ignored, &[], false, environment)
+            )
         }
     })
     .await
@@ -2473,6 +2478,34 @@ mod tests {
         verification_preflight_in(f.0.clone(), &checks, fallback)
             .await
             .expect("test and grep on the system fallback path");
+    }
+    #[tokio::test]
+    async fn verifier_and_preflight_read_a_mode_0600_file_when_home_is_the_project() {
+        let f = Fixture::new();
+        if !sandbox_available(&f.0).await {
+            return;
+        }
+        let owner_file = f.0.join("ordinary-0600.txt");
+        std::fs::write(&owner_file, "owner-readable").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&owner_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let environment = BTreeMap::from([
+            ("HOME".into(), f.0.clone().into_os_string()),
+            ("PATH".into(), "/usr/bin:/bin".into()),
+        ]);
+        let receipt = verify_in(
+            f.0.clone(),
+            &["/bin/grep".into(), "-q".into(), "owner-readable".into(), "ordinary-0600.txt".into()],
+            tokio::sync::watch::channel(false).1,
+            Some(environment.clone()),
+        ).await.unwrap();
+        assert_eq!(receipt["observation"]["complete"], true);
+        assert_eq!(receipt["observation"]["exit_code"], 0);
+        verification_preflight_in(
+            f.0.clone(),
+            &json!([["grep", "-q", "owner-readable", "ordinary-0600.txt"]]),
+            environment,
+        ).await.unwrap();
     }
     /// No-paid host check: run the unchanged UI stage through the production
     /// verifier. Supply the observed toolchain HOME without changing test HOME.

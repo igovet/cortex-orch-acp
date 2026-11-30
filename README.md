@@ -265,8 +265,10 @@ for read-only roles and for runtime verification, brokered worker commands run o
 the host at their real paths, with the owner's tools, PATH, HOME and network,
 under a Landlock ruleset: writes only to the writer's checkout, a private scratch
 (TMPDIR) and the owner's tool caches (Development also `/tmp` and `/var/tmp`),
-and no reads of the owner's keys and credential stores, the project's `.env`
-files or the live Cortex stores outside a writer's checkout; no namespace, mount
+and no reads of recognised owner keys and credential stores, the project's `.env`
+files or the live Cortex stores outside a writer's checkout; ordinary files
+readable by the owner remain readable to verification, including when the
+project root is the owner's `HOME`; no namespace, mount
 or snapshot copy, and no bubblewrap. Writing roles receive project-wide command
 grants independently of reservations; Development permits outside cwd.
 Verification can write existing Git-ignored directories; other project writes

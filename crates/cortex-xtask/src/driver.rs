@@ -745,12 +745,25 @@ pub fn build_deb(root: &Path, o: &Options) -> Res<()> {
     let image_digest = Some(image.strip_prefix("sha256:").unwrap_or(&image))
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or("invalid builder image digest")?;
+    // BuildKit can attest identical platform images with a different index digest.
+    // Key reusable caches by the actual platform filesystem and runtime configuration.
+    let cache_digest = if engine == "docker" && !o.release && !o.ci_dev {
+        let mut inspect = Command::new(engine);
+        inspect.args(["image", "inspect", "--format", "{{json .RootFS.Layers}} {{json .Config}} {{.Os}} {{.Architecture}}", &image]);
+        with_env(&mut inspect);
+        output(&mut inspect).ok()
+            .filter(|platform| platform.starts_with("[\"sha256:") && platform.split_whitespace().count() >= 4)
+            .map(|platform| crate::contract::hex(&Sha256::digest(platform.as_bytes())))
+            .unwrap_or_else(|| image_digest.to_owned())
+    } else {
+        image_digest.to_owned()
+    };
     let cache = if o.release || o.ci_dev {
         out.join("cache")
     } else {
         output_root
             .join(".cache")
-            .join(format!("{channel}-{image_digest}"))
+            .join(format!("{channel}-{cache_digest}"))
     };
     prepare_cache(&cache)?;
     let mut container = Command::new(engine);
@@ -876,6 +889,7 @@ pub fn build_deb(root: &Path, o: &Options) -> Res<()> {
     let mut manifest = Value::obj();
     manifest.set("build_stamp", Value::str(stamp));
     manifest.set("channel", Value::str(channel));
+    manifest.set("cache_key", Value::str(format!("sha256:{cache_digest}")));
     manifest.set("image", Value::str(image));
     manifest.set("rust", Value::str(rust));
     manifest.set("artifacts", Value::Arr(artifacts));

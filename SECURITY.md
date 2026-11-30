@@ -4314,4 +4314,9 @@ individual reads. A request ID correlates a reply with a call and grants no
 additional authority. Read batching preserves individual read and delivery
 requirements.
 
-For a project rooted at the owner's home directory, a failed verifier preparation can retry with the entire home tree hidden and no project write grant. System observations still run under Landlock and require a successful command receipt.
+For a project rooted at the owner's home directory, a failed verifier preparation
+can retry with no project write grant while retaining read access to ordinary files
+available to the owner. Runtime stores and recognised credential paths remain
+hidden. System observations still run under Landlock and require a successful
+command receipt. The same read-only fallback is used by sparse-worktree verifier
+preflight when its normal worktree policy cannot be installed.

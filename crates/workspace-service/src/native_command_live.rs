@@ -96,8 +96,10 @@ impl Sandbox {
         )
     }
 
-    /// On a project rooted at HOME, a system verifier may use the stronger
-    /// restriction of hiding the entire checkout if the normal policy fails.
+    /// On a project rooted at HOME, retain host-readable user files while keeping
+    /// the runtime stores and recognised credentials protected. The verifier is
+    /// still read-only, so this fallback only broadens reads after the normal
+    /// project policy cannot be installed.
     pub(crate) fn system_verifier(
         root: &Path,
         environment: BTreeMap<OsString, OsString>,
@@ -107,7 +109,7 @@ impl Sandbox {
         }
         Self::with_environment_timed(
             root, Profile::ReadOnly, &[], &[], false, environment,
-            Some(&[root.to_path_buf()]), &mut || Ok(()), &mut BTreeMap::new(),
+            Some(&[]), &mut || Ok(()), &mut BTreeMap::new(),
         )
     }
 
@@ -670,16 +672,20 @@ pub(crate) mod tests {
         }
     }
     #[test]
-    fn home_system_verifier_reads_host_facts_and_denies_home_files() {
+    fn home_system_verifier_reads_user_files_but_keeps_credentials_and_writes_protected() {
         let f = Fixture::new();
         let home = f.0.join("home");
+        fs::write(home.join("ordinary-0600.txt"), "owner-readable").unwrap();
+        let mut mode = fs::metadata(home.join("ordinary-0600.txt")).unwrap().permissions();
+        mode.set_mode(0o600);
+        fs::set_permissions(home.join("ordinary-0600.txt"), mode).unwrap();
         let env = BTreeMap::from([("HOME".into(), home.clone().into_os_string())]);
         let result = Sandbox::system_verifier(&home, env);
         if !capability() {
             assert!(result.is_err());
             return;
         }
-        run(&result.unwrap(), "/usr/bin/grep -q '^MemAvailable:' /proc/meminfo; deny /bin/cat .ssh/id_ed25519; deny put probe", &[]);
+        run(&result.unwrap(), "/usr/bin/grep -q '^MemAvailable:' /proc/meminfo; /bin/grep -q owner-readable ordinary-0600.txt; deny /bin/cat .ssh/id_ed25519; deny put probe", &[]);
     }
 
     /// Whether this kernel enforces Landlock; without it every preparation fails closed.
