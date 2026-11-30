@@ -5874,6 +5874,8 @@ fn main() {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             service_regressions::batch().await;
             service_regressions::sprint().await;
+            service_regressions::planning_no_progress().await;
+            service_regressions::planning_correction().await;
         });
     }
     // Coordinator admission and configure need no namespace sandbox, so the

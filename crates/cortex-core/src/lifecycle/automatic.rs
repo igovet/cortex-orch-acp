@@ -1644,14 +1644,21 @@ pub fn initial_planning_tx(db: &Transaction<'_>, task: &str) -> CoreResult<Initi
         return Ok(InitialPlanning::Proceed);
     }
     let turns: i64 = db.query_row(
-        "SELECT count(*) FROM (
+        "WITH owner_input AS (
+            SELECT coalesce(max(id),0) AS since FROM runtime_events WHERE task_id=?1 AND type IN
+              ('USER_ANSWER_RECEIVED','USER_STEERING','TASK_REOPENED','OWNER_TASK_RESUMED')
+        )
+        SELECT count(*) FROM (
             SELECT e.id FROM runtime_events e JOIN delegation_provisioning p
               ON p.task_id=e.task_id AND p.channel_id=json_extract(e.payload_json,'$.channel_id')
+            CROSS JOIN owner_input
             WHERE e.task_id=?1 AND e.type='NATIVE_TURN_SETTLED'
               AND p.role_id='orchestrator'
               AND json_extract(e.payload_json,'$.stop_reason')='end_turn'
-              AND e.id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type IN
-                ('USER_ANSWER_RECEIVED','USER_STEERING','TASK_REOPENED','OWNER_TASK_RESUMED')),0)
+              AND e.id>owner_input.since
+              AND EXISTS(SELECT 1 FROM runtime_events opened WHERE opened.task_id=e.task_id
+                AND opened.type='NATIVE_SESSION_CONFIGURED' AND opened.id>owner_input.since
+                AND opened.id<e.id AND json_extract(opened.payload_json,'$.channel_id')=p.channel_id)
             LIMIT 2)",
         [task],
         |r| r.get(0),
@@ -1663,9 +1670,13 @@ pub fn initial_planning_tx(db: &Transaction<'_>, task: &str) -> CoreResult<Initi
     }
     require_processes_gone(db, task)?;
     let reason = "coordinator_no_progress_limit";
-    let key = super::loop_guard::key("stop", "", "initial_planning_no_checkpoint");
-    let history = super::loop_guard::history(db, task, &key, false)?;
-    let attempt = question_attempt(db, task, &key)?;
+    use super::loop_guard::{self as guard, Verdict};
+    let (history, _, _) = guard::observe_tx(
+        db, task, "stop", "", "initial_planning_no_checkpoint",
+        json!({"stop":reason,"settled_turns":turns}), false,
+        |_| Verdict::Break { action: "ask_owner" },
+    )?;
+    let attempt = question_attempt(db, task, &history.key)?;
     let ru = domain::task_language_tx(db, task)? == "ru";
     let name = task_name(db, task)?;
     let text = if ru {
@@ -1676,7 +1687,7 @@ pub fn initial_planning_tx(db: &Transaction<'_>, task: &str) -> CoreResult<Initi
     runtime_question_tx(
         db, task, 0, reason, &history, &[],
         json!({"reason":reason,"revision":0,"initial_planning":true,"settled_turns":turns,
-            "loop_key":key,"switch_coordinator":false}),
+            "loop_key":history.key,"switch_coordinator":false}),
         &text, attempt, ru,
     )?;
     Ok(InitialPlanning::WaitingForOwner)
@@ -1876,7 +1887,7 @@ fn apply_loop_answer(evidence: &mut Value, answer: Option<(String, i64)>) -> Vec
     evidence["owner_choice"] = json!(choice);
     let round = "The owner was asked after every strategy failed the same way";
     let instruction = match choice {
-        "other_approach" if initial_planning && !words.is_empty() => {
+        _ if initial_planning && !words.is_empty() => {
             evidence["owner_direction"] = json!(words);
             format!("The owner added this information after planning stalled: \"{words}\". Apply it to the original request.")
         }
@@ -2286,6 +2297,24 @@ pub fn idle_continuations(db: &Connection, task: &str) -> CoreResult<i64> {
 #[cfg(test)]
 mod owner_reason_tests {
     use super::*;
+
+    #[test]
+    fn planning_retry_keeps_attached_direction_and_delay() {
+        let at = unix_now();
+        for choice in ["retry_now", "retry_later", "other_approach"] {
+            let mut evidence = json!({"initial_planning": true});
+            let backoff = apply_loop_answer(&mut evidence, Some((format!("{choice}\n\nUse the saved measurement."), at)));
+            assert_eq!(evidence["owner_choice"], choice);
+            assert_eq!(evidence["owner_direction"], "Use the saved measurement.");
+            assert!(evidence["instruction"].as_str().unwrap().contains("Use the saved measurement."));
+            if choice == "retry_later" {
+                assert_eq!(evidence["not_before"], at + RETRY_LATER_SECONDS);
+                assert_eq!(backoff.len(), 1);
+            } else {
+                assert!(backoff.is_empty());
+            }
+        }
+    }
 
     /// 2026-11-25: a review blocked because no model had Review in its preferred
     /// work showed as a reason the app "cannot describe".

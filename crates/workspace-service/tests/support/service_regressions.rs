@@ -8,6 +8,7 @@ const VERIFY: &str = "service-regression-verification";
 const BATCH: &str = "service-regression-answer-files";
 const SPRINT: &str = "service-regression-sprint-questions";
 const NO_PROGRESS: &str = "service-regression-planning-no-progress";
+const CORRECTION: &str = "service-regression-planning-correction";
 const NEW_EVIDENCE: &str = "The disposable measurement is now available.";
 const FAILED: [&str; 3] = ["/usr/bin/cmp", "expected.txt", "work.txt"];
 const FIXED: [&str; 3] = ["/usr/bin/cmp", "correct-expected.txt", "work.txt"];
@@ -41,7 +42,10 @@ pub(super) fn run(mode: &str) -> bool {
             }
             BATCH => batch().await,
             SPRINT => sprint().await,
-            NO_PROGRESS => planning_no_progress().await,
+            NO_PROGRESS => {
+                planning_no_progress().await;
+                planning_correction().await;
+            }
             _ => return false,
         }
         println!("{mode}: passed");
@@ -132,6 +136,7 @@ async fn answer(
     project: &str,
     execution: &str,
     rows: &[Value],
+    option_id: Option<&str>,
     texts: &[&str],
     files: &[Vec<Value>],
 ) {
@@ -143,7 +148,7 @@ async fn answer(
         assert_eq!(&row["batchId"], batch);
         assert_eq!(row["acpSessionId"], first["acpSessionId"]);
         json!({"decisionId":row["decisionId"],"questionId":row["questionId"],"expectedVersion":row["version"],
-            "optionId":null,"text":text,"attachments":files})
+            "optionId":option_id,"text":text,"attachments":files})
     }).collect();
     let mut request = command(
         project,
@@ -249,9 +254,13 @@ pub(super) async fn planning_no_progress() {
         "distinct fake ACP prompts, not conversation replay"
     );
     let questions = open_questions(&service, &project, &execution, 1).await;
-    assert!(!questions[0]["prompt"].as_str().unwrap().contains("All 4 strategies"));
-    assert_eq!(events(&store, &execution, "USER_QUESTION_REQUESTED").len(), 1);
+    assert!(questions[0]["prompt"].as_str().unwrap().contains("still incomplete"));
+    let requested = events(&store, &execution, "USER_QUESTION_REQUESTED");
+    assert_eq!(requested.len(), 1);
+    assert_eq!(requested[0]["option_ids"], json!(["retry_now", "other_approach", "retry_later"]));
     assert_eq!(events(&store, &execution, "PLAN_ACCEPTED").len(), 0);
+    assert_eq!(events(&store, &execution, "NATIVE_TURN_SETTLED").len(), 2);
+    assert!(events(&store, &execution, "NATIVE_DRIVER_STOPPED").is_empty());
 
     let (draft,): (String,) = store.read(|db| {
         Ok(db.query_row(
@@ -288,12 +297,49 @@ pub(super) async fn planning_no_progress() {
     assert_eq!(events(&store, &execution, "USER_QUESTION_REQUESTED").len(), 1);
     assert!(events(&store, &execution, "ANSWER_SUBMITTED").is_empty());
 
-    answer(&service, &project, &execution, &questions, &[NEW_EVIDENCE], &[vec![]]).await;
+    // A real service restart must not turn this durable decision into recovery
+    // redispatch. Apply owner input only after seeing the same pending question.
+    service.stop().await.unwrap();
+    runner.await.unwrap().unwrap();
+    drop(service);
+    let service = Service::bind_native(f.config(), Arc::new(Routes)).await.unwrap();
+    service.activate(&project).await.unwrap();
+    let runner = tokio::spawn(service.clone().serve());
+    let restored = open_questions(&service, &project, &execution, 1).await;
+    assert_eq!(restored[0]["questionId"], questions[0]["questionId"]);
+    assert_eq!(engine_prompts(&f).len(), 2);
+    assert_eq!(events(&store, &execution, "USER_QUESTION_REQUESTED").len(), 1);
+
+    answer(
+        &service,
+        &project,
+        &execution,
+        &restored,
+        Some(restored[0]["options"][0]["optionId"].as_str().unwrap()),
+        &["Retry now: continue on the current approach\n\nThe disposable measurement is now available."],
+        &[vec![]],
+    )
+    .await;
     completed(&store, &execution).await;
     assert_eq!(engine_prompts(&f).len(), 3);
     assert_eq!(events(&store, &execution, "USER_ANSWER_RECEIVED").len(), 1);
+    assert_eq!(events(&store, &execution, "ANSWER_SUBMITTED").len(), 1);
     service.stop().await.unwrap();
     runner.await.unwrap().unwrap();
+    println!("planning stall: two prompts, one durable question across reconnect and restart, one answer after new evidence");
+}
+
+pub(super) async fn planning_correction() {
+    let (f, service, project, runner) = setup(CORRECTION).await;
+    let execution = start(&service, &project).await;
+    let store = f.store();
+    completed(&store, &execution).await;
+    assert_eq!(engine_prompts(&f).len(), 2);
+    assert_eq!(events(&store, &execution, "ANSWER_SUBMITTED").len(), 1);
+    assert!(events(&store, &execution, "USER_QUESTION_REQUESTED").is_empty());
+    service.stop().await.unwrap();
+    runner.await.unwrap().unwrap();
+    println!("planning correction: second prompt published one valid answer, without an owner question");
 }
 
 pub(super) async fn verification() {
@@ -333,6 +379,7 @@ pub(super) async fn verification() {
         &project,
         &execution,
         &rows,
+        None,
         &["Accept corrected check"],
         &[vec![]],
     )
@@ -379,7 +426,7 @@ pub(super) async fn batch() {
             .await,
         ],
     ];
-    answer(&service, &project, &execution, &open, &ANSWERS, &files).await;
+    answer(&service, &project, &execution, &open, None, &ANSWERS, &files).await;
     completed(&store, &execution).await;
     let settled = decisions(&service, &project, &execution).await;
     assert_question_batch(&settled);
@@ -491,6 +538,7 @@ pub(super) async fn sprint() {
         &project,
         &execution,
         &questions,
+        None,
         &ANSWERS,
         &[vec![], vec![], vec![]],
     )
@@ -564,7 +612,9 @@ pub(super) async fn peer() {
                         .unwrap();
                     writeln!(log, "{}", json!({"prompt":prompt})).unwrap();
                 }
-                if scenario == NO_PROGRESS && !body.contains(NEW_EVIDENCE) {
+                let recovered = body.contains(NEW_EVIDENCE)
+                    || (scenario == CORRECTION && body.contains("Do not repeat its prose."));
+                if matches!(scenario.as_str(), NO_PROGRESS | CORRECTION) && !recovered {
                     let count = std::fs::read_to_string("prompt-log.jsonl").unwrap().lines().count();
                     let text = match count {
                         1 => "No fixture measurement is available.",
@@ -583,7 +633,7 @@ pub(super) async fn peer() {
                     })).await.unwrap();
                     continue;
                 }
-                let call = if scenario == NO_PROGRESS {
+                let call = if matches!(scenario.as_str(), NO_PROGRESS | CORRECTION) {
                     json!({"name":"answer_submit","arguments":{"request_key":"new-evidence-answer",
                         "text":"The disposable measurement was received."}})
                 } else if scenario == VERIFY {
