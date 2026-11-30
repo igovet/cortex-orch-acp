@@ -89,6 +89,16 @@ and `incomplete` for builds without a manifest) and the newest two
 `.workspace-build/.cache/<channel>-<image>` caches per channel; a removed build
 also takes its `local-dev/` or `local-prod/` copy. It prints each removal and the
 total freed on stderr, and a hygiene failure never fails the finished build.
+An interrupted publication can leave a complete `build-*` copy under
+`local-dev/` or `local-prod/` after its top-level pair is gone. Cleanup
+catalogues only copies with a supported-channel manifest and its archive as a
+regular, non-symlink file. A Release handoff directory named after the first
+16 hex digits of its archive digest must match the digest in its manifest.
+The publication directory may also contain the archive checksum and signature. These copies share the per-channel newest-two
+budget with top-level builds and use the same installed, lock, container and
+age guards. Unknown evidence directories and incomplete copies are ignored. A
+top-level build is counted once, and its known local copies are removed with it
+when the publication contains only recognized package files.
 Never removed, whatever their age: the build in progress (`build-deb` holds an
 exclusive `flock` on its build directory for the whole build), any build or cache
 a running Docker or Podman container references (its `container.cid`, or a

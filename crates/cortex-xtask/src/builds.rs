@@ -30,6 +30,9 @@ const ENGINE_DEADLINE: Duration = Duration::from_secs(20);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
     Build,
+    /// A known, standalone `local-dev`/`local-prod` publication copy whose
+    /// top-level build pair is already gone.
+    Publication,
     Cache,
 }
 
@@ -94,6 +97,79 @@ fn build_name(name: &str) -> bool {
 fn digest_of(image: &str) -> Option<String> {
     let d = image.strip_prefix("sha256:").unwrap_or(image);
     (d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit())).then(|| d.to_owned())
+}
+
+const PUBLICATION_ROOTS: [(&str, &str); 2] = [("local-dev", "dev"), ("local-prod", "release")];
+
+struct PublicationMetadata {
+    stamp: String,
+    image: Option<String>,
+    archive: String,
+}
+
+fn absent(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// A published copy contains the archive, its manifest and optionally the signature pair.
+/// A production install may name the copy after the first 16 digits of the archive digest.
+fn publication_metadata(path: &Path, channel: &str) -> Option<PublicationMetadata> {
+    let manifest_path = path.join("manifest.json");
+    if !real_dir(path) || !fs::symlink_metadata(&manifest_path).ok()?.is_file() {
+        return None;
+    }
+    let manifest = parse(&read_text(&manifest_path).ok()?).ok()?;
+    if manifest.get("channel")?.as_str()? != channel {
+        return None;
+    }
+    let stamp = manifest.get("build_stamp")?.as_str()?;
+    let package = if channel == "dev" {
+        "cortex-workspace-dev_"
+    } else {
+        "cortex-workspace_"
+    };
+    let mut archives = manifest.get("artifacts")?.as_arr()?.iter().filter(|a| {
+        a.get("file")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.ends_with(".deb"))
+    });
+    let row = archives.next()?;
+    let archive = row.get("file")?.as_str()?;
+    let name = path.file_name()?.to_str()?;
+    if archives.next().is_some()
+        || !archive.starts_with(package)
+        || Path::new(archive).file_name()?.to_str()? != archive
+        || !fs::symlink_metadata(path.join(archive)).ok()?.is_file()
+    {
+        return None;
+    }
+    if !build_name(name) {
+        let digest = digest_of(row.get("sha256")?.as_str()?)?;
+        if channel != "release" || name.strip_prefix("build-") != Some(&digest[..16]) {
+            return None;
+        }
+    }
+    let checksum = format!("{archive}.sha256");
+    let signature = format!("{checksum}.sig");
+    for entry in fs::read_dir(path).ok()? {
+        let entry = entry.ok()?;
+        let file_name = entry.file_name();
+        if !entry.file_type().ok()?.is_file()
+            || !["manifest.json", archive, &checksum, &signature].contains(&file_name.to_str()?)
+        {
+            return None;
+        }
+    }
+    Some(PublicationMetadata {
+        stamp: stamp.to_owned(),
+        image: ["cache_key", "image"].iter().find_map(|field| {
+            manifest
+                .get(field)
+                .and_then(Value::as_str)
+                .and_then(digest_of)
+        }),
+        archive: archive.to_owned(),
+    })
 }
 
 /// Whether another process holds the build's `flock` (a build in progress).
@@ -181,7 +257,8 @@ pub fn inventory(output_root: &Path) -> Res<Vec<Item>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(items),
         Err(e) => return Err(format!("{}: {e}", output_root.display())),
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let path = entry.path();
         if !build_name(&name) || !real_dir(&path) {
@@ -242,12 +319,54 @@ pub fn inventory(output_root: &Path) -> Res<Vec<Item>> {
             container_id,
         });
     }
+    // A publication copy can outlive its top-level build when a previous
+    // cleanup was interrupted. Only catalogue copies with a real manifest,
+    // a supported channel and manifest-listed regular files. Unknown evidence
+    // directories remain untouched.
+    for (copy_name, channel) in PUBLICATION_ROOTS {
+        let copy_root = output_root.join(copy_name);
+        if !real_dir(&copy_root) {
+            continue;
+        }
+        let copies = match fs::read_dir(&copy_root) {
+            Ok(copies) => copies,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{}: {e}", copy_root.display())),
+        };
+        for entry in copies {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            if !name.starts_with("build-") || !absent(&output_root.join(&name)) {
+                continue;
+            }
+            let Some(metadata) = publication_metadata(&path, channel) else {
+                continue;
+            };
+            let used = mtime(&path.join("manifest.json")).max(mtime(&path));
+            let image = metadata.image;
+            if let Some(image) = &image {
+                let slot = image_use.entry(image.clone()).or_insert(used);
+                *slot = (*slot).max(used);
+            }
+            items.push(Item {
+                path,
+                kind: Kind::Publication,
+                group: channel.to_owned(),
+                recency: (metadata.stamp, used),
+                image,
+                artifacts: vec![metadata.archive],
+                container_id: None,
+                // `clean` owns the channel directory lock for this process.
+                // Do not mistake that lock for a concurrent publication lock.
+                locked: false,
+            });
+        }
+    }
     let cache_root = output_root.join(".cache");
     if real_dir(&cache_root) {
-        for entry in fs::read_dir(&cache_root)
-            .map_err(|e| e.to_string())?
-            .flatten()
-        {
+        for entry in fs::read_dir(&cache_root).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let path = entry.path();
             let Some((channel, image)) = name.split_once('-') else {
@@ -281,18 +400,27 @@ pub fn inventory(output_root: &Path) -> Res<Vec<Item>> {
     Ok(items)
 }
 
-fn referenced(item: &Item, protect: &Protect) -> bool {
+fn mounted(path: &Path, protect: &Protect) -> bool {
+    protect
+        .mounts
+        .iter()
+        .any(|m| m.starts_with(path) || path.starts_with(m) && m != Path::new("/"))
+}
+
+fn referenced(item: &Item, protect: &Protect, root: &Path) -> bool {
     item.container_id
         .as_ref()
         .is_some_and(|id| protect.running_containers.contains(id))
-        || protect
-            .mounts
-            .iter()
-            .any(|m| m.starts_with(&item.path) || item.path.starts_with(m) && m != Path::new("/"))
+        || mounted(&item.path, protect)
+        || (item.kind == Kind::Build
+            && item.path.file_name().is_some_and(|name| {
+                PUBLICATION_ROOTS
+                    .iter()
+                    .any(|(folder, _)| mounted(&root.join(folder).join(name), protect))
+            }))
 }
 
-/// Decide each item: newest `keep` per (kind, group) are kept; older ones are
-/// removed unless protected. Pure: reads nothing but its inputs.
+/// Rank builds (including unpaired publications) and caches per channel.
 pub fn select(items: &[Item], keep: usize, protect: &Protect, output_root: &Path) -> Vec<Decision> {
     let current_image = protect.current.as_ref().and_then(|c| {
         items
@@ -315,17 +443,20 @@ pub fn select(items: &[Item], keep: usize, protect: &Protect, output_root: &Path
                 .artifacts
                 .iter()
                 .any(|a| protect.installed.iter().any(|p| a.starts_with(p.as_str())));
-            let copy_in_use = item.kind == Kind::Build
-                && !protect.local_dev_free
-                && item
-                    .path
-                    .file_name()
-                    .is_some_and(|n| output_root.join("local-dev").join(n).exists());
+            let copy_in_use = !protect.local_dev_free
+                && match item.kind {
+                    Kind::Publication => item.group == "dev",
+                    Kind::Build => item
+                        .path
+                        .file_name()
+                        .is_some_and(|n| output_root.join("local-dev").join(n).exists()),
+                    Kind::Cache => false,
+                };
             let reason = if protect.current.as_ref() == Some(&item.path) {
                 "current build"
             } else if item.locked {
                 "build in progress"
-            } else if referenced(item, protect) {
+            } else if referenced(item, protect, output_root) {
                 "referenced by a running container"
             } else if installed {
                 "holds the installed package"
@@ -492,19 +623,14 @@ pub fn installed_prefixes(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn local_dev_free(output_root: &Path) -> bool {
-    if std::env::var_os(LOCAL_DEV_LOCK_HELD).is_some() {
-        return true;
+/// Keep the lock alive through selection and removal. The Dev builder may already own it.
+fn local_dev_guard(output_root: &Path) -> (bool, Option<fs::File>) {
+    let dir = output_root.join("local-dev");
+    if std::env::var_os(LOCAL_DEV_LOCK_HELD).is_some() || absent(&dir) {
+        return (true, None);
     }
-    let Ok(dir) = fs::File::open(output_root.join("local-dev")) else {
-        return true;
-    };
-    // Held while this process cleans; released when `dir` closes at exit.
-    let free = unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
-    if free {
-        std::mem::forget(dir);
-    }
-    free
+    let guard = if real_dir(&dir) { lock_build(&dir).ok() } else { None };
+    (guard.is_some(), guard)
 }
 
 /// Remove the decided items (and a removed build's local copies); print and return
@@ -518,17 +644,34 @@ pub fn apply(
     let mut freed = 0;
     let mut errors = Vec::new();
     for d in decisions.iter().filter(|d| d.remove) {
+        let Some(parent) = d.path.parent().filter(|parent| real_dir(parent)) else {
+            errors.push(format!("missing or unsafe parent for {}", d.path.display()));
+            continue;
+        };
+        let Some(name) = d.path.file_name() else {
+            continue;
+        };
         let mut paths = vec![d.path.clone()];
-        if let Some(name) = d
-            .path
-            .file_name()
-            .filter(|n| build_name(&n.to_string_lossy()))
-        {
-            for copy in ["local-dev", "local-prod"] {
-                let p = output_root.join(copy).join(name);
-                if real_dir(&p) {
-                    paths.push(p);
+        if parent == output_root && build_name(&name.to_string_lossy()) {
+            for (folder, channel) in PUBLICATION_ROOTS {
+                let folder = output_root.join(folder);
+                let copy = folder.join(name);
+                if real_dir(&folder)
+                    && real_dir(&copy)
+                    && (fs::read_dir(&copy).is_ok_and(|mut entries| entries.next().is_none())
+                        || publication_metadata(&copy, channel).is_some())
+                {
+                    paths.push(copy);
                 }
+            }
+        } else if let Some((_, channel)) = PUBLICATION_ROOTS
+            .iter()
+            .find(|(folder, _)| output_root.join(folder) == parent)
+        {
+            if !absent(&output_root.join(name)) || publication_metadata(&d.path, channel).is_none()
+            {
+                log(&format!("kept changed publication {}", d.path.display()));
+                continue;
             }
         }
         for path in paths {
@@ -566,10 +709,11 @@ pub fn clean(
     if fs::symlink_metadata(output_root).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err("build output must not be a symlink".into());
     }
+    let (local_dev_free, _channel_guard) = local_dev_guard(output_root);
     let mut protect = Protect {
         current: current.map(Path::to_path_buf),
         installed: installed(),
-        local_dev_free: local_dev_free(output_root),
+        local_dev_free,
         ..Protect::default()
     };
     containers(&mut protect)?;
@@ -721,6 +865,94 @@ mod tests {
         assert_eq!(inventory(&temp.0).unwrap()[0].image.as_deref(), Some(platform.as_str()));
         write_manifest("");
         assert_eq!(inventory(&temp.0).unwrap()[0].image.as_deref(), Some(image.as_str()));
+    }
+
+    fn publication(root: &Path, id: &str, stamp: &str) -> PathBuf {
+        let dir = root.join("local-dev").join(id);
+        let archive = format!("cortex-workspace-dev_{stamp}_amd64.deb");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("manifest.json"), format!(
+            r#"{{"channel":"dev","build_stamp":"{stamp}","artifacts":[{{"file":"native-fake-engine"}},{{"file":"{archive}"}}]}}"#
+        )).unwrap();
+        fs::write(dir.join(archive), b"package").unwrap();
+        dir
+    }
+
+    #[test]
+    fn published_and_unpaired_builds_share_retention_without_touching_other_files() {
+        let temp = TempDir::new("publication-retention").unwrap();
+        let root = &temp.0;
+        let old = publication(root, "build-older001", "20261101");
+        let retained = publication(root, "build-newer001", "20261102");
+        build(root, "build-paired01", Some(("dev", "20261103", &img('a'), "new.deb")), 1);
+        let paired = publication(root, "build-paired01", "20261103");
+        let extra = publication(root, "build-notes001", "20261101");
+        fs::write(extra.join("notes.txt"), "keep").unwrap();
+        let partial = publication(root, "build-noarch01", "20261101");
+        fs::remove_file(partial.join("cortex-workspace-dev_20261101_amd64.deb")).unwrap();
+        std::os::unix::fs::symlink(&retained, root.join("local-dev/build-link0001")).unwrap();
+
+        // The cleaner already owns the channel lock. Its own lock cannot hold all copies forever.
+        let _channel_lock = lock_build(&root.join("local-dev")).unwrap();
+        let protect = Protect { local_dev_free: true, ..Protect::default() };
+        let items = inventory(root).unwrap();
+        assert_eq!(items.len(), 3);
+        let decisions = select(&items, 2, &protect, root);
+        assert_eq!(removed(&decisions, root), BTreeSet::from(["local-dev/build-older001".into()]));
+        let (bytes, errors) = apply(root, &decisions, false, |_| {});
+        assert!(bytes > 0 && errors.is_empty());
+        assert!(!old.exists());
+        for path in [paired, retained, extra, partial] {
+            assert!(path.exists());
+        }
+    }
+
+    #[test]
+    fn release_publication_alias_must_match_archive_digest_and_survive_new_evidence() {
+        let temp = TempDir::new("publication-alias").unwrap();
+        let root = &temp.0;
+        let alias = root.join("local-prod/build-0123456789abcdef");
+        let archive = "cortex-workspace_1.0.6_amd64.deb";
+        let digest = "0123456789abcdef".repeat(4);
+        fs::create_dir_all(&alias).unwrap();
+        let manifest = format!(
+            r#"{{"channel":"release","build_stamp":"20261104000000000001","artifacts":[{{"file":"{archive}","sha256":"{digest}"}}]}}"#
+        );
+        fs::write(alias.join("manifest.json"), &manifest).unwrap();
+        fs::write(alias.join(archive), b"package").unwrap();
+        let items = inventory(root).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].path, alias);
+        let decisions = select(&items, 0, &Protect::default(), root);
+        assert!(decisions[0].remove);
+        fs::write(alias.join("owner-notes.md"), b"keep").unwrap();
+        assert_eq!(apply(root, &decisions, false, |_| {}), (0, vec![]));
+        assert!(alias.join("owner-notes.md").exists());
+        fs::remove_file(alias.join("owner-notes.md")).unwrap();
+        fs::write(
+            alias.join("manifest.json"),
+            manifest.replace(&digest, &"f".repeat(64)),
+        )
+        .unwrap();
+        assert!(inventory(root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn paired_cleanup_keeps_publication_with_owner_evidence() {
+        let temp = TempDir::new("publication-owner-evidence").unwrap();
+        let root = &temp.0;
+        let top = build(root, "build-dev00001", None, 1);
+        let copy = publication(root, "build-dev00001", "20261104");
+        fs::write(copy.join("owner-evidence.txt"), b"retain").unwrap();
+        let decisions = [Decision {
+            path: top.clone(),
+            remove: true,
+            reason: "test",
+        }];
+        let (_, errors) = apply(root, &decisions, false, |_| {});
+        assert!(errors.is_empty());
+        assert!(!top.exists());
+        assert!(copy.exists());
     }
 
     /// The newest two per channel survive, and so does every protected directory:
