@@ -1049,6 +1049,7 @@ fn process_start_ticks(pid: u32) -> Option<u64> {
         .ok()
 }
 
+#[cfg(test)]
 fn process_is_running(pid: u32, start: u64) -> bool {
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
         return false;

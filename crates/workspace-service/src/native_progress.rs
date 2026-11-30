@@ -469,6 +469,7 @@ fn wire_session(reference: &str) -> Option<&str> {
 }
 
 /// Spend from the events and usage records of one task. Pure: the tests feed it directly.
+#[cfg(test)]
 pub(crate) fn compute(state: &str, events: &[Event], usage: &[Usage], now: i64) -> Spend {
     compute_with_open(state, events, usage, now, None)
 }
