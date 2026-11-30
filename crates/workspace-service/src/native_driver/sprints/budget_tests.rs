@@ -3012,11 +3012,19 @@ async fn automatic_sprint_sends_a_failed_run_back_to_the_agent_then_asks_the_own
     // owner gets one decision with explicit asks and actions.
     let task = settled_peer(&runtime, &tasks[0]).await;
     fail_run(&runtime, &task, blocker).await;
-    service
-        .sprint_pass(&project, &runtime, &mut jobs, false)
-        .await
-        .unwrap();
-    let held = sprint(&service, &project, &id).await;
+    // The scheduler retries a live queue when repair admission or settlement is busy.
+    let held = tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let live = service.sprint_pass(&project, &runtime, &mut jobs, false).await.unwrap();
+            let held = sprint(&service, &project, &id).await;
+            if !held["automaticQueue"].is_null() {
+                break held;
+            }
+            assert!(live, "the failed task lost its scheduler wakeup: {held}");
+            assert_eq!(repairs_of(&runtime, &task).await, 1, "{held}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("the repeat failure never reached an owner decision");
     let hold = &held["automaticQueue"];
     assert_eq!(hold["code"], "task_failed", "{held}");
     assert_eq!(hold["nextActor"], "owner");
