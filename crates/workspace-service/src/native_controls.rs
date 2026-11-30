@@ -774,7 +774,8 @@ mod resume_tests {
     }
 
     /// Paused while a restart recorded an unknown session outcome (no owned process left):
-    /// a desktop message is refused as paused, so Continue is the owner's only way on.
+    /// a desktop follow-up uses the normal prompt path and resumes the task once the
+    /// runtime has settled the owned process.
     #[tokio::test(flavor = "multi_thread")]
     async fn continue_on_a_paused_task_held_by_a_lost_session_relaunches_it() {
         let (root, runtime, execution, task) = seeded(Routes {
@@ -800,11 +801,10 @@ mod resume_tests {
             .await,
             "PAUSED:"
         );
-        let error = runtime
+        runtime
             .control("project".into(), message(&execution, "paused-msg"))
             .await
-            .unwrap_err();
-        assert_eq!(error.to_string(), "task_paused");
+            .unwrap();
         // The attempt was settled by that recovery (its host is gone and no engine works
         // in the project), while the task stays held; a later recovery keeps it settled.
         runtime.recover_fixture().await.unwrap();
@@ -812,7 +812,6 @@ mod resume_tests {
             sql(&runtime, "SELECT state FROM capacity_reservations").await,
             "released"
         );
-        resume(&runtime, &execution, "continue-held").await.unwrap();
         coordinator_relaunched(&runtime).await;
         assert_ne!(
             sql(&runtime, "SELECT coalesce(blocker,'') FROM runtime_tasks").await,

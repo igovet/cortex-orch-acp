@@ -1155,9 +1155,12 @@ pub fn admit_input(
                     let boundary=lifecycle::steering::boundary_tx(db,&b.task,state)?;
                     if request["queued"]==true && !boundary {return refuse("queued_message_not_at_boundary");}
                     if state==TaskState::Paused {
-                        if action!="incoming_prompt" {return refuse("task_paused");}
-                        // A new owner message explicitly resumes the ACP chat. Resume
-                        // and source capture commit together, before any engine starts.
+                        // Both desktop prompt spellings are the normal owner follow-up
+                        // path. The transport uses `prompt` for the composer; ACP's
+                        // live-steering route uses `incoming_prompt`. Either message
+                        // explicitly resumes a paused task, and the source capture is
+                        // committed together before any engine starts.
+                        if !matches!(action, "prompt" | "incoming_prompt") {return refuse("task_paused");}
                         // Same pre-check as Resume: a refusal commits nothing.
                         if unsettled_tx(db,&b.task)? {return refuse("native_shutdown_unconfirmed");}
                         domain::owner_pause_tx(db,&b.task,&b.owner,&format!("incoming-resume:{}",key(request)?),true,b.version)?;
