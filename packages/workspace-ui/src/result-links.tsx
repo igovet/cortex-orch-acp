@@ -9,7 +9,7 @@ import { checkoutFiles, repoOf, taskCheckout } from "./review-model";
 export type ResultTarget = { kind: "url"; url: string } | { kind: "file"; path: string; line?: number; column?: number };
 export const ResultScope = createContext<() => { projectId: string; taskId?: string; projectCode?: boolean }>();
 
-type FileReference = { path: string; line?: number; column?: number; /** A bare root-level file name: a link only when the checkout has that file. */ tentative?: boolean };
+type FileReference = { path: string; line?: number; column?: number; /** Ambiguous prose: a link only if the checkout lists the exact file. */ tentative?: boolean };
 const controls = /[\u0000-\u001f\u007f]/;
 const scheme = /^[a-z][a-z\d+.-]*:/i;
 
@@ -19,14 +19,56 @@ export function fileReference(value: string, explicit = false): FileReference | 
   if (!match) return;
   const [, path, line, column, fragment] = match;
   if (scheme.test(path) || path.startsWith("//") || path.endsWith("/") || controls.test(path) || /[\\<>]/.test(path)) return;
-  if (!explicit && !(/^(?:\/|\.\.?\/)/.test(path) || (path.includes("/") && /\.[\p{L}\d_-]+$/u.test(path)) || ((line || fragment) && /^[\p{L}\d_./ -]+$/u.test(path)))) return;
+  const evidence = explicit ? "sure" : proseReference(path, !!(line || fragment));
+  if (!evidence) return;
   const positive = (n?: string) => n && Number.isSafeInteger(Number(n)) && Number(n) > 0 ? Number(n) : undefined;
-  return { path, line: positive(line ?? fragment), column: positive(column) };
+  return { path, line: positive(line ?? fragment), column: positive(column), ...(evidence === "tentative" ? { tentative: true } : {}) };
+}
+
+/** Extensionless names that are files only when the checkout has them. */
+const EXTENSIONLESS_FILE = /^(?:Makefile|GNUmakefile|Dockerfile|justfile|Justfile|LICENSE|Rakefile|Gemfile|Procfile|Vagrantfile|CODEOWNERS)$/;
+/**
+ * `example.com/docs/a.html`, `example.co.uk/docs` and `example.de:8080` are more likely hosts than checkout files; only checkout evidence makes
+ * them links. A host-like name is dotted alphanumeric labels ending in a lettered label (any top-level domain, no allowlist) or an IPv4
+ * address. A hidden directory (`.github`) has an empty first label and a version (`v1.2`) a numeric last label, so neither is host-like.
+ */
+const HOST_LIKE = /^(?:(?:[\p{L}\d](?:[\p{L}\d-]*[\p{L}\d])?\.)+\p{L}{2,}|\d{1,3}(?:\.\d{1,3}){3})$/u;
+const hasLetter = (text: string) => /\p{L}/u.test(text);
+
+/**
+ * Prose is not a path unless it carries positive evidence: a leading `/` with a lettered first segment, `./`, `../`, `~/` with a
+ * letter after it, a file name with a lettered extension and stem, or a known extensionless file name. Digits, slashes and colons
+ * alone (`13:20`, `16/9:1`, `3/4.5`, `1.0.6`, `127.0.0.1:8080`, `TCP/IP`, `and/or`) never qualify.
+ * Ambiguous references (such as a numeric file stem, a host-like first segment or an extensionless name with a line suffix)
+ * are tentative: only an exact checkout entry makes them links.
+ */
+function proseReference(path: string, suffix: boolean): "sure" | "tentative" | undefined {
+  if (suffix && !/^[\p{L}\d_./~ -]+$/u.test(path)) return;
+  const prefixed = /^(?:\.\.?\/|~\/)+/.exec(path);
+  if (prefixed) return hasLetter(path.slice(prefixed[0].length)) ? "sure" : undefined;
+  const absolute = path.startsWith("/");
+  const segments = (absolute ? path.slice(1) : path).split("/");
+  if (segments.some(s => !s || s === "." || s === "..")) return;
+  const base = segments[segments.length - 1], dot = base.lastIndexOf(".");
+  const extension = base.slice(dot + 1);
+  const hasExtension = dot >= 0 && /^[\p{L}_-][\p{L}\d_-]*$/u.test(extension);
+  const named = hasExtension && (dot === 0 || hasLetter(base.slice(0, dot)));
+  const known = EXTENSIONLESS_FILE.test(base);
+  if (absolute) return segments.length > 1 ? (hasLetter(segments[0]) ? "sure" : undefined) : named ? "sure" : undefined;
+  if (segments.length > 1) {
+    // Relative paths such as reports/2026.csv have a plausible extension, but not a lettered stem.
+    if (!named && hasExtension && /^\p{L}/u.test(extension)) return "tentative";
+    const letters = segments.slice(0, -1).some(hasLetter);
+    if (HOST_LIKE.test(segments[0])) return named || suffix ? "tentative" : undefined;
+    if (named || (known && letters)) return "sure";
+    return suffix && letters && hasLetter(base) ? "tentative" : undefined;
+  }
+  return suffix && (named || hasLetter(base)) ? "tentative" : undefined;
 }
 
 /** A single-segment name in a code span (`README.md`, `Makefile`). It becomes a link only when the checkout lists it. */
 export function bareFileReference(value: string): FileReference | undefined {
-  if (value.length > 100 || !(/^[\p{L}\d_-][\p{L}\d_.-]*\.[\p{L}\d_-]{1,10}$/u.test(value) || /^(?:Makefile|Dockerfile|LICENSE)$/.test(value))) return;
+  if (value.length > 100 || !(/^[\p{L}\d_-][\p{L}\d_.-]*\.[\p{L}\d_-]{1,10}$/u.test(value) || EXTENSIONLESS_FILE.test(value))) return;
   return { path: value, tentative: true };
 }
 
@@ -205,6 +247,8 @@ export function ResultLink(props: { href: string; reference?: FileReference; cla
     if (busy()) return;
     if (pathInfo()) { close(); return; }
     setStatus("");
+    // A home-relative path cannot be expanded here: show it as written rather than looking for it under the checkout.
+    if (ref.path.startsWith("~/")) { setInfo({ path: ref.path }); return; }
     const artifact = !props.href.startsWith("#") && ws.machine().kind === "local" && mediaArtifact.test(ref.path);
     if (artifact) {
       // Only the explicit second action reaches the native opener.

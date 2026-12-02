@@ -14,6 +14,7 @@ const SHARED_ROLE_IDS: &[&str] = &[
     "cortex-control",
     "coordinator-communication",
     "content-safety",
+    "editorial-self-check",
     "tool-discipline",
     "knowledge-harvest",
     "documentation-sync",
@@ -197,6 +198,7 @@ const DESIGN_REFERENCE_PATHS: &[(&str, &str, &str)] = &[
     ),
 ];
 const NAMED_COORDINATOR: &[&str] = &[
+    "editorial-self-check",
     "tool-discipline",
     "coordinator-communication",
     "content-safety",
@@ -218,6 +220,7 @@ const NAMED_COORDINATOR: &[&str] = &[
     "worker-routing",
 ];
 const NAMED_WORKER: &[&str] = &[
+    "editorial-self-check",
     "tool-discipline",
     "tool-discipline-worker",
     "content-safety",
@@ -236,11 +239,13 @@ const NAMED_WORKER: &[&str] = &[
     "design-visual-qa",
 ];
 const INLINED_COORDINATOR: &[&str] = &[
+    "editorial-self-check",
     "tool-discipline",
     "content-safety",
     "coordinator-communication",
 ];
 const INLINED_WORKER: &[&str] = &[
+    "editorial-self-check",
     "tool-discipline",
     "tool-discipline-worker",
     "content-safety",

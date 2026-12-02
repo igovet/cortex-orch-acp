@@ -25,8 +25,8 @@ The final text for a session is built in
    `## Skills already included` (the always-included skills in full) and
    `## Skills, and when to read one` (an `id -- trigger` list of situational
    skills read on demand with Cortex MCP `read_skill`). Always included:
-   coordinator — `tool-discipline`, `content-safety`, `coordinator-communication`;
-   worker — `tool-discipline`, `tool-discipline-worker`, `content-safety`,
+   coordinator — `editorial-self-check`, `tool-discipline`, `content-safety`, `coordinator-communication`;
+   worker — `editorial-self-check`, `tool-discipline`, `tool-discipline-worker`, `content-safety`,
    `report-publication`, `code-and-evidence`; the consultant skips the ones in
    `CONSULTANT_EXCLUDED_NAMED`. Source: `crates/cortex-xtask/src/instructions.rs`
    (`composed_instructions`, `INLINED_COORDINATOR`, `INLINED_WORKER`,
@@ -136,9 +136,12 @@ brief and served tool catalogue (`recovery_context::record_delivery_tx`).
 OpenCode also has a launch-time agent prompt, but it belongs to the separate
 catalog-read process (`machine/config_opencode.rs`), not to task sessions.
 
-Short-text generation sessions (`short_text_engine.rs`) are separate: they use a
-one-sentence text-generation instruction through the same two channels (Claude
-`systemPrompt`, Codex instruction file) and receive no role instructions.
+Short-text generation and side-chat sessions (`short_text_engine.rs`) are separate
+and receive no task-role instructions. Human-facing short text and side-chat
+answers append the canonical `skills/editorial-self-check/SKILL.md` body to their
+own instructions, delivered through Claude `systemPrompt` or the Codex instruction
+file. Machine-oriented question translation retains its separate instruction.
+Delivery is guidance, not proof that a model complies or an editorial acceptance gate.
 
 ## Roles
 
@@ -147,6 +150,8 @@ request. `compose(name, stage, engine)` picks the profile (`orchestrator` for th
 coordinator, a `worker-*` id otherwise) and filters the served tool list.
 
 - **Coordinator** — `orchestrator` body and coordinator inlined skills.
+  The shared `editorial-self-check` is inlined for coordinators and workers:
+  it guides prose drafting and review, not authorship detection or acceptance.
 - **Writing worker** — worker body and the worker inlined skills
   (`INLINED_WORKER`). The mutation-only skills `skill-authoring` and
   `knowledge-harvest` are not inlined: eligible writing profiles see their

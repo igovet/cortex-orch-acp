@@ -2,6 +2,12 @@
   <img src="./assets/logo.png" alt="Cortex logo" width="120" />
 </p>
 
+Coordinator and worker instructions, side-chat answers and short-text requests include an [editorial self-check](docs/features/unified-system-prompt/index.md#delivery-per-engine) for human-facing prose. It asks models to preserve evidence and uncertainty; delivery does not guarantee compliance and is not an acceptance gate.
+
+Cortex [waits for memory](docs/features/task-lifecycle/index.md#host-memory-and-heavy-commands) before starting more managed work under pressure. Workspace shows the wait and resumes automatically when there is headroom. It also shows [file and worker waits](docs/cortex-workspace/local-task-execution.md#waiting-for-files-and-other-work) with waiting indicators.
+
+Worker briefs carry recent owner decisions across replans. Read-only verification uses a writable Cargo target, and final answers can display a translated label for a retained check.
+
 <h1 align="center">Cortex</h1>
 <p align="center"><strong>Multi-agent coordination for software work, as an ACP agent.</strong></p>
 
@@ -22,15 +28,28 @@ Workspace shows the saved machine name on startup. Release and Dev each keep the
 
 Both Workspace Debian packages include [built-in MCP tools](docs/project/packaging.md#built-in-workspace-mcp-servers): codebase-memory-mcp and Playwright with its own headless Chromium. Eligible workers get them without setup. For read-only review, Cortex prepares a private checkout index before offering code searches. Settings shows the bundled tools as locked.
 
-In Workspace, open [Board](docs/cortex-workspace/SCREENS.md#conversation-adoption) just below Home to see work across the selected machine. Switch between Board and List, narrow the scope to one project, or filter by task title. On a phone, swipe across status columns and scroll within each column to see more cards. Select a card or row to open its task.
+In Workspace, open [Board](docs/cortex-workspace/SCREENS.md#conversation-adoption) just below Home to see work across the selected machine. Switch between Board and List, narrow the scope to one project, or filter by task title. On a phone, swipe across status columns and scroll within each column to see more cards. Select a card or row to open its task. A sprint card reflects changes to the task's coordinator model and effort instead of continuing to show the original plan's route.
 
 In Workspace, use **⋯** on a task to open its [task actions](docs/cortex-workspace/SCREENS.md#task-actions). On desktop, right-click a sidebar row, list row, board card or dashboard task row to open the same menu.
+
+Task conversations open at the newest messages on desktop and phone. Scroll up
+to load earlier history without losing your place. Expanded command output
+keeps its place while a refresh is pending.
+`/skill-management` is highlighted as you type it, not linked in sent text.
+Code fences and horizontal rules are visible while composing, and the message
+still sends the Markdown source.
+See [conversation updates](docs/cortex-workspace/local-task-execution.md#conversation-loading-and-order)
+and [message shortcuts](docs/cortex-workspace/local-task-execution.md#file-mentions-commands-and-skills-in-a-message).
+
+[Workspace keyboard shortcuts](docs/cortex-workspace/local-task-execution.md#editing-a-description-or-message) such as Ctrl+I for Inbox work when you switch to a non-Latin layout. Standard editing shortcuts use the browser or desktop WebKit's native behavior.
 
 Workspace copies IDs, paths, Markdown messages and fenced code as plain text.
 If the clipboard cannot accept the value, Workspace shows the exact text for
 manual copying. Coordinators and workers can select and read [published Workspace reports](docs/features/markdown-reports/index.md#reports-from-related-workspace-items) across tasks without asking the owner to supply each ID.
 Coordinators and workers can also [propose a draft change](docs/cortex-workspace/local-task-execution.md#agent-proposals-for-saved-tasks) in their current project.
 Nothing is saved until you review and allow the exact proposal, even in Auto mode.
+
+When you use **Send now** to ask for a replan while work is running, the coordinator can [stop the affected worker](docs/features/steering-and-questions/index.md#stop-a-worker-to-replan) without interrupting unrelated workers. Workspace shows the stop and its reason. Stopping does not undo changes or accept unfinished work.
 
 Use **⋯** beside a sprint in either sidebar view to close or delete it. The confirmation names the project and sprint.
 
@@ -42,6 +61,8 @@ The row's tooltip and accessible name give the breakdown by status.
 
 Workspace applies confirmed streaming conversation updates to the matching
 execution as their history arrives. See [Workspace performance](docs/cortex-workspace/performance.md#board-update-latency-fake-transport-baseline).
+[Older desktop tabs](docs/cortex-workspace/SCREENS.md#tabs-desktop) can release
+their view without closing the tab or discarding unsent work.
 
 Sending a message while reviewing a Workspace result returns the task to its
 coordinator, including when the worktree has changed. Choose **Ask about result…**
@@ -580,6 +601,8 @@ Paseo history restoration validates message identity and replay completeness;
 the 0.14.0 SDK's derived message and reasoning IDs are supported by the replay gate. See
 [history recovery](integrations/paseo/HISTORY.md) for verification limits.
 
+For a faster checkout functional check without a Debian build, use the [isolated Workspace web loop](docs/project/verification.md#fast-workspace-web-loop). It is not native desktop or installed-package qualification.
+
 For local desktop Debian builds, run `./scripts/build-dev-deb.sh` or
 `./scripts/build-prod-deb.sh`; archives stay under git-ignored `.workspace-build/`.
 Run the prod wrapper explicitly for a non-official production-channel build in a disposable environment; its Debian version ends in `.local` and is rejected by the GitHub publisher. Dev remains the default, with a separate store.
@@ -761,6 +784,7 @@ paragraphs, quotes and code, and omit empty outcome counters. On the local deskt
 video and subtitle file links offer **Open in default app** without leaving the result.
 A relative link can wait for the task’s checkout in the popup and offers **Retry** if the path cannot be confirmed. If the handoff fails, the popup shows why and lets you copy the path or try opening it again.
 Drag from a link label or path to select it and copy it as plain text. On touch screens, press and hold the link to select it; when the browser cannot start selection on a link, Workspace offers **Copy link text**.
+Clock times and ratios in prose stay text. An ambiguous file reference such as `reports/2026.csv` becomes a link only when that exact file is listed in the checkout.
 See [Result links](docs/cortex-workspace/local-task-execution.md#result-links).
 Plain project folders support tasks and result acceptance without Git: a folder in no repository is observed by walking it (same hashing, exclusions and bounds as a repository; nothing is ignored), so baseline, review change lists, verification and completion work there, while a repository Git cannot read still stops the task with a stop question naming that cause. Opening plain folders and reading files or snapshots does not require an installed Git executable. Git initialization is explicit and requires Git;
 local Commit, squash merge and task closure need no remote. Local-only repositories omit network controls and push/PR wording; generated commit messages are English independently of conversation language. Task actions open the actual checkout in the detected editor, with a visible reason when unavailable. Worktree settings allow writable external `.cortex/worktrees` folders, retain refused drafts with a persistent reason, and never move existing checkouts. Diagnostics list each failing check and its recovery steps, including in Copy report. Accept binds the reviewed runtime-evidence version while displaying its result number; late progress/transcript updates do not invalidate unchanged work. Refused or unconfirmed acceptance stays beside the result with a **Refresh result** action, even after its toast closes. Refresh result rereads that project's review state and keeps the confirmed sidebar on screen.
@@ -836,9 +860,24 @@ Closing an already verified producer preserves that exact output for handoff.
 Automatic keeps the queue paused while the same required output remains unavailable.
 [Typed sprint dependencies](docs/features/orchestration/index.md#typed-sprint-dependencies)
 
-Workspace saves a task from its description, then names it asynchronously through
-its configured model route. Owner renames always win; unavailable naming
-keeps the description fallback and marks title generation as failed. See [local task execution](docs/cortex-workspace/local-task-execution.md#automatic-task-titles).
+Plans now bind each typed output to one producer node before dispatch. A legacy
+single-producer plan remains readable through inferred ownership; ambiguous,
+duplicate or unknown ownership is refused. When a worker failure belongs to
+another role, the runtime uses one scoped, authenticated handoff-coordinator
+attempt and then returns to ordinary recovery if it cannot complete. Review
+findings are checked against real nodes and declared paths, and cross-cutting
+findings are sent to every affected branch. Durable waits retain their reason,
+next actor and resume condition across service restart; unknown effects remain
+held and are not replayed.
+
+An existing Workspace task and its conversation can be continued after installing
+the updated Dev service. Loading a saved session replays its recorded history;
+the next owner message or settled checkpoint uses the new runtime rules. Accepted
+plans and published results are not rewritten retroactively, and a lost engine
+process is not silently reattached. Legacy incoming ACP chats that are read-only
+remain history; they require a new session for new work.
+
+In **New task** or **Knowledge and skills**, enter a [task title before saving](docs/cortex-workspace/local-task-execution.md#automatic-task-titles) to skip automatic naming. If you leave it blank, Workspace saves the task from its description and requests a title in the background. Saving a draft does not start the task. Long saved descriptions open in full in the task conversation and in [Edit task](docs/cortex-workspace/local-task-execution.md#editing-saved-tasks-and-closing-sprints); the board only carries a short preview when the full text does not fit.
 
 Workspace reads as a conversation on every page, and every message box is one shared composer: Attach and
 Voice in the same places, model and effort where an engine is called (never in an answer, which continues
@@ -970,11 +1009,11 @@ flowchart LR
    investigation, or capability outside its own role becomes a specialist
    assignment in a structured plan instead. See
    [capability-based delegation](docs/features/roles-and-delegation/index.md#capability-based-delegation).
-2. **The runtime validates the plan and schedules workers.** Each plan node
-   names a role (coder, reviewer, tester, designer, technical writer, and 19
-   others) and may carry a model recommendation, but the runtime — not the
-   model — makes the final engine/model/effort decision from the current
-   catalog, task tier, work kind, and routing policy. See
+2. **The runtime validates the plan and schedules workers.** New execution
+   steps use Explorer for investigation or General for implementation, with
+   competencies suited to the work. The runtime schedules independent review,
+   verifies the result and selects the engine, model and effort from the
+   current catalog, task tier, work kind and routing policy. See
    [automatic routing](docs/features/routing-and-fallback/index.md#automatic-worker-routing-tiers-model-hints-and-ranking).
 3. **Independent specialist workers run in parallel**, one ACP session per
    worker, each on the engine/model the runtime picked for it. One chat
@@ -1382,7 +1421,7 @@ shows when it was observed, marked stale after 15 minutes; no five-hour or OpenC
 Codex weekly display follows the reported 10080-minute duration, whether the provider calls that slot
 primary or secondary. Missing duration or expired quota remains unavailable.
 
-Accept and check-rerun commands use the result identity the screen displays, from the delivered machine facts; the raw wire result is used only when no result fact is supplied. Server acceptance still revalidates current evidence. See [local task execution](docs/cortex-workspace/local-task-execution.md).
+Accept and check-rerun commands use the result identity the screen displays, from the delivered machine facts; the raw wire result is used only when no result fact is supplied. Accepted-result labels use the same task-local result number in board and detail views. Automatic finish consent after manual acceptance still uses the saved result version and digest, not that label. Server acceptance still revalidates current evidence. See [local task execution](docs/cortex-workspace/local-task-execution.md).
 
 First activation and background setup are followed by fresh configuration reads. Settings conflicts keep the draft for explicit review and reapplication, while Git Commit uses the visible local message immediately. Sprint planning requires a connected, selectable model before creating planning work. Worktree reset uses the service-reported channel default and never moves existing checkouts. See [local task execution](docs/cortex-workspace/local-task-execution.md).
 
@@ -1490,6 +1529,8 @@ scripts/cortex-xtask.sh test-fast --affected BASE # opt-in: only Rust packages c
 scripts/cortex-paseo-tools.sh acp-smoke          # no-paid startup smoke
 ```
 
+An exact exit-zero rerun of an unproved inline shell can close its original worker-check failure without counting as a pass. Use a direct check command to prove the result. See [check history](docs/features/orchestration/index.md#check-history-and-current-outcome).
+
 Failed Rust test steps print bounded diagnostic names when Cargo and libtest identify them. A test executable that exits without naming a test is reported as an executable. For final runtime verification of this checkout, use the [bounded suite command groups](docs/project/verification.md#running-the-suite-inside-a-runtime-sandbox) so the verifier can retain a receipt for each group.
 The final verifier and program preflight use the host-visible read-only command
 profile with the owner's resolved tool path, including NVM when present. The
@@ -1538,7 +1579,7 @@ card](docs/cortex-workspace/SCREENS.md#owner-action-card).
 
 Workers can open a verified sprint input by the report ID in their assignment, including when a predecessor task published it.
 
-Codex and Claude discover Cortex tools through `tools_discover`. Engines can issue separate independent read calls in the same turn or group eligible Cortex reads in `read_batch`. In a batch, a retained-output page that reaches the inline limit returns a smaller successful page; follow its `next_offset` with the same `large_output_id`. When reading a known sibling referenced by a file, pass its direct checkout-relative path without dot segments. Workers can hand a long foreground command back to the runtime and resume with its terminal receipt. Its reference also supports a status read while other work continues. With project read access, workers can also wait for an existing external job's status file in their checkout. Cortex observes the producer's status and resumes the worker when the wait ends. See [tool discovery and waits](docs/features/tool-discovery-and-read-batch/index.md).
+Codex and Claude discover Cortex tools through `tools_discover`. Engines can issue separate independent read calls in the same turn or group eligible Cortex reads in `read_batch`. Batched images return metadata without failing unrelated reads; call the image's tool directly to receive its content. In a batch, a retained-output page that reaches the inline limit returns a smaller successful page; follow its `next_offset` with the same `large_output_id`. When reading a known sibling referenced by a file, pass its direct checkout-relative path without dot segments. Workers can hand a long foreground command back to the runtime and resume with its terminal receipt. A Command Wait can succeed even when the command times out, is stopped, or exits nonzero. Read the command receipt to see what happened; the wait is not a passing check. With project read access, workers can also wait for an existing external job's status file in their checkout. Cortex observes the producer's status and resumes the worker when the wait ends. See [tool discovery and waits](docs/features/tool-discovery-and-read-batch/index.md).
 
 Workspace restores unsent conversation text on the same device when the same
 conversation reopens. A confirmed send clears the submitted version. During a

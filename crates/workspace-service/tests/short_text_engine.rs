@@ -193,6 +193,32 @@ async fn scenarios() {
     .await;
     assert_eq!(answer, Err("no_read_only_mode"));
 
+    // Inspect the actual instructions delivered through both engine channels.
+    let skill = include_str!("../../../skills/editorial-self-check/SKILL.md");
+    let body = skill.split_once("\n---\n").unwrap().1.trim();
+    for engine in [EngineKind::Claude, EngineKind::Codex] {
+        let spec = || if engine == EngineKind::Codex { codex_launch(&home) } else { launch(engine, &home) };
+        let short = complete(spec(), "fixture-model", &low, "echo-instructions", Duration::from_secs(20)).await.unwrap();
+        assert!(short.contains(body));
+        assert!(short.contains("Respond with text only."));
+        assert!(short.contains("output format and length limits; those requirements take precedence"));
+        for prompt in [
+            "Write a title: at most 8 words; reply with the title only.",
+            "Draft a commit subject at most 72 characters, then a blank line and body.",
+            "Draft a PR title and body; preserve `cargo test --locked --offline`.",
+        ] {
+            // The fake echoes the actual request body, without altering it.
+            assert_eq!(complete(spec(), "fixture-model", &low, prompt, Duration::from_secs(20)).await.as_deref(), Ok(prompt));
+        }
+        let custom = "Answer in French; preserve the exact 50-character limit.";
+        let side = side_answer(spec(), "fixture-model", &low, custom, "echo-instructions", Duration::from_secs(20), &home).await.unwrap();
+        assert!(side.contains(custom));
+        assert!(side.contains(body));
+        let result = workspace_service::short_text_engine::side_result_answer(spec(), "fixture-model", &low, custom, "echo-instructions", Duration::from_secs(20)).await.unwrap();
+        assert!(result.contains(custom) && result.contains(body));
+        let machine = workspace_service::short_text_engine::result_answer(spec(), "fixture-model", &low, custom, "echo-instructions", Duration::from_secs(20)).await.unwrap();
+        assert_eq!(machine, custom);
+    }
     side_chat(&home).await;
 
     // Every run's private scratch directory is gone.

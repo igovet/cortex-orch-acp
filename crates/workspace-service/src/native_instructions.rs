@@ -82,11 +82,14 @@ pub(crate) fn is_profile(name: &str) -> bool {
 /// One capability filter shared by the gateway and instruction renderer.
 pub(crate) fn supports(stage: Option<&str>, name: &str) -> bool {
     if stage == Some(cortex_core::lifecycle::steering::ACTIVE_STAGE) {
-        return matches!(name, "steer_plan" | "steer_worker") || schema::active_steering_read(name);
+        return matches!(name, "steer_plan" | "steer_worker" | "steer_worker_stop") || schema::active_steering_read(name);
     }
     if stage == Some(cortex_core::lifecycle::obstacles::DECISION_STAGE) {
         return matches!(name, "owner_decision_retry" | "user_question_request")
             || schema::active_steering_read(name);
+    }
+    if stage == Some("handoff") {
+        return name == "handoff_retry" || schema::active_steering_read(name);
     }
     match name {
         "read_skill"
@@ -95,6 +98,7 @@ pub(crate) fn supports(stage: Option<&str>, name: &str) -> bool {
         | "user_question_request"
         | "answer_submit"
         | "plan_submit"
+        | "handoff_retry"
         | "list_route_options"
         | "synthesis_submit"
         | "verification_submit"
@@ -391,6 +395,18 @@ mod tests {
         assert!(read_skill("worker-ux-designer", "design-colors").is_ok());
         assert!(read_skill("worker-senior-consultant", "tool-discipline-worker").is_err());
         assert!(read_skill("worker-explorer", "skill-authoring").is_err());
+    }
+
+    #[test]
+    fn editorial_self_check_is_inlined_for_coordinator_and_all_workers() {
+        for engine in [EngineKind::Claude, EngineKind::Codex, EngineKind::OpenCode] {
+            for name in bundle().profiles.keys() {
+                let text = compose(name, Some("execution"), engine).unwrap();
+                assert!(text.contains("Apply this judgment while writing or revising human-facing content"), "{name} {engine:?}");
+                assert!(text.contains("In review-only work, give located, actionable findings"), "{name} {engine:?}");
+                assert!(read_skill(name, "editorial-self-check").is_ok(), "{name}");
+            }
+        }
     }
 
     #[test]

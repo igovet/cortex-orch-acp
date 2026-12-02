@@ -178,7 +178,7 @@ fn choose(
                 .build()
                 .map_err(|_| "engine_unavailable")?;
             if result_only {
-                return runtime.block_on(crate::short_text_engine::result_answer(
+                return runtime.block_on(crate::short_text_engine::side_result_answer(
                     launch, &model, &parameters, system, prompt, budget,
                 ));
             }

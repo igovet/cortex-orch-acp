@@ -243,12 +243,24 @@ fn goal_followups_and_max_plan_stay_under_the_ceiling_without_repeating_the_goal
         .unwrap();
     let omitted = notice["omitted"].as_i64().unwrap() as usize;
     assert!(omitted > 0);
-    assert!(notice["how_to_read"]
-        .as_str()
-        .unwrap()
-        .contains("<event_id>:constraint"));
-    let ids = notice["omitted_event_ids"].as_array().unwrap().len();
-    assert_eq!(ids, omitted);
+    let instructions = notice["how_to_read"].as_str().unwrap();
+    assert!(instructions.contains("read_source"));
+    assert!(instructions.contains("exact ID followed by :constraint"));
+    assert!(instructions.contains("steering:<n>"));
+    let ids = notice["omitted_event_ids"].as_array().unwrap();
+    assert_eq!(ids.len(), omitted);
+    let unique: std::collections::BTreeSet<_> = ids.iter().map(|id| id.as_i64().unwrap()).collect();
+    assert_eq!(unique.len(), omitted);
+    s.read(|db| {
+        for id in unique {
+            let count: i64 = db.query_row(
+                "SELECT count(*) FROM task_events WHERE task_id='t' AND id=? AND event_type='user_message'",
+                [id], |row| row.get(0),
+            )?;
+            assert_eq!(count, 1);
+        }
+        Ok(())
+    }).unwrap();
     assert_eq!(notice["index_complete"], true);
 }
 const TEXT_PROBE: usize = 2_000;
@@ -323,6 +335,37 @@ fn realistic_event_volume_stays_bounded_and_visible() {
         !text.contains(&"s".repeat(2000)),
         "worker results are carried once, in current_nodes"
     );
+}
+// Messages now reach the wire's 500,000-character cap; the capsule carries a long text as a bounded preview
+// with its size and digest, so even several of them leave it far below the ceiling.
+#[test]
+fn goals_and_followups_at_the_message_cap_stay_under_the_ceiling() {
+    let p = Project::new();
+    let s = p.open();
+    let cap = workspace_protocol::TEXT_CHARACTERS;
+    let goal = "g".repeat(cap);
+    TaskMachine::new(&s).create("t", &goal, "owner").unwrap();
+    s.write(|db| {
+        db.execute("INSERT INTO acp_host_sessions VALUES ('acp-1',?,'t','{\"name\":\"cortex-rust-acp\"}','{}','[]','now',NULL)",
+            [p.0.to_str().unwrap()])?;
+        for n in 0..4 {
+            let text = format!("{n}{}", "f".repeat(cap - 1));
+            db.execute("INSERT INTO host_transcript(session_id,seq,kind,text,attachments_json,created_at) VALUES ('acp-1',?,'user_message',?,NULL,?)",
+                (n as i64, &text, format!("2026-01-01T00:00:{:02}.000001+00:00", n)))?;
+            db.execute("INSERT INTO task_events(task_id,event_type,dedup_key,payload_json,origin,created_at) VALUES ('t','user_message',?,?,'owner','now')",
+                (format!("k{n}"), json!({"text":text}).to_string()))?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let v = s.read(|db| snapshot(db, "t")).unwrap();
+    let text = v.to_string();
+    assert!(text.chars().count() <= cortex_core::recovery_context::MAX_CHARACTERS, "{}", text.chars().count());
+    assert_eq!(v["original_goal"]["clipped"], true);
+    assert_eq!(v["original_goal"]["size_chars"], cap);
+    assert!(v["original_goal"]["how_to_read"].as_str().unwrap().contains("read_source"));
+    assert!(!text.contains(&"g".repeat(33_000)), "a long goal is carried as a preview");
+    assert!(!text.contains(&"f".repeat(5_000)), "a long follow-up is carried as a preview");
 }
 #[test]
 fn maximum_size_plans_fit_and_keep_own_objective_whole() {
@@ -525,6 +568,11 @@ fn brief_lists_predecessor_reports_constraints_and_acceptance() {
         db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'_consultation','worker-senior-consultant','Consult','[]','[\".\"]','execution','running','a3',NULL)", [])?;
         lifecycle::event_tx(db, "t", "CONSULTATION_REQUIRED", json!({"revision":1,"node":"_consultation",
             "dependency_reports":[{"report_id":"r_bbbbbbbbbbbb","availability":"recorded"}]}))?;
+        db.execute("INSERT INTO pending_questions(id,task_id,dedup_key,text,answer_text,status,created_at)
+            VALUES ('q-long','t','old-route',?1,?2,'answered','0')",
+            ("Which transfer route should the operator use?", "x".repeat(4_001)))?;
+        db.execute("INSERT INTO pending_questions(id,task_id,dedup_key,text,answer_text,status,created_at)
+            VALUES ('q','t','route','Which transfer route?','Use the configured SSH alias.','answered','1')", [])?;
         lifecycle::event_tx(db, "t", "USER_STEERING", json!({"text":"Keep it small.","delivery":"boundary","request":"m"}))?;
         lifecycle::event_tx(db, "t", "NATIVE_TASK_SETTINGS", json!({"settings":{"language":"ru"}}))?;
         Ok(())
@@ -557,6 +605,11 @@ fn brief_lists_predecessor_reports_constraints_and_acceptance() {
         brief["constraints"]["owner_messages"][0]["text"],
         "Keep it small."
     );
+    let decision = &brief["constraints"]["owner_decisions"][0];
+    assert_eq!(decision["question"], "Which transfer route?");
+    assert_eq!(decision["answer"], "Use the configured SSH alias.");
+    assert_eq!(decision["complete"], true);
+    assert_eq!(brief["constraints"]["owner_decisions"].as_array().unwrap().len(), 1);
     assert_eq!(brief["report"]["template"], "implementation");
     assert_eq!(brief["user_question_language"], "en");
     assert_eq!(
@@ -570,7 +623,19 @@ fn brief_lists_predecessor_reports_constraints_and_acceptance() {
         review.get("predecessor_reports").is_none(),
         "a review reads its review_packet"
     );
+    assert_eq!(review["constraints"]["owner_decisions"][0]["question"], "Which transfer route?");
+    assert_eq!(review["constraints"]["owner_decisions_omitted"], 1);
     assert_eq!(review["report"]["sections"][0]["heading"], "## Verdict");
+    drop(s);
+    let reopened = p.open();
+    let reopened_brief = reopened
+        .read(|db| extras(db, "t", "build", "worker-backend-dev", "execution"))
+        .unwrap();
+    assert_eq!(
+        reopened_brief["constraints"]["owner_decisions"][0]["answer"],
+        "Use the configured SSH alias."
+    );
+    assert_eq!(reopened_brief["constraints"]["owner_decisions_omitted"], 1);
 }
 #[test]
 fn per_call_chatter_never_fills_retained_decisions_and_coordinators_get_no_capacity() {

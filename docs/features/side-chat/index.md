@@ -7,7 +7,9 @@ Source: `crates/workspace-service/src/machine/side_chat.rs` (actions, context, h
 The side chat lets the owner ask questions about one Workspace task without touching it. It knows
 the task, but it is isolated from it: a side-chat question never enters the task's conversation,
 never reaches the task's coordinator or workers, never creates a runtime task and never changes the
-task's state, plan, progress, files or project store.
+task's state, plan, progress, files or project store. Its separate instructions include
+the [editorial self-check](../unified-system-prompt/index.md#delivery-per-engine); this
+is guidance, not a guarantee of model compliance.
 
 ## Window
 

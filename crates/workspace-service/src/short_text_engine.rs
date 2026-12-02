@@ -126,8 +126,31 @@ pub async fn complete(
     prompt: &str,
     budget: Duration,
 ) -> Result<String, &'static str> {
-    let system = "Generate the requested short editable text. Use the supplied context. Respond with text only.";
-    turn(launch, model, parameters, system, prompt, budget, None).await
+    let system = editorial_system("Generate the requested short editable text. Use the supplied context. Respond with text only.");
+    turn(launch, model, parameters, &system, prompt, budget, None).await
+}
+
+/// Add the canonical skill without introducing task-role instructions.
+fn editorial_system(system: &str) -> String {
+    let skill = include_str!("../../../skills/editorial-self-check/SKILL.md");
+    let body = skill
+        .split_once("\n---\n")
+        .map(|(_, body)| body.trim())
+        .unwrap_or(skill);
+    format!("{system}\n\nApply the following only within the requested language, output format and length limits; those requirements take precedence.\n\n{body}")
+}
+
+/// A human-facing side-chat answer without project file access.
+pub async fn side_result_answer(
+    launch: LaunchSpec,
+    model: &str,
+    parameters: &BTreeMap<String, String>,
+    system: &str,
+    prompt: &str,
+    budget: Duration,
+) -> Result<String, &'static str> {
+    let system = editorial_system(system);
+    turn(launch, model, parameters, &system, prompt, budget, None).await
 }
 
 /// A result answer uses the hardened, tool-free short-text session.
@@ -202,7 +225,8 @@ pub async fn side_answer(
     if !checkout.is_absolute() || !checkout.is_dir() {
         return Err("no_checkout");
     }
-    turn(launch, model, parameters, system, prompt, budget, Some(checkout)).await
+    let system = editorial_system(system);
+    turn(launch, model, parameters, &system, prompt, budget, Some(checkout)).await
 }
 
 async fn turn(
@@ -253,6 +277,7 @@ async fn turn(
             .and_then(|mut f| f.write_all(system.as_bytes()))
             .map_err(|_| "no_private_directory")?;
     }
+    let startup = crate::native_resources::auxiliary_engine()?;
     let engine = Engine::launch_with_model_instructions(
         launch,
         Arc::new(DenyAll(asked.clone(), side)),
@@ -279,6 +304,7 @@ async fn turn(
             .start_session_with_meta(&cwd, vec![], meta, step)
             .await
             .map_err(|_| "engine_failed")?;
+        drop(startup);
         engine
             .configure(&session, "model", model, step)
             .await

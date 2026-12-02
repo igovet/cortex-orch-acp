@@ -203,24 +203,31 @@ async fn explicit_workflows_and_maintenance_reads_need_no_activation() {
         .await["code"],
         "invalid_workflow"
     );
+    for (action, size) in [
+        // The old integration-test threshold must not reject a valid harvest.
+        ("harvest", 30_000),
+        ("harvest", 30_001),
+        ("skill-management", 30_000),
+        ("skill-management", 30_001),
+        ("skill-management", workspace_protocol::TEXT_CHARACTERS),
+    ] {
+        let scope = "я".repeat(size);
+        let bounded = f
+            .ok(
+                "workflow.describe",
+                json!({"action":action,"scope":scope}),
+            )
+            .await;
+        assert!(bounded["description"].as_str().unwrap().contains(&scope));
+    }
     assert_eq!(
         f.call(
             "workflow.describe",
-            json!({"action":"harvest","scope":"я".repeat(30001)})
+            json!({"action":"skill-management","scope":"я".repeat(workspace_protocol::TEXT_CHARACTERS + 1)})
         )
         .await["code"],
         "invalid_workflow"
     );
-    let bounded = f
-        .ok(
-            "workflow.describe",
-            json!({"action":"harvest","scope":"я".repeat(30000)}),
-        )
-        .await;
-    assert!(bounded["description"]
-        .as_str()
-        .unwrap()
-        .contains("я".repeat(30000).as_str()));
     assert_eq!(
         f.call("maintenance", json!({"action":"voice.status"}))
             .await["code"],

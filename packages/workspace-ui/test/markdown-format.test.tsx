@@ -262,11 +262,31 @@ it("dispatches native undo and redo for the focused text input, not for other co
     expect(key(input, "z", { ctrlKey: true }).defaultPrevented).toBe(true);
     expect(key(input, "Z", { ctrlKey: true, shiftKey: true }).defaultPrevented).toBe(true);
     expect(key(input, "y", { ctrlKey: true }).defaultPrevented).toBe(true);
+    expect(key(input, "я", { ctrlKey: true, code: "KeyZ" }).defaultPrevented).toBe(true);
+    expect(key(input, "Я", { ctrlKey: true, shiftKey: true, code: "KeyZ" }).defaultPrevented).toBe(true);
+    expect(key(input, "н", { metaKey: true, code: "KeyY" }).defaultPrevented).toBe(true);
+    for (const [letter, code] of [["ф", "KeyA"], ["с", "KeyC"], ["ч", "KeyX"], ["м", "KeyV"]])
+      expect(key(input, letter, { ctrlKey: true, code }).defaultPrevented).toBe(false);
     expect(key(input, "z", { ctrlKey: true, isComposing: true }).defaultPrevented).toBe(false);
     expect(key(field(), "z", { ctrlKey: true }).defaultPrevented).toBe(false);
+    exec.mockReturnValueOnce(false);
+    expect(key(input, "z", { ctrlKey: true }).defaultPrevented).toBe(false);
+    const wrapper = document.createElement("div");
+    document.body.append(wrapper);
+    wrapper.append(input);
+    input.focus();
+    wrapper.className = "terminal";
+    expect(key(input, "z", { ctrlKey: true }).defaultPrevented).toBe(false);
+    wrapper.className = "mc-field";
+    wrapper.setAttribute("data-composing", "");
+    expect(key(input, "z", { ctrlKey: true }).defaultPrevented).toBe(false);
+    wrapper.removeAttribute("data-composing");
+    input.readOnly = true;
+    expect(key(input, "z", { ctrlKey: true }).defaultPrevented).toBe(false);
+    input.readOnly = false;
     input.type = "checkbox";
     expect(key(input, "z", { ctrlKey: true }).defaultPrevented).toBe(false);
-    expect(exec.mock.calls).toEqual([["undo"], ["redo"], ["redo"]]);
+    expect(exec.mock.calls).toEqual([["undo"], ["redo"], ["redo"], ["undo"], ["redo"], ["redo"], ["undo"]]);
   } finally {
     input.remove();
     if (old) Object.defineProperty(document, "execCommand", old); else Reflect.deleteProperty(document, "execCommand");

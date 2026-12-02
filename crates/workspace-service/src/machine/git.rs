@@ -2722,7 +2722,13 @@ mod tests {
     async fn git_user_environment_keeps_owner_git_config_and_scopes_auth() {
         use std::{
             ffi::OsStr,
-            os::unix::{fs::DirBuilderExt, net::UnixListener},
+            os::{
+                fd::AsRawFd,
+                unix::{
+                    fs::{DirBuilderExt, FileTypeExt},
+                    net::UnixListener,
+                },
+            },
         };
 
         struct Scratch(PathBuf);
@@ -2736,17 +2742,46 @@ mod tests {
                 let _ = fs::remove_dir_all(&self.0);
             }
         }
-        // The command runner’s TMPDIR can exceed sockaddr_un’s path limit.
-        let path = Path::new("/tmp").join(format!("cw-agent-{}", settings::unique()));
+        // Respect the runner's private temporary root; keep socket paths short.
+        let root = std::env::temp_dir();
+        let path = root.join(format!("a{}", settings::unique()));
         fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
         let dir = Scratch(path);
-        let agent = dir.path().join("openssh_agent");
+        assert_eq!(dir.path().parent(), Some(root.as_path()));
+        // Resolve through an open directory descriptor to fit sockaddr_un even
+        // when the runner's private TMPDIR has a long absolute path.
+        let dir_fd = fs::File::open(dir.path()).unwrap();
+        let socket_dir = PathBuf::from(format!("/proc/self/fd/{}", dir_fd.as_raw_fd()));
+        let agent = socket_dir.join("openssh_agent");
         let _agent = UnixListener::bind(&agent).unwrap();
-        let stale = dir.path().join("old-agent");
-        drop(UnixListener::bind(&stale).unwrap());
-        assert!(git_ssh_socket(Some(stale.clone()), Path::new("/nonexistent"), unsafe { libc::geteuid() }).await.is_none());
+        assert_eq!(
+            fs::canonicalize(&agent).unwrap(),
+            fs::canonicalize(dir.path().join("openssh_agent")).unwrap()
+        );
+        let empty_runtime = socket_dir.join("empty");
+        fs::create_dir(&empty_runtime).unwrap();
+        let uid = unsafe { libc::geteuid() };
+        assert_eq!(git_ssh_socket(None, &empty_runtime, uid).await, None);
+
+        let stale = socket_dir.join("old-agent");
+        let listener = UnixListener::bind(&stale).unwrap();
+        // Closing one descriptor is not enough if a concurrent fork retains
+        // another before exec. Shut down the listener and model that overlap.
+        let retained = listener.try_clone().unwrap();
+        assert_eq!(
+            unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) },
+            0,
+            "shut down the fake SSH listener: {}",
+            std::io::Error::last_os_error()
+        );
+        drop(listener);
+        assert!(fs::metadata(&stale).unwrap().file_type().is_socket());
+        assert_eq!(
+            git_ssh_socket(Some(stale.clone()), &empty_runtime, uid).await,
+            None
+        );
         let read = |key: &str| match key {
-            "XDG_RUNTIME_DIR" => Some(dir.path().as_os_str().to_owned()),
+            "XDG_RUNTIME_DIR" => Some(socket_dir.as_os_str().to_owned()),
             "SSH_AUTH_SOCK" => Some(stale.as_os_str().to_owned()),
             "XDG_CACHE_HOME" => Some("/owner/cache".into()),
             "DBUS_SESSION_BUS_ADDRESS" => Some("unix:path=/session/bus".into()),
@@ -2770,7 +2805,11 @@ mod tests {
                 env.get(OsStr::new("SSH_AUTH_SOCK")).copied().flatten(),
                 network.then_some(agent.as_os_str())
             );
-            let runtime = if network { dir.path() } else { Path::new("/dev/runtime") };
+            let runtime = if network {
+                socket_dir.as_path()
+            } else {
+                Path::new("/dev/runtime")
+            };
             assert_eq!(env[OsStr::new("XDG_RUNTIME_DIR")], Some(runtime.as_os_str()));
             for key in ["DBUS_SESSION_BUS_ADDRESS", "GH_CONFIG_DIR", "XDG_CACHE_HOME"] {
                 assert_eq!(env.contains_key(OsStr::new(key)), network);
@@ -2780,11 +2819,31 @@ mod tests {
             }
         }
 
-        let preferred = dir.path().join("preferred-agent");
+        let mut no_agent = Command::new("git");
+        no_agent.env_clear().env("SSH_AUTH_SOCK", &stale);
+        git_user_environment(&mut no_agent, true, |key| match key {
+            "XDG_RUNTIME_DIR" => Some(empty_runtime.as_os_str().to_owned()),
+            _ => read(key),
+        })
+        .await;
+        assert!(
+            no_agent
+                .as_std()
+                .get_envs()
+                .all(|(key, value)| key != "SSH_AUTH_SOCK" || value.is_none())
+        );
+        drop(retained);
+
+        let preferred = socket_dir.join("preferred-agent");
         let _preferred = UnixListener::bind(&preferred).unwrap();
-        let uid = unsafe { libc::geteuid() };
-        assert_eq!(git_ssh_socket(Some(preferred.clone()), dir.path(), uid).await, Some(preferred));
-        assert_eq!(git_ssh_socket(Some(stale), dir.path(), uid.wrapping_add(1)).await, None);
+        assert_eq!(
+            git_ssh_socket(Some(preferred.clone()), &socket_dir, uid).await,
+            Some(preferred)
+        );
+        assert_eq!(
+            git_ssh_socket(Some(stale), &socket_dir, uid.wrapping_add(1)).await,
+            None
+        );
         let mut cmd = Command::new("git");
         git_user_environment(&mut cmd, false, |key| {
             (key == "XDG_CONFIG_HOME").then(|| "/owner/config".into())

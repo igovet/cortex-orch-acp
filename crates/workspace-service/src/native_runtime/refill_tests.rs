@@ -1,3 +1,5 @@
+//! Refill fixtures run in parallel. Each multi-threaded Tokio runtime uses two
+//! workers rather than creating a CPU-sized pool per test.
 use super::*;
 use super::external_probe::probe_external_with_tcp;
 use crate::native_route_hold::{Attempt as RouteAttempt, RouteKey};
@@ -23,18 +25,19 @@ async fn fixture() -> (
     fixture_with_routes(Arc::new(UnqualifiedRoutes)).await
 }
 
+async fn open_refill_runtime(root: PathBuf, routes: Arc<dyn NativeRoutes>) -> Arc<Runtime> {
+    let runtime = tokio::task::spawn_blocking(move || Runtime::open(&root, "project", routes).unwrap())
+        .await
+        .unwrap();
+    Arc::new(runtime)
+}
+
 async fn fixture_with_routes(
     routes: Arc<dyn NativeRoutes>,
 ) -> (Arc<Runtime>, OwnerEpoch, String, PathBuf) {
     let root = std::env::temp_dir().join(format!("refill-{}", crate::identity().unwrap()));
     std::fs::create_dir(&root).unwrap();
-    let path = root.clone();
-    let runtime = Arc::new(
-        tokio::task::spawn_blocking(move || Runtime::open(&path, "project", routes))
-            .await
-            .unwrap()
-            .unwrap(),
-    );
+    let runtime = open_refill_runtime(root.clone(), routes).await;
     let owner = runtime.host.executor.publication(|store| {
         let owner = cortex_core::lifecycle::TaskMachine::new(store).create("t", "g", "owner")?;
         store.write(|db| {
@@ -56,7 +59,7 @@ fn owner_cards(runtime: &Arc<Runtime>) -> crate::native_owner_actions::Place {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_obstacle_card_resolution_dispatches_only_the_blocked_node() {
     use crate::native_owner_actions::{act, list, Act};
     let (runtime, owner, task, root) = fixture().await;
@@ -88,7 +91,7 @@ async fn native_obstacle_card_resolution_dispatches_only_the_blocked_node() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "current_thread")]
 async fn owner_decision_fallback_after_idle_failure_and_live_timeout() {
     use cortex_core::lifecycle::{event_tx, obstacles};
     use std::time::Duration;
@@ -120,10 +123,7 @@ async fn owner_decision_fallback_after_idle_failure_and_live_timeout() {
             // Restart with a durable trigger and no channel issued yet.
             runtime.shutdown().await;
             drop(runtime);
-            let path = root.clone();
-            runtime = Arc::new(tokio::task::spawn_blocking(move ||
-                Runtime::open(&path, "project", Arc::new(CapacityPeer))
-            ).await.unwrap().unwrap());
+            runtime = open_refill_runtime(root.clone(), Arc::new(CapacityPeer)).await;
             std::fs::write(root.join("interrupt-orchestrator"), "").unwrap();
         } else if failure == "no_decision" {
             std::fs::write(root.join("release-orchestrator"), "").unwrap();
@@ -134,6 +134,14 @@ async fn owner_decision_fallback_after_idle_failure_and_live_timeout() {
             let (runtime, owner, task) = (runtime.clone(), owner.clone(), task.clone());
             tokio::spawn(async move { runtime.progress(&task, &owner, cancelled).await })
         };
+        if failure == "timeout" {
+            // Advance the deadline only after the peer has validated the prompt.
+            // That tests a genuinely unanswered prompt, not a slow handshake.
+            entered(&root, "orchestrator").await;
+            tokio::time::pause();
+            tokio::time::advance(CAPACITY_PEER_DEADLINE).await;
+            tokio::time::resume();
+        }
         let (question, starts, siblings) = tokio::time::timeout(Duration::from_secs(8), async {
             loop {
                 let result = runtime.host.executor.read(move |db| {
@@ -156,7 +164,9 @@ async fn owner_decision_fallback_after_idle_failure_and_live_timeout() {
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
         }).await.unwrap();
-        assert!(root.join("entered-orchestrator").exists(), "the peer did not receive the decision prompt for {failure}: {question}");
+        let received = std::fs::read_to_string(root.join("decision-prompts"));
+        assert_eq!(received.as_deref().ok(), Some("received\n"),
+            "the peer did not receive exactly one matching decision prompt for {failure}: {received:?}; {question}");
         assert_eq!(question["fallback_reason"], failure);
         assert_eq!(question["language"], language);
         assert_eq!(starts, 1);
@@ -186,7 +196,7 @@ async fn owner_decision_fallback_after_idle_failure_and_live_timeout() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_sprint_plan_review_dispatches_with_an_active_writer() {
     use cortex_core::{lifecycle, scheduler};
     let (runtime, owner, task, root) = fixture().await;
@@ -228,7 +238,7 @@ async fn native_sprint_plan_review_dispatches_with_an_active_writer() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_sprint_revision_review_does_not_bind_checkout_bytes() {
     use cortex_core::lifecycle::{self, completion::EvidenceSnapshot};
     let (runtime, owner, task, root) = fixture().await;
@@ -266,7 +276,7 @@ async fn native_sprint_revision_review_does_not_bind_checkout_bytes() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_obstacle_review_retry_gets_a_fresh_binding_on_the_same_node() {
     use crate::native_owner_actions::{act, list, Act};
     let (runtime, owner, task, root) = fixture().await;
@@ -333,7 +343,7 @@ async fn native_obstacle_review_retry_gets_a_fresh_binding_on_the_same_node() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_obstacle_recheck_observes_a_real_loopback_listener_down_then_up() {
     use cortex_core::lifecycle::obstacles;
     let (runtime, _, task, root) = fixture().await;
@@ -391,12 +401,10 @@ async fn native_obstacle_recheck_observes_a_real_loopback_listener_down_then_up(
     std::fs::remove_dir_all(root).unwrap();
 }
 
+const CAPACITY_PEER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
 struct CapacityPeer;
 impl NativeRoutes for CapacityPeer {
-    fn owner_decision_timeout(&self, _root: &Path) -> std::time::Duration {
-        std::time::Duration::from_secs(2)
-    }
-
     fn worker_route(
         &self,
         root: &Path,
@@ -445,6 +453,7 @@ case "$line" in
                 *"Owner-selected response language: $language."*'owner_decisions_so_far'*'Blocked execution node (runtime data)'*'assignment_brief'*'verify-api'*'--strict'*'r_0a1b2c3d4e5f'*'Retain the old API?'*) : ;;
                 *) exit 22 ;;
             esac
+            printf 'received\n' >> "$0/decision-prompts"
         fi
         if [ -f "$0/observe-guidance-load" ]; then
             case "$line" in
@@ -492,6 +501,7 @@ case "$line" in
             exit 0
         fi
         if [ -f "$0/refuse-$1" ]; then
+            printf 'received\n' >> "$0/refused-prompts-$1"
             IFS= read -r error < "$0/refuse-$1"
             if [ -f "$0/notice-$1" ]; then
                 printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"worker","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"untrusted provider prose\\n\\n"}}}}\n'
@@ -535,7 +545,7 @@ done
             model: "fixture-model".into(),
             parameters: Default::default(),
             instructions: "Local capacity fixture".into(),
-            deadline: std::time::Duration::from_secs(5),
+            deadline: CAPACITY_PEER_DEADLINE,
         })
     }
 }
@@ -643,7 +653,7 @@ async fn observe_waits(runtime: &Runtime, count: i64) {
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| panic!("did not observe {count} local capacity waits"));
 }
 
 fn starts(root: &Path) -> Vec<String> {
@@ -721,7 +731,7 @@ async fn end_provider_turn(job: tokio::task::JoinHandle<CoreResult<()>>) -> Core
 
 // A stored task route that is no longer allowed never stops the task: it runs
 // on the default coordinator and a single quiet fallback event is recorded.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stored_route_with_removed_model_falls_back_to_default_coordinator() {
     let (runtime, _owner, task, root) = fixture_with_routes(Arc::new(CapacityPeer)).await;
     runtime
@@ -750,7 +760,7 @@ async fn stored_route_with_removed_model_falls_back_to_default_coordinator() {
 // The fixture drives the real coordinator session path and inspects what the
 // fake Codex peer receives on each prompt. Seed checkpoints in the disposable
 // store so no project command or worker namespace is required.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn coordinator_owner_language_survives_answer_reconciliation_and_steering() {
     use cortex_core::lifecycle::{event_tx, skill_proposals, waits};
 
@@ -853,7 +863,7 @@ async fn coordinator_owner_language_survives_answer_reconciliation_and_steering(
         .await
         .unwrap()
         .unwrap();
-    let through = runtime.active_steering_watermark(&task, 1).await.unwrap().unwrap();
+    let through = runtime.active_steering_watermark(&task, 1, 0).await.unwrap().unwrap();
     assert!(matches!(
         runtime.steer_running(&task, &owner, cancelled, 0, through).await.unwrap(),
         TurnOutcome::SteeringUnconfirmed
@@ -882,12 +892,12 @@ async fn coordinator_owner_language_survives_answer_reconciliation_and_steering(
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn steering_guidance_reader_backpressure_preserves_running_prompt() {
     guidance_reader_backpressure(false).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn steering_guidance_reader_backpressure_preserves_question_wait() {
     guidance_reader_backpressure(true).await;
 }
@@ -1042,7 +1052,7 @@ async fn guidance_reader_backpressure(question: bool) {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_native_auth_refusal_excludes_only_the_failed_connection_before_redispatch() {
     struct AuthRoutes;
     impl NativeRoutes for AuthRoutes {
@@ -1093,7 +1103,7 @@ fn expire_provider_route(runtime: &Runtime) {
     ));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_hold_retries_handshake_and_first_prompt_on_same_route_without_blocking_sibling() {
     let (runtime, owner, task, root) = fixture().await;
     let claims = capacity_claims(&runtime, &owner, &task).await;
@@ -1142,7 +1152,7 @@ async fn provider_hold_retries_handshake_and_first_prompt_on_same_route_without_
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_hold_extension_blocks_probe_waiting_for_local_slot() {
     let (runtime, owner, task, root) = fixture().await;
     let claims = capacity_claims(&runtime, &owner, &task).await;
@@ -1201,7 +1211,7 @@ async fn provider_hold_extension_blocks_probe_waiting_for_local_slot() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_hold_cancellation_and_durable_pause_prevent_retry_after_expiry() {
     for pause in [false, true] {
         let (runtime, owner, task, root) = fixture().await;
@@ -1228,7 +1238,7 @@ async fn provider_hold_cancellation_and_durable_pause_prevent_retry_after_expiry
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn coordinator_auth_refusal_dispatches_one_healthy_account_before_work() {
     struct CoordinatorAccounts;
     impl NativeRoutes for CoordinatorAccounts {
@@ -1277,7 +1287,7 @@ async fn coordinator_auth_refusal_dispatches_one_healthy_account_before_work() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_hold_resumes_a_coordinator_on_its_original_route() {
     let (runtime, owner, task, root) = fixture().await;
     runtime.host.executor.write(|db| {
@@ -1306,7 +1316,7 @@ async fn provider_hold_resumes_a_coordinator_on_its_original_route() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn coordinator_transport_loss_stops_only_when_the_turn_did_not_commit_a_checkpoint() {
     enum Checkpoint {
         None,
@@ -1428,7 +1438,7 @@ async fn coordinator_transport_loss_stops_only_when_the_turn_did_not_commit_a_ch
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_hold_does_not_replay_partial_or_hard_and_untyped_refusals() {
     for (file, code, data, partial) in [
         ("handshake-next", -32000, json!({"codexErrorInfo":"rateLimitExceeded"}), false),
@@ -1446,15 +1456,21 @@ async fn provider_hold_does_not_replay_partial_or_hard_and_untyped_refusals() {
         }
         let next = provider_turn(&runtime, &owner, &claims[0], &batch, false);
         let result = end_provider_turn(next).await;
-        assert_eq!(result.is_err(), file == "handshake-next");
+        let handshake = file == "handshake-next";
+        assert_eq!(result.is_err(), handshake);
         assert_eq!(provider_wait_facts(&runtime).await, (0, None));
         assert_eq!(starts(&root), ["next"]);
+        if handshake {
+            assert!(!root.join("entered-next").exists());
+        } else {
+            assert_eq!(std::fs::read_to_string(root.join("refused-prompts-next")).unwrap(), "received\n");
+        }
         tokio::task::spawn_blocking(move || drop(runtime)).await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_capacity_queue_starts_once_in_claim_order_and_leaves_other_connection_running() {
     let (runtime, owner, task, root) = fixture().await;
     let claims = capacity_claims(&runtime, &owner, &task).await;
@@ -1507,7 +1523,7 @@ async fn local_capacity_queue_starts_once_in_claim_order_and_leaves_other_connec
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_launch_admission_keeps_core_chain_order_without_history() {
     let (runtime, owner, task, root) = fixture_with_routes(Arc::new(CapacityPeer)).await;
     // A is inserted first in rowid order, while C depends on B. With no
@@ -1554,7 +1570,7 @@ async fn native_launch_admission_keeps_core_chain_order_without_history() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_capacity_queue_cancellation_or_pause_prevents_launch_after_release() {
     for pause in [false, true] {
         let (runtime, owner, task, root) = fixture().await;
@@ -1631,7 +1647,7 @@ async fn local_capacity_queue_cancellation_or_pause_prevents_launch_after_releas
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_capacity_queue_keeps_the_live_scheduler_batch_running() {
     let (runtime, owner, task, root) = fixture_with_routes(Arc::new(CapacityPeer)).await;
     seed_capacity_nodes(&runtime).await;
@@ -1641,17 +1657,48 @@ async fn local_capacity_queue_keeps_the_live_scheduler_batch_running() {
         tokio::spawn(async move { runtime.progress(&task, &owner, cancelled).await })
     };
     observe_waits(&runtime, 2).await;
+    let configured = |expected| {
+        let runtime = &runtime;
+        let run = &run;
+        async move {
+            use std::time::Duration;
+            // Each startup has separate initialize, session/new, and two
+            // configuration requests. The queue event does not imply any
+            // peer has finished them. Keep that phase outside the prompt check.
+            tokio::time::timeout(CAPACITY_PEER_DEADLINE * 4, async {
+                loop {
+                    assert!(!run.is_finished(), "the scheduler stopped during peer startup");
+                    let count: i64 = runtime.host.executor.read(|db| {
+                        Ok(db.query_row(
+                            "SELECT count(*) FROM runtime_events
+                             WHERE task_id='t' AND type='NATIVE_SESSION_CONFIGURED'",
+                            [], |row| row.get(0),
+                        )?)
+                    }).unwrap().await.unwrap().unwrap();
+                    assert!(count <= expected, "a queued peer started early");
+                    if count == expected {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap_or_else(|_| panic!("did not configure {expected} peers"));
+        }
+    };
+    configured(2).await;
     let prompt_entered = |node: &str| root.join(format!("entered-{node}")).is_file();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while !(prompt_entered("next") && prompt_entered("other")) {
+            assert!(!run.is_finished(), "the scheduler stopped before both initial prompts");
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| panic!("initial prompts received: next={}, other={}",
+        prompt_entered("next"), prompt_entered("other")));
 
     // Finish the first fake prompt without releasing the unrelated sibling.
     std::fs::write(root.join("release-next"), "").unwrap();
+    configured(3).await;
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while !prompt_entered("second") {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -1732,7 +1779,7 @@ async fn local_capacity_queue_keeps_the_live_scheduler_batch_running() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refill_busy_keeps_live_workers_and_claims_one_replacement() {
     for cancel_during_retry in [false, true] {
         let (runtime, owner, task, root) = fixture_with_routes(Arc::new(CapacityPeer)).await;
@@ -1782,7 +1829,7 @@ async fn refill_busy_keeps_live_workers_and_claims_one_replacement() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_capacity_queue_does_not_queue_the_top_level_start_cap() {
     let root =
         std::env::temp_dir().join(format!("capacity-cap-{}", crate::identity().unwrap()));
@@ -1828,7 +1875,7 @@ async fn local_capacity_queue_does_not_queue_the_top_level_start_cap() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn strict_kind_route_refusal_is_audited_and_waits_without_launching() {
     use cortex_core::lifecycle::{automatic, domain};
 
@@ -1915,7 +1962,7 @@ async fn strict_kind_route_refusal_is_audited_and_waits_without_launching() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refill_rejects_stale_revision_without_issuing() {
     let (runtime, owner, task, root) = fixture().await;
     let out = runtime
@@ -1944,7 +1991,7 @@ async fn refill_rejects_stale_revision_without_issuing() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refill_claims_once_and_spends_budget_only_for_claim() {
     let (runtime, owner, task, root) = fixture().await;
     let first = runtime
@@ -1967,7 +2014,7 @@ async fn refill_claims_once_and_spends_budget_only_for_claim() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refill_does_not_claim_while_steering_is_pending() {
     let (runtime, owner, task, root) = fixture().await;
     runtime

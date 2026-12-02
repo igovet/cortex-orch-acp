@@ -17,6 +17,7 @@ vi.mock("@xterm/xterm", () => ({ Terminal: class {
   open() {} reset() {} loadAddon() {} focus() {}
   write(_bytes: Uint8Array, done: () => void) { done(); }
   onData(fn: (data: string) => void) { xterm.data = fn; }
+  attachCustomKeyEventHandler(_fn: (event: KeyboardEvent) => boolean) {}
   dispose() {}
 } }));
 vi.mock("@xterm/addon-fit", () => ({ FitAddon: class { fit() {} } }));
@@ -259,6 +260,61 @@ describe("a queued terminal command", () => {
     expect(queuedTerminalCommand("p")).toBeUndefined();
     xterm.data("x"); await settle();
     expect(vi.mocked(terminal.write).mock.calls.map(c => c[2])).toEqual(["gh auth login\r", "x"]);
+  });
+
+  it("leaves input queued for the right project until its shell is ready and never replays it on reconnect", async () => {
+    const page = (sessionId: string) => ({ sessionId, data: [], next: 0, truncated: false, exited: false });
+    let shellReady!: (result: Awaited<ReturnType<TerminalPort["open"]>>) => void;
+    const opening = new Promise<Awaited<ReturnType<TerminalPort["open"]>>>(resolve => { shellReady = resolve; });
+    const terminal = stubTerminal();
+    vi.mocked(terminal.open).mockResolvedValueOnce(page("other")).mockReturnValueOnce(opening).mockResolvedValueOnce(page("reopened"));
+    vi.mocked(terminal.read).mockImplementation(async (_projectId, sessionId) => page(sessionId));
+    const mountProject = async (id: string) => {
+      history.replaceState(null, "", `/m/${LOCAL_MACHINE_ID}/p/${id}/board`);
+      const backend = scriptedPort();
+      const root = document.createElement("div"); document.body.append(root);
+      const dispose = render(() => <Workspace port={backend.port} terminal={terminal} />, root);
+      disposers.push(dispose);
+      const state = emptyWorkspace();
+      state.projects.push({ id, machineId: LOCAL_MACHINE_ID, name: id, repository: `/${id}`, openBranch: "main", defaultBranch: "main" });
+      await flush(); await flush();
+      backend.emit(projection("1", state));
+      await settle();
+      return () => { dispose(); disposers.pop(); root.remove(); };
+    };
+
+    localStorage.setItem("cw.ws.terminalOpen", "true");
+    queueTerminalCommand("p", "gh auth login");
+    const unmountOther = await mountProject("p1");
+    expect(terminal.open).toHaveBeenNthCalledWith(1, "p1", 80, 24);
+    expect(document.querySelector(".terminal-status")?.textContent).toBe("Running");
+    expect(terminal.write).not.toHaveBeenCalled();
+    expect(queuedTerminalCommand("p")).toBe("gh auth login");
+    unmountOther();
+
+    await mountProject("p");
+    expect(terminal.open).toHaveBeenNthCalledWith(2, "p", 80, 24);
+    expect(document.querySelector(".terminal-status")?.textContent).toBe("Opening…");
+    expect(terminal.write).not.toHaveBeenCalled();
+    expect(queuedTerminalCommand("p")).toBe("gh auth login");
+
+    shellReady(page("ready"));
+    await settle();
+    expect(document.querySelector(".terminal-status")?.textContent).toBe("Running");
+    expect(terminal.write).toHaveBeenCalledExactlyOnceWith("p", "ready", "gh auth login\r");
+    expect(queuedTerminalCommand("p")).toBeUndefined();
+
+    document.querySelector<HTMLButtonElement>('[aria-label="Close shell"]')!.click();
+    await settle();
+    expect(terminal.close).toHaveBeenCalledExactlyOnceWith("p", "ready");
+    [...document.querySelectorAll<HTMLButtonElement>(".terminal button")].find(b => b.textContent === "Reconnect terminal")!.click();
+    await settle();
+    expect(terminal.open).toHaveBeenNthCalledWith(3, "p", 80, 24);
+    expect(document.querySelector(".terminal-status")?.textContent).toBe("Running");
+    xterm.data("x");
+    await settle();
+    expect(vi.mocked(terminal.write).mock.calls).toEqual([["p", "ready", "gh auth login\r"], ["p", "reopened", "x"]]);
+    expect(queuedTerminalCommand("p")).toBeUndefined();
   });
 });
 

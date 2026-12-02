@@ -1,6 +1,6 @@
 import { ProjectCiEvidence } from "./project-release";
 import { ReleaseChecks } from "./release-qualification";
-import { createComputed, createEffect, createMemo, createSignal, For, Match, on, onCleanup, Show, Switch, useContext, type Accessor, type JSX } from "solid-js";
+import { createComputed, createEffect, createMemo, createResource, createSignal, For, Match, on, onCleanup, Show, Switch, useContext, type Accessor, type JSX } from "solid-js";
 import { capabilityOf, FEATURES, isOpen, type Activity, type Decision, type OwnerHoldAction, type TimelineEntry, type Worker } from "@cortex/workspace-domain";
 import { CodeView } from "./code";
 import { archiveRow, daysLeft } from "./archive-model";
@@ -19,7 +19,7 @@ import { TaskActions, taskWhyId, titleBlock } from "./task-chrome";
 import { inConflict, mergeControls, repoOf, sentence, taskCheckout } from "./review-model";
 import type { Route, TaskTab } from "./router";
 import { age, attemptsSpentOn, automaticFinishBranch, clock, humanStatus, ownerHold, replanStopping, reviewDeadEnd, sprintRoute, stopReason, type OwnerHold } from "./selectors";
-import { inTask } from "./status-text";
+import { inTask, resourceWaitLabel } from "./status-text";
 import { attemptsByNode, closeBlocked, contextOf, coordinatorLine, duration, elapsedOf, isFinished, messageDelivery, reviewLine, workersOutcome, phases, recordedCoordinatorRoute, resumeState, sessionModel, taskSettings, tokens, unconfirmedState, verificationFace, workerLabel, workerState, workingNow, type SessionModel } from "./session-model";
 import { externalWaiters } from "./session-model";
 import { CORTEX, ExternalWaitLine, Pill, StopCommand, VERIFICATION, WorkerPane, WaitingIndicator, WorkingIndicator } from "./worker";
@@ -130,19 +130,44 @@ function resultHeld(m: SessionModel, pending: boolean): string | null {
   if (pending || m.open.length > 0) return "A decision is pending";
   if (m.mode === "stopping") return "The stop is not confirmed yet";
   // Only work that runs says so. A task held for the owner's message (an interrupted turn, a stop) runs nothing.
-  if (workingNow(m) || m.active.some(w => w.status === "working")) return "Work is running";
+  if (workingNow(m)) return "Work is running";
   if (m.mode === "live") return "Waiting for your message";
   return null;
 }
 
-function Brief(props: { m: SessionModel }) {
+function Brief(props: { m: SessionModel; active: boolean }) {
   const ws = useWs();
   const t = () => props.m.view.task;
   const s = () => props.m.session;
+  const request = createMemo(() => {
+    const { id, projectId, sourceVersion, descriptionPreview, executionId } = t();
+    if (!props.active || descriptionPreview === undefined) return false;
+    // Once started, the saved description no longer changes with runtime state.
+    const expectedVersion = executionId ? undefined : sourceVersion;
+    return { id, projectId, expectedVersion, key: JSON.stringify([projectId, id, executionId, expectedVersion]) };
+  }, false, { equals: (a, b) => a === false || b === false ? a === b : a.key === b.key });
+  const [detail, { refetch }] = createResource(request, async ({ id, projectId, expectedVersion, key }) => ({
+    key, text: await ws.store.readTaskDescription(projectId, id, expectedVersion).catch(() => null),
+  }));
+  const currentDetail = () => {
+    const asked = request(), result = detail();
+    return asked && result?.key === asked.key ? result : undefined;
+  };
+  const full = () => t().descriptionPreview === undefined ? t().description : currentDetail()?.text;
   // Above a conversation read only in part, the description stays where it is while earlier rows are put below it: the
   // reading position holds on what the reader looks at, not on this.
   return <div class="brief" data-follow-skip={s().historyEarlier ? "" : undefined}>
-    <ResultText breaks bareNames text={t().description} />
+    <Show when={t().descriptionPreview !== undefined} fallback={<ResultText breaks bareNames text={t().description} />}>
+      <Show when={full()} fallback={<>
+        <Show when={t().descriptionPreview}><p class="ws-saved-description">{t().descriptionPreview}…</p></Show>
+        <Show when={detail.loading || currentDetail()?.text !== null}
+          fallback={<div role="alert">The full description could not be read. <button class="btn btn-sm" onClick={() => refetch()}>Retry</button></div>}>
+          <div role="status">Reading the full description…</div>
+        </Show>
+      </>}>
+        {text => <div class="ws-saved-description">{text()}</div>}
+      </Show>
+    </Show>
     <TaskAttachments taskId={t().id} />
     <div class="meta">
       <Show when={s().createdAt !== null}><span>Created {clock(s().createdAt)}</span></Show>
@@ -150,7 +175,7 @@ function Brief(props: { m: SessionModel }) {
       <Show when={ws.t("sessionBadge")}><span>{ws.t("sessionBadge")}</span></Show>
       <Show when={t().titleState === "pending" && ws.store.mode === "demo"}><span>Naming…</span></Show>
       <Show when={t().titleState === "failed"}><span class="st-warn">Title not generated <button class="lnk" {...ws.needs("generate_title")} onClick={() => ws.run({ type: "generate_title", taskId: t().id })}>Retry</button></span></Show>
-      <Show when={t().description}><CopySource text={t().description} /></Show>
+      <Show when={full()}>{text => <CopySource text={text()} />}</Show>
     </div>
   </div>;
 }
@@ -161,7 +186,7 @@ function Plan(props: { m: SessionModel }) {
   const label = (w: Worker | undefined) => {
     if (!w) return { text: "Pending", tone: "st-idle", icon: "hourglass" };
     const f = workerState(w);
-    return { text: w.status === "completed" && f.tone === "st-ok" ? "Done" : w.status === "pending" || w.status === "not_started" ? "Pending" : w.status === "working" ? "Running" : f.label, tone: f.tone, icon: f.icon, spin: f.spin };
+    return { text: w.status === "completed" && f.tone === "st-ok" ? "Done" : (w.status === "pending" || w.status === "not_started") && !w.waitLabel && !w.resourceWait ? "Pending" : w.status === "working" && f.spin ? "Running" : f.label, tone: f.tone, icon: f.icon, spin: f.spin };
   };
   return <div class="surface">
     <Show when={plan().note}><p class="ws-plan-note">{plan().note}</p></Show>
@@ -910,7 +935,7 @@ export function Conversation(props: {
         <Show when={!loading()}>{props.sprintFeed?.brief}</Show>
         <Show when={loading()}><Skeleton kind="conversation" label="Loading the conversation…" /></Show>
         <Show when={props.model() && !loading()}>
-          <Show when={!props.sprintFeed}><Brief m={m()} /></Show>
+          <Show when={!props.sprintFeed}><Brief m={m()} active={visibleScreen() && !props.hidden} /></Show>
           <Show when={!props.sprintFeed && m().view.task.releaseQualification}>{qualification => <ReleaseChecks projectId={m().view.task.projectId} taskId={m().view.id} qualification={qualification()} />}</Show>
           <Show when={!props.sprintFeed && m().view.task.projectReleaseQualification && ws.can(FEATURES.projectRelease) && ws.store.projectRelease}>{port => <ProjectCiEvidence port={port()} taskId={m().view.id} projectId={m().view.task.projectId} started={!!m().view.task.executionId} active={visibleScreen() && !props.hidden} />}</Show>
           <HistoryState m={m()} />
@@ -1015,7 +1040,7 @@ export function Conversation(props: {
 function WorkerCard(props: { w: Worker; now: number; to: Route; selected: boolean }) {
   const ws = useWs();
   const f = () => workerState(props.w);
-  const line = () => props.w.waitsFor ? `Waits for ${props.w.waitsFor}` : reviewLine(props.w) ?? (isFinished(props.w) ? resultPreview(props.w.result?.summary ?? props.w.goal) : props.w.now ?? props.w.goal);
+  const line = () => props.w.stopReason ?? (props.w.waitsFor ? `Waits for ${props.w.waitsFor}` : reviewLine(props.w) ?? (isFinished(props.w) ? resultPreview(props.w.result?.summary ?? props.w.goal) : props.w.now ?? props.w.goal));
   const elapsed = () => duration(elapsedOf(props.w, props.now));
   return <A class="wcard" role="tab" to={props.to} aria-selected={props.selected ? "true" : "false"}>
     <span class="l1"><span class="ic"><I n={f().icon} s={14} class={`${f().spin ? "spin " : ""}${f().tone === "st-idle" ? "faint" : f().tone}`} /></span>{workerLabel(props.w)}<span class={`st ${f().tone}`}>{f().label}</span></span>
@@ -1282,7 +1307,17 @@ export function TaskPage(props: { id: string }) {
     get text() { return <Show when={m().view.filesWait?.link} fallback={m().view.filesWait?.text}>{link => <>
       {link().before}<A class="lnk" to={{ name: "task", machine: m().view.machine.id, task: link().taskId }}>{link().title}</A>{link().after}
     </>}</Show>; } };
+  const orchestrationWaits: StripItem = { id: "orchestration-waits", tone: "warn", readable: true, icon: <I n="hourglass" s={14} class="st-warn" />, get text() {
+    const waits = m().view.task.orchestrationWaits ?? [];
+    return <div><strong>Waiting branches</strong><ul class="ws-wait-list">{waits.map(wait => <li>
+      <span>{wait.node ?? "Current step"}</span>{": "}{resourceWaitLabel(wait.reason) ?? wait.reason.replace(/_/g, " ")}{" · Next: "}{wait.nextActor === "owner" ? "you" : wait.nextActor === "task" ? "holding task" : "system"}{" · "}
+      {wait.resumeWhen === "memory_recovers" ? "Resumes when memory pressure eases"
+        : wait.resumeWhen === "resource_slot_released" ? "Resumes when a slot opens"
+        : `resumes when ${wait.resumeWhen.replace(/_/g, " ")}`}{wait.recheckAt && <>{" · Recheck "}<time datetime={wait.recheckAt}>{new Date(wait.recheckAt).toLocaleString()}</time></>}
+    </li>)}</ul></div>;
+  } };
   const status = createMemo<StripItem[]>(() => [
+    ...(m().view.task.orchestrationWaits?.length ? [orchestrationWaits] : []),
     ...(m().view.filesWait ? [filesWait] : []),
     ...(m().mode === "stopping" ? [stoppingItem] : []),
     ...(m().mode === "archived" ? [archived] : []),
