@@ -22,6 +22,102 @@ fn command() -> Value {
         "payload":{"description":"Новая задача\n😀","checkout":{"kind":"main"}}})
 }
 #[test]
+fn workspace_resume_keeps_an_open_question_reachable_after_large_decision_history() {
+    use cortex_core::{
+        TaskState,
+        lifecycle::{domain, skill_proposals},
+        workspace::{control, start_native},
+    };
+    let (p, s) = setup();
+    let draft = create_draft(&s, "p", "owner", &command()).unwrap().receipt;
+    let started = start_native(&s, "p", "owner", &start_command(draft["target"].as_str().unwrap(), "start")).unwrap();
+    let task = started["task"].as_str().unwrap();
+    let execution = started["receipt"]["target"].as_str().unwrap();
+    let answer_text = "é🪶\\\"".repeat(1500);
+    let (questions, pending) = s.write(|db| {
+        let binding = control::binding(db, p.0.to_str().unwrap(), "p", "owner", execution)?;
+        // Retained answers may have come from earlier revisions of a reopened task.
+        let mut questions = Vec::new();
+        for index in 0..8 {
+            let id = format!("historical-{index}");
+            db.execute(
+                "INSERT INTO pending_questions (id,task_id,dedup_key,text,options_json,status,created_at,
+                    answer_text,answer_source,answered_at)
+                 VALUES (?1,?2,?1,?3,'[\"Yes\",\"No\"]','answered',?4,?5,'text',?4)",
+                (&id, task, format!("Historical question {index}?"), "2026-01-01T00:00:00Z", &answer_text),
+            )?;
+            questions.push(id);
+        }
+        let question = skill_proposals::request(db, &p.0, task, "coordinator", "pending-question",
+            &json!({"question":"Choose the subtitle","recommended":1,"options":["Use the short subtitle","Keep the full subtitle"]}))?;
+        let pending = question["question_id"].as_str().unwrap().to_owned();
+        let version = domain::pause_version_tx(db, task)?;
+        domain::owner_pause_tx(db, task, &binding.owner, "pause", false, version)?;
+        assert_eq!(domain::task_tx(db, task)?.0, TaskState::Paused);
+        Ok((questions, pending))
+    }).unwrap();
+
+    let read = |limit: u64, cursor: Value| control::decisions(&s, "p", "owner",
+        &json!({"operation":"decisions.list","target":execution,"limit":limit,"cursor":cursor}));
+    // A one-item page already worked; this is not a malformed decision.
+    let small = read(1, Value::Null).unwrap();
+    assert_eq!(small["items"][0]["questionId"], questions[0]);
+    assert_eq!(small["items"][0]["answerText"], answer_text);
+
+    s.write(|db| {
+        let binding = control::binding(db, p.0.to_str().unwrap(), "p", "owner", execution)?;
+        let version = domain::pause_version_tx(db, task)?;
+        domain::owner_pause_tx(db, task, &binding.owner, "resume", true, version)?;
+        assert_eq!(domain::task_tx(db, task)?.0, TaskState::WaitingUser);
+        Ok(())
+    }).unwrap();
+
+    let first = read(100, Value::Null).unwrap();
+    assert!(first["nextCursor"].is_string());
+    let revision = first["decisionRevision"].clone();
+    let mut cards = first["items"].as_array().unwrap().clone();
+    let mut cursor = first["nextCursor"].clone();
+    while !cursor.is_null() {
+        let page = read(100, cursor.clone()).unwrap();
+        assert_eq!(page["decisionRevision"], revision);
+        assert_ne!(page["nextCursor"], cursor);
+        let items = page["items"].as_array().unwrap();
+        assert!(!items.is_empty());
+        cards.extend_from_slice(items);
+        cursor = page["nextCursor"].clone();
+    }
+    assert_eq!(cards.len(), questions.len() + 1);
+    for (card, question) in cards.iter().zip(&questions) {
+        assert_eq!(card["questionId"], *question);
+        assert_eq!(card["answerText"], answer_text);
+    }
+    let card = cards.last().unwrap();
+    assert_eq!(card["questionId"], pending);
+    assert_eq!(card["status"], "pending");
+    assert_eq!(card["allowedOperations"], json!(["decisions.answer"]));
+    control::answer(&s, "p", "owner", &json!({
+        "requestId":"answer-final","target":card["decisionId"],"expectedVersion":card["version"],"ownerEpoch":card["ownerEpoch"],
+        "payload":{"executionId":execution,"acpSessionId":card["acpSessionId"],"batchId":null,"answers":[{
+            "decisionId":card["decisionId"],"questionId":pending,"expectedVersion":card["version"],
+            "optionId":card["options"][0]["optionId"],"text":""
+        }]}
+    })).unwrap();
+    assert_eq!(s.read(|db| domain::task_tx(db, task)).unwrap().0, TaskState::Planning);
+    assert_eq!(read(100, first["nextCursor"].clone()).unwrap_err().code(), "invalid_cursor");
+
+    // If even one card cannot fit, keep the genuine refusal instead of hiding it
+    // or handing out an empty page that can never advance.
+    s.write(|db| {
+        db.execute(
+            "UPDATE pending_questions SET answer_text=? WHERE id=?",
+            ("x".repeat(workspace_protocol::PAGE_CONTENT_BYTES), &questions[0]),
+        )?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(read(100, Value::Null).unwrap_err().code(), "native_decision_page_unavailable");
+}
+
+#[test]
 fn native_draft_commits_options_receipt_and_outbox_without_a_runtime_task() {
     let (_p, s) = setup();
     let c = command();
@@ -376,6 +472,41 @@ fn worktree_draft(s: &Store) -> String {
     c["payload"]["description"] = json!("Worktree // run");
     c["payload"]["checkout"] = json!({"kind":"worktree"});
     create_draft(s, "p", "owner", &c).unwrap().receipt["target"].as_str().unwrap().into()
+}
+
+#[test]
+fn automatic_isolated_sprint_starts_bind_distinct_worktrees() {
+    use cortex_core::workspace::{NativeExecutionPolicy, start_native_worktree_with_policy, worktrees::resolve};
+    let (project, store) = setup();
+    let machine = Project::new();
+    git(&project.0, &["init"]);
+    git(&project.0, &["commit", "--allow-empty", "-m", "base"]);
+
+    let mut paths = Vec::new();
+    for member in ["first", "second"] {
+        let mut create = command();
+        create["requestId"] = json!(format!("isolated-create-{member}"));
+        create["payload"]["checkout"] = json!({"kind":"worktree"});
+        let draft = create_draft(&store, "p", "owner", &create).unwrap().receipt["target"]
+            .as_str().unwrap().to_owned();
+        let start = start_command(&draft, &format!("isolated-start-{member}"));
+        let policy = Some(NativeExecutionPolicy::AutomaticContinuation);
+        let first = start_native_worktree_with_policy(
+            &store, "p", "owner", &start, &machine.0, policy, true,
+        ).unwrap();
+        let owner = cortex_core::ownership::OwnerEpoch {
+            owner: "owner".into(), epoch: first["owner"]["epoch"].as_i64().unwrap(),
+        };
+        let checkout = resolve(&store, first["task"].as_str().unwrap(), &owner).unwrap();
+        paths.push(checkout.worktree.unwrap().path);
+        let replay = start_native_worktree_with_policy(
+            &store, "p", "owner", &start, &machine.0, policy, true,
+        ).unwrap();
+        assert_eq!(replay["fresh"], false);
+        assert_eq!(replay["receipt"], first["receipt"]);
+    }
+    assert_ne!(paths[0], paths[1]);
+    assert_eq!(count(&store, "task_workspaces"), 2);
 }
 
 #[test]

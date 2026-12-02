@@ -47,3 +47,11 @@ any qualification or change to that choice. Option descriptions are proposals
 written by the question author. When the owner explicitly corrects a proposed
 condition, update the next plan and worker brief accordingly. Keep independently
 verified technical prerequisites and enforced permission decisions in force.
+
+When the owner authorizes a concrete operation during execution, route the next
+feasible step to the role that can perform it. Check the scope and provenance of
+any conflicting procedure. A diagnostic role's documented limits and a prerequisite
+added to a runbook during this task establish neither a server refusal nor a need for
+a separate operator. Distinguish the applicable procedure, the actions actually tried
+and their observed results. If a necessary capability is genuinely missing, ask once
+for the specific access or observation that would let the work continue.

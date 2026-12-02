@@ -20,6 +20,7 @@ struct Native {
     bridge: Mutex<Option<Arc<Bridge>>>,
     drop: Arc<std::sync::Mutex<Option<(std::time::Instant, Result<Value, String>)>>>,
     traffic: Arc<stall::Traffic>,
+    edit_keys: crate::keyboard::Gestures,
     /// The notifications this window raised that can still be clicked, and where each leads.
     notes: crate::notification::Shared,
 }
@@ -355,6 +356,29 @@ async fn workspace_open_result_target(
     crate::opener::open_result_target(target).await
 }
 
+/// Run an editing command only against the bundled, focused WebKit view and
+/// only for a matching, recent native key press. No clipboard payload crosses IPC.
+#[tauri::command]
+fn workspace_edit_key(window: WebviewWindow, state: State<'_, Native>, code: &str) -> Result<(), String> {
+    history_origin(&window)?;
+    let Some(edit) = crate::keyboard::Edit::from_code(code) else {
+        return Err("edit_key_refused".into());
+    };
+    if !window.is_focused().unwrap_or(false) || !state.edit_keys.consume(edit) {
+        return Err("edit_key_refused".into());
+    }
+    window
+        .with_webview(move |webview| {
+            use gtk::prelude::WidgetExt;
+            use webkit2gtk::WebViewExt;
+            let view = webview.inner();
+            if view.has_focus() {
+                view.execute_editing_command(edit.command());
+            }
+        })
+        .map_err(|_| "edit_key_unavailable".into())
+}
+
 /// Called only after the frontend unsaved guard and pending request barrier.
 #[tauri::command]
 fn workspace_close(window: WebviewWindow, state: State<'_, Native>) -> Result<(), String> {
@@ -421,7 +445,8 @@ pub fn run() {
             workspace_history_close,
             workspace_notify,
             workspace_open_result_target,
-            workspace_close
+            workspace_close,
+            workspace_edit_key
         ])
         .setup(move |app| {
             app.manage(Native {
@@ -450,16 +475,18 @@ pub fn run() {
                     .on_page_load(|window, page| {
                         if matches!(page.event(), tauri::webview::PageLoadEvent::Started) {
                             window.state::<Native>().history.clear();
+                            window.state::<Native>().edit_keys.clear();
                         }
                     })
                     .on_new_window(|_, _| NewWindowResponse::Deny)
                     .build()?;
             let dropped = app.state::<Native>().drop.clone();
+            let edit_keys = app.state::<Native>().edit_keys.clone();
             window.with_webview(move |webview| {
                 use gtk::prelude::WidgetExt;
-                webview
-                    .inner()
-                    .connect_drag_data_received(move |_, _, _, _, selection, _, _| {
+                let view = webview.inner();
+                crate::keyboard::install(&view, edit_keys);
+                view.connect_drag_data_received(move |_, _, _, _, selection, _, _| {
                         let uris = selection.uris();
                         if !uris.is_empty() {
                             let files = crate::attachments::snapshot(&uris);

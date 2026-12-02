@@ -3,6 +3,7 @@
 set -Eeuo pipefail
 umask 022
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+caller_tmp=${TMPDIR:-/tmp}
 . "$root/scripts/build-storage.sh"
 isolated=no
 if [[ ${1:-} == --worktree ]]; then isolated=yes; shift; fi
@@ -68,8 +69,12 @@ export CORTEX_BUILD_EVIDENCE="$evidence/${run##*/}"
 mkdir -m 700 -- "$CORTEX_BUILD_EVIDENCE" "$run/tmp"
 printf '%s\n' "$$" > "$run/managed-v1"
 exec 6<&-
+test_tmp=
 cleanup() {
     local rc=$?
+    if [[ -n $test_tmp ]]; then
+        rm -rf --one-file-system -- "$test_tmp" || echo "retained test scratch: $test_tmp" >&2
+    fi
     cd "$root"
     exec 8<&-
     retire "$run" || echo "retained scratch: $run" >&2
@@ -82,6 +87,11 @@ export TMPDIR="$run/tmp"
 if [[ $isolated == yes ]]; then
     git -C "$root" worktree add --quiet --detach "$run/work" HEAD
     cd "$run/work"
+elif [[ ${1##*/} == cargo && ${2:-} == test ]]; then
+    # Share compiler artifacts, not the fsync-heavy fixture databases. Keep
+    # direct Cargo tests in private scratch under the caller's temporary root.
+    test_tmp=$(mktemp -d -- "${caller_tmp%/}/ct.XXXXXXXX")
+    export TMPDIR="$test_tmp"
 fi
 echo "Build evidence: $CORTEX_BUILD_EVIDENCE" >&2
 "$@"

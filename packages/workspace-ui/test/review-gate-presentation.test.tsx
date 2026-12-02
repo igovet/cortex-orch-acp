@@ -44,7 +44,8 @@ it("keeps the merged result after confirmed cleanup and still shows observed dri
   const s = withResult("done"), task = s.tasks[0];
   task.checkout = { kind: "worktree", path: "/linked", branch: "linked", unavailable: true };
   task.work = "merged";
-  task.acceptance = { version: 1, digest: "digest" };
+  task.result!.sourceVersion = "59001";
+  task.acceptance = { version: "59001", displayVersion: 1, digest: "digest" };
   task.integration = { method: "squash", digest: "digest", targetBranch: "main", worktreeCleanup: "removed" };
   task.workspaceDigest = null;
   const port = await mount(s, taskPath);
@@ -53,7 +54,10 @@ it("keeps the merged result after confirmed cleanup and still shows observed dri
   expect(card()).not.toContain("Stale result");
   for (const [index, patch] of [{ workspaceDigest: "different" }, { status: "ready_to_merge" as const },
     { integration: { ...task.integration, worktreeCleanup: "retained" } },
-    { result: { ...task.result!, warnings: ["workspace_drift"] } }].entries()) {
+    { result: { ...task.result!, warnings: ["workspace_drift"] } },
+    { result: { ...task.result!, sourceVersion: "59002" } },
+    { acceptance: { version: 1, displayVersion: 1, digest: "digest" } },
+    { acceptance: { ...task.acceptance!, digest: "different" } }].entries()) {
     const state = structuredClone(s);
     Object.assign(state.tasks[0], patch);
     port.emit(projection(String(index + 2), state)); await settle();

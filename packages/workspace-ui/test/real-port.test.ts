@@ -634,7 +634,7 @@ describe("real port", () => {
         const fresh = {...repo, openBranch:"next"};
         finish({ok:true,result:fresh});
         await vi.advanceTimersByTimeAsync(0);
-        expect(updates).toContainEqual(expect.objectContaining({kind:"facts",facts:expect.objectContaining({repo:fresh})}));
+        expect(updates).toContainEqual(expect.objectContaining({kind:"repository",projectId:"p",read:expect.objectContaining({status:"loaded",repo:fresh})}));
       } finally { stop(); vi.useRealTimers(); }
     });
 
@@ -658,13 +658,14 @@ describe("real port", () => {
         await ready();
         const [failed] = await p.query("project.facts", {});
         expect(failed.repo).toBeNull();
-        expect(failed.reviews[0].unavailableReason).toBe(reason);
+        expect(failed.reviews[0].unavailableReason).toContain("unsafe permissions");
+        expect(failed.reviews[0].unavailableReason).not.toContain("/fixture");
         // The owner fixes the folder. No event, poll round or restart is needed to see the repository again.
         broken = false;
         const before = snapshots;
         await vi.advanceTimersByTimeAsync(REPO_RETRY_MS + 1);
         expect(snapshots).toBe(before + 1);
-        expect(updates).toContainEqual(expect.objectContaining({kind:"facts",facts:expect.objectContaining({repo})}));
+        expect(updates).toContainEqual(expect.objectContaining({kind:"repository",projectId:"p",read:expect.objectContaining({status:"loaded",repo})}));
         const [recovered] = await p.query("project.facts", {});
         expect(recovered.repo).toEqual(repo);
         expect(recovered.reviews[0].unavailableReason).toBeUndefined();
@@ -692,7 +693,7 @@ describe("real port", () => {
         await ready();
         const [failed] = await p.query("project.facts", {});
         // A generic failure keeps the generic guidance rather than echoing an internal message.
-        expect(failed.reviews[0].unavailableReason).toMatch(/Repository details are updating or unavailable/);
+        expect(failed.reviews[0].unavailableReason).toMatch(/Could not read the repository/);
         const first = snapshots;
         await vi.advanceTimersByTimeAsync(REPO_RETRY_MS + 1);
         expect(snapshots).toBe(first + 1);
@@ -740,7 +741,7 @@ describe("real port", () => {
         finish({ok:true,result:repo});
         await vi.advanceTimersByTimeAsync(0);
         expect(updates.some(u=>u.kind === "refresh")).toBe(false);
-        expect(updates).toContainEqual(expect.objectContaining({kind:"facts",facts:expect.objectContaining({repo})}));
+        expect(updates).toContainEqual(expect.objectContaining({kind:"repository",projectId:"p",read:expect.objectContaining({status:"loaded",repo})}));
       } finally { stop(); vi.useRealTimers(); }
     });
 
@@ -1344,7 +1345,7 @@ describe("real port", () => {
       const {s,p,ready} = helper({tasks:{"task-1":{result}}});
       await ready();
       const answer = s.answers["machine.call"]!;
-      let acceptedVersion = 2, sourceVersion = "47", writes = 0, reads = 0;
+      let acceptedVersion: string | number = "47", sourceVersion = "47", acceptedDigest = result.digest, writes = 0, reads = 0;
       s.answers["machine.call"] = message => {
         const { op, params } = message as {op:string; params:unknown};
         if (op === "product.task") { writes++; throw new Error("service_disconnected"); }
@@ -1352,7 +1353,7 @@ describe("real port", () => {
           reads++;
           expect(params).toEqual({taskIds:["task-1"]});
           return {ok:true,result:{tasks:{"task-1":{status:"ready_to_merge",result:{...result,sourceVersion},
-            acceptance:{version:acceptedVersion,digest:result.digest}}}}};
+            acceptance:{version:acceptedVersion,displayVersion:2,digest:acceptedDigest}}}}};
         }
         return answer(message);
       };
@@ -1360,9 +1361,13 @@ describe("real port", () => {
       expect(await accept()).toMatchObject({ok:true});
       sourceVersion = "48";
       expect(await accept()).toMatchObject({ok:false,outcome:"unknown_outcome"});
-      sourceVersion = "47"; acceptedVersion = 1;
+      sourceVersion = "47"; acceptedVersion = 2; // The label alone is not a receipt.
       expect(await accept()).toMatchObject({ok:false,outcome:"unknown_outcome"});
-      expect([writes,reads]).toEqual([3,3]);
+      acceptedVersion = "46";
+      expect(await accept()).toMatchObject({ok:false,outcome:"unknown_outcome"});
+      acceptedVersion = "47"; acceptedDigest = "other-digest";
+      expect(await accept()).toMatchObject({ok:false,outcome:"unknown_outcome"});
+      expect([writes,reads]).toEqual([5,5]);
     });
 
     it("retains the server's stale refusal after a result command is dispatched", async () => {
@@ -1632,7 +1637,9 @@ describe("real port", () => {
       asked.length = 0;
       expect(await p.command(envelope({type:"set_sprint_settings",sprintId:"sp",settings:{model:"opus",effort:"medium",mode:"guarded",language:"auto"}}))).toMatchObject({ok:true});
       expect(asked.filter(c => c.op === "product.read")).toEqual([]);
-      expect(asked.find(c => c.op === "product.sprint")?.params).toMatchObject({action:"patch",sprintId:"sp",patch:{settings:{model:"opus"},taskRoute:"sprint"}});
+      const patch = asked.find(c => c.op === "product.sprint")?.params?.patch;
+      expect(patch).toMatchObject({settings:{model:"opus"}});
+      expect(patch).not.toHaveProperty("taskRoute");
     });
 
 

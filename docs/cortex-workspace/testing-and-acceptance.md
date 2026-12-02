@@ -8,7 +8,7 @@ Use test-first development for domain and lifecycle rules, sprint dependencies a
 
 The former owner-scale walkthrough is historical. The supported installed-package input gate is documented below and in [verification](../project/verification.md#installed-desktop-real-input-gate).
 
-For the local slice, the no-paid checks use fake engines and the scripted protocol peer. A browser run does not qualify the WebKitGTK window. Native checks run in the container build ([platforms](platforms.md)); a native check that cannot run is recorded as blocked rather than passed. Rendered Ubuntu observations are recorded as structured text outcomes, without screenshots.
+For the local slice, the no-paid checks use fake engines and the scripted protocol peer. Use the [fast web loop](../project/verification.md#fast-workspace-web-loop) for checkout functional checks; the [conditional desktop gate](../project/verification.md#standalone-cortex-workspace-desktop) remains required for packaging, native shell, installation and service-integration changes or an owner request. A browser run does not qualify the WebKitGTK window. Native checks run in the container build ([platforms](platforms.md)); a native check that cannot run is recorded as blocked rather than passed. Rendered Ubuntu observations are recorded as structured text outcomes, without screenshots.
 
 The no-paid `worktree-bound-probe` case in `crates/workspace-service/tests/native_desktop.rs`
 uses real disposable Git checkouts and a fake ACP peer. It exercises overlapping

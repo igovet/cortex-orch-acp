@@ -191,8 +191,8 @@ impl Runtime {
                                 store, &project, &actor(), request["target"].as_str().unwrap_or(""),
                             )?
                         {
-                            // Only the Automatic continuation policy may start in a worktree, and only
-                            // for a member of a sprint that shares one worktree (checked by Core).
+                            // Sprint planning stays in the project folder. Worktree starts
+                            // recheck the sprint queue under the same guard as the Git effect.
                             if policy.is_some() && policy != Some(cortex_core::workspace::NativeExecutionPolicy::AutomaticContinuation) {
                                 return Err(CoreError::Refused("native_worktree_unavailable"));
                             }
@@ -207,6 +207,11 @@ impl Runtime {
                             policy,
                         );
                         if let Some(state) = maintenance.as_deref() {
+                            use crate::machine::pull_handoff as pull;
+                            let root = store.key().checkout_root();
+                            if pull::active(&pull::read(state, &project, root).map_err(|e| CoreError::Refused(e.code))?) {
+                                return Err(CoreError::Refused("pull_resolution_active"));
+                            }
                             crate::machine::task_rework::with_plain_start_guard(
                                 state, &project, &request, queued.as_ref().map(|expected| (store, expected)), start,
                             )

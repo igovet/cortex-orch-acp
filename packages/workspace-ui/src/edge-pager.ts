@@ -61,7 +61,11 @@ export function createRevealer(options: { hidden: () => number; reveal: (count: 
     while (!stopped && options.hidden() > 0) {
       if (!options.room()) { clearTimeout(waiting); waiting = setTimeout(kick, 120); return; }
       const at = performance.now();
-      options.reveal(Math.min(step, options.hidden()));
+      const before = options.hidden();
+      options.reveal(Math.min(step, before));
+      // The pane can be parked between scheduling and drawing this step.
+      // Its next visible render will schedule again.
+      if (options.hidden() >= before) return;
       const took = performance.now() - at;
       step = took > BUDGET_MS ? Math.max(MIN_STEP, step >> 1) : took < BUDGET_MS / 3 ? Math.min(64, step * 2) : step;
       if (performance.now() - started >= BUDGET_MS) { queued = true; frame(run); return; }

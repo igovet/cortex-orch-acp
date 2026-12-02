@@ -73,6 +73,18 @@ pub(super) fn codex(home: &Path) -> Value {
                 continue;
             }
             let mut windows = json!({});
+            // Provider-reported credits (`has_credits`/`unlimited`); absent or
+            // malformed stays unknown. Stored beside the windows without a `used` field.
+            let credits = &limits["credits"];
+            if let (Some(has), Some(unlimited)) = (
+                credits["has_credits"].as_bool(),
+                credits["unlimited"].as_bool(),
+            ) {
+                windows["credits"] = json!({"has_credits":has,"unlimited":unlimited});
+                if let Some(at) = v["timestamp"].as_str().and_then(timestamp) {
+                    windows["credits"]["observed_at"] = json!(at);
+                }
+            }
             for name in ["primary", "secondary"] {
                 let w = &limits[name];
                 if w["used_percent"].is_number() {

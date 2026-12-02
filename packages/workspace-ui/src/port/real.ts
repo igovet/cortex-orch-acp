@@ -20,7 +20,7 @@ import { liveMembers, presentSprint, unreadMembers, type SavedSprint } from "./s
 import { createProjectReleasePort } from "./project-release";
 import { createSideChatPort, createResultQaPort } from "./side-chat";
 import { createMarketplacePort, registrySnapshot, registryToken, type MarketplacePort } from "./marketplace";
-import type { TaskSettings, Attachment, AttachmentRef, CatalogueState, CommandEnvelope, CommandOutput, CommandReceipt, DirectorySearch, GitInterest, EngineConnection, EngineWeeklyUsage, FileDiff, FileRead, FolderListing, IntegrationText, Machine, MachineConfig, MachineFacts, Message, PlanItem, PortCapabilities, PortUpdate, ProjectFacts, ProjectionUpdate, ProjectRepo, ProjectSkills, ProjectSlice, QueryOperation, QueryParameters, QueryResults, SessionOptions, Sprint, TaskChanges, TaskOverlay, Worker, WorkspaceCommand, WorkspacePort } from "@cortex/workspace-domain";
+import type { TaskSettings, Attachment, AttachmentRef, CatalogueState, CommandEnvelope, CommandOutput, CommandReceipt, DirectorySearch, GitInterest, EngineConnection, EngineWeeklyUsage, FileDiff, FileRead, FolderListing, IntegrationText, Machine, MachineConfig, MachineFacts, Message, PlanItem, PortCapabilities, PortUpdate, ProjectFacts, ProjectionUpdate, ProjectRepo, RepositoryReadState, ProjectSkills, ProjectSlice, QueryOperation, QueryParameters, QueryResults, SessionOptions, Sprint, TaskChanges, TaskOverlay, Worker, WorkspaceCommand, WorkspacePort } from "@cortex/workspace-domain";
 
 /** Whether two facts reads say the same thing: their place in the read order is not part of what they say. */
 const sameFacts = (a: ProjectFacts | undefined, b: ProjectFacts) => !!a && same({ ...a, readOrder: undefined }, { ...b, readOrder: undefined });
@@ -56,6 +56,8 @@ export type FirstViewPort = {
   scopesFacts(): boolean | null;
   /** A started conversation requires an explicit read state, even on a cached board. */
   readsConversation: true;
+  /** A UI registers its visible conversations through interest, even when none is open yet. */
+  declareConversationViews(): void;
   /** Reads a task's conversation and questions again for its screen, after a first read did not finish. */
   retryFirstView(taskId: string): void;
 };
@@ -77,7 +79,7 @@ export const CONTROL_ACTIONS = ["pause", "resume", "retry", "worker_message", "w
 export const MACHINE_OPS = ["overview", "logs.folder", "maintenance", "workflow.describe", "engine.connection", "machine.update", "diagnostics.run", "cleanup.run", "config.read", "config.save", "config.action", "config.mcp.discover",
   "config.mcp.marketplace.search", "config.mcp.marketplace.card",
   "config.mcp.marketplace.probe", "config.mcp.marketplace.install",
-  "project.config.read", "project.config.save", "repo.snapshot", "repo.file", "repo.file.save", "repo.list", "repo.skills", "git", "workers", "command.output",
+  "project.config.read", "project.config.save", "project.paste_file", "repo.snapshot", "repo.file", "repo.file.save", "repo.list", "repo.skills", "git", "workers", "command.output",
   "repo.file.lease.acquire", "repo.file.lease.renew", "repo.file.lease.release",
   "repo.lsp.open", "repo.lsp.change", "repo.lsp.close", "repo.lsp.status", "repo.lsp.definition",
   "product.read", "product.board", "product.facts", "product.task", "product.integrate", "product.sprint", "product.message", "product.comment", "product.attachment"] as const;
@@ -109,7 +111,7 @@ function projectedConversation(rows: HistoryRow[], description: string, decision
   const cards = decisions.filter(d => d.status === "pending" || pinned?.has(d.decisionId) || (ordered
     ? first === undefined || sequenceOrder(d.conversationSequence!, first) >= 0 : !before(d.createdAt)));
   const dated: Dated[] = [
-    ...conversationOf(retained, { description, partial, hasQuestion: cards.some(d => d.kind === "question"),
+    ...conversationOf(retained, { description, partial, noteCutReply: true, hasQuestion: cards.some(d => d.kind === "question"),
       answers: decisions.flatMap(d => typeof d.answerText === "string" && !before(d.answeredAt ?? d.createdAt) ? [d.answerText.trim()] : []),
       ...(ordered ? { breaks: cards.map(d => d.conversationSequence!).filter(pos => first === undefined || sequenceOrder(pos, first) >= 0).sort(sequenceOrder) } : {}) }),
     ...cards.map(d => ({ at: typeof d.createdAt === "string" ? d.createdAt : "", sequence: d.conversationSequence,
@@ -126,6 +128,7 @@ function projectedConversation(rows: HistoryRow[], description: string, decision
  *  its headline; count like headlines with multiplicity so that alone cannot end a read. */
 function addsVisibleHistory(held: HistoryRow[], candidate: HistoryRow[], description: string, decisions: WireDecision[], showAllTools: boolean, ordered: boolean, pinned?: ReadonlySet<string>) {
   const keys = (rows: HistoryRow[]) => projectedConversation(rows, description, decisions, true, ordered, pinned).dated.flatMap(({entry}) => {
+    if (entry.id.startsWith("history:cut-reply:")) return [];
     if (entry.kind === "fold") {
       const title = shownFold(entry, showAllTools).text;
       return title ? [`fold:${title}`] : [];
@@ -206,6 +209,7 @@ const unsupported = (requestId: string): CommandReceipt => ({ requestId, ok: fal
  * the same way but never on that timer. `MACHINE_POLL_MS` is the plain machine settings poll.
  */
 export const GIT_VISIBLE_REFRESH_MS = 30_000, FOCUS_STALE_MS = 10_000, MACHINE_POLL_MS = 300_000;
+export const GIT_BACKGROUND_FETCH_MS = 180_000;
 /** First retry delay of a failed repository read; doubles per failure up to `REPO_RETRY_MAX_MS`, while a Git screen is on view. */
 export const REPO_RETRY_MS = 3_000, REPO_RETRY_MAX_MS = 30_000;
 /**
@@ -359,6 +363,12 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   let factsBegun = 0;
   // The facts each project's screens last received, by the coherent read or the poll. A poll sends only what differs.
   const sent = new Map<string, ScopedFacts>();
+  function rememberFacts(facts: ScopedFacts): boolean {
+    const order = facts.readOrder, previous = sent.get(facts.projectId)?.readOrder;
+    if (order !== undefined && previous !== undefined && order < previous) return false;
+    sent.set(facts.projectId, facts);
+    return true;
+  }
   /** What the owner chose for a task, shown at once and kept over any read that began before the service confirmed it
    *  (a read can be slow and stale). It ends when a read shows the same settings, when the command fails, or when a read
    *  begun after the confirmation still differs (the settings changed since). */
@@ -393,6 +403,8 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   /** Git shown at all, a Git screen or a status line: read with the facts on events, on return and after an own action, never on a timer. */
   const showsGit = (projectId: string) => wantsGit(projectId) || hasInterest(projectId, "status");
   const watched = (projectId: string) => hasInterest(projectId, "facts") || showsGit(projectId);
+  let windowFocused = true;
+  const gitVisible = () => windowFocused && (typeof document === "undefined" || !document.hidden);
   /** The tasks the screens on view show, per project, counted. A watched project's facts carry worker rows only for these:
    *  a worker row holds its whole recent activity, and the finished workers of every other task are not on screen. */
   const shownTasks = new Map<string, Map<string, number>>();
@@ -410,7 +422,43 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   const projectReleaseAvailable = () => ["projectRelease.propose", "projectRelease.show", "projectRelease.approve", "projectRelease.status", "projectRelease.run"].every(method => serviceMethods.includes(method));
   let offered: string[] = [], serviceMethods: string[] = [], machineOn = false, resultQaOn = false, releaseQualificationOn = false, taskWorktrees = false, configTokens: Record<string, unknown> = {}, configRead: ConfigRead | null = null;
 
-  let codeLanguageOn = false;
+  let codeLanguageOn = false, backgroundGitFetch = false, pasteProjectFileOn = false;
+  let fetchTimer: ReturnType<typeof setTimeout> | undefined;
+  const fetchAttempts = new Map<string, { started: number; running: boolean }>();
+  async function fetchOpenProject(id: string) {
+    if (!backgroundGitFetch || !machineOn || !observers.size || !gitVisible() || !watched(id) ||
+        repoReads.get(id)?.value?.hasGit === false || !repoReads.get(id)?.value) return;
+    const previous = fetchAttempts.get(id);
+    if (previous?.running || (previous && Date.now() - previous.started < FOCUS_STALE_MS)) return;
+    const attempt = { started: Date.now(), running: true };
+    fetchAttempts.set(id, attempt);
+    try {
+      const result = await machine<{ fetched: boolean }>("git", id, { action: "fetch_background" });
+      if (result?.fetched === true && fetchAttempts.get(id) === attempt && observers.size && watched(id)) {
+        const cached = repoReads.get(id);
+        if (cached) repoReads.set(id, { ...cached, at: -Infinity, running: false });
+        if (gitVisible()) await repositoryFacts(id, true, true);
+      }
+    } catch {
+      // Preserve the last confirmed snapshot. An owner-triggered Fetch shows its
+      // sanitized refusal; the optional background attempt never opens a dialog.
+    } finally { attempt.running = false; }
+  }
+  const fetchOpenProjects = () => {
+    for (const p of projects) if (watched(p.projectId)) void fetchOpenProject(p.projectId);
+  };
+  const planBackgroundFetch = () => {
+    if (!backgroundGitFetch || !observers.size || !gitVisible() || !projects.some(p => watched(p.projectId))) {
+      clearTimeout(fetchTimer);
+      fetchTimer = undefined;
+    } else if (fetchTimer === undefined) {
+      fetchTimer = setTimeout(() => {
+        fetchTimer = undefined;
+        fetchOpenProjects();
+        planBackgroundFetch();
+      }, GIT_BACKGROUND_FETCH_MS);
+    }
+  };
   const fileParams = ({ checkoutId, path }: CodeFile) => ({ checkoutId, file: path });
   async function codeCall<K extends keyof Pick<WireTypes, "CodeLeaseAcquireResult" | "CodeLeaseRenewResult" | "CodeLeaseReleaseResult" | "CodeSaveResult" | "CodeLspOpenResult" | "CodeLspSnapshot" | "CodeLspCloseResult" | "CodeLspDefinitionResult">>(shape: K, op: MachineOp, projectId: string, params: unknown) {
     if (!options.localCode) throw new CodeRefusal("not_available", "");
@@ -425,9 +473,18 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       const code = reply?.code ?? "refused", message = reply?.message ?? OUTCOME_WORDS.unsupported;
       if (op.startsWith("repo.file.lease.") || op === "repo.file.save" || op.startsWith("repo.lsp."))
         throw new CodeRefusal(code, message, typeof reply?.holderTaskId === "string" ? reply.holderTaskId : undefined);
+      if (projectId && op === "git" && code === "pull_conflict") {
+        // Git left a real merge in progress despite refusing the action. Replace
+        // any pre-pull read so the conflicted files and Abort appear immediately.
+        const cached = repoReads.get(projectId);
+        if (cached) repoReads.set(projectId, { ...cached, at: -Infinity, running: false });
+        void repositoryFacts(projectId, true, true);
+      }
       throw new Refusal(code, message);
     }
-    if (projectId && ["git", "git_init", "repo.file.save", "product.task", "product.integrate"].includes(op)) {
+    const background = op === "git" && (params as { action?: string } | undefined)?.action === "fetch_background";
+    if (projectId && ["git", "git_init", "repo.file.save", "product.task", "product.integrate"].includes(op)
+        && !background) {
       const cached = repoReads.get(projectId);
       // Retain the last confirmed repository while a post-action read catches up.
       // Replacing the entry also prevents an older in-flight read from publishing over it.
@@ -518,58 +575,103 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   }
 
   type RepoRead = ProjectRepo & { openBranch: string; defaultBranch: string; taskDiffs?: Record<string,{files:FileDiff[];reason?:string}> };
-  const repoReads = new Map<string, { at: number; pending: Promise<RepoRead | null>; running: boolean; value: RepoRead | null; error: boolean; reason?: string }>();
-  /** A failed repository read is retried on its own, soon and then less often, while a screen
-   *  showing that project's Git is on view: a cause fixed outside the app (a folder's permissions,
-   *  a Git lock) clears without an unrelated event or a restart. No screen, no retry. */
+  type RepoEntry = { at: number; pending: Promise<void>; running: boolean; value: RepoRead | null; read: RepositoryReadState };
+  const repoReads = new Map<string, RepoEntry>();
   const repoRetries = new Map<string, { timer?: ReturnType<typeof setTimeout>; failures: number }>();
-  function retryRepository(id: string) {
-    const retry = repoRetries.get(id) ?? { failures: 0 };
-    retry.failures++;
-    repoRetries.set(id, retry);
-    if (retry.timer !== undefined || !observers.size || !wantsGit(id)) return;
+  // Only service codes select copy. Neither raw Git output nor arbitrary transport messages reach the Git tab.
+  function repositoryError(error: unknown): string {
+    const code = error instanceof Refusal ? error.code : "";
+    switch (code) {
+      case "git_timeout": case "machine_tool_timeout": case "service_timeout":
+        return "Git took too long to read this checkout. Retry, or inspect the checkout in Git.";
+      case "git_unavailable": return "Git is not installed on this machine.";
+      case "checkout_missing": return "The checkout folder could not be found. Restore it and retry.";
+      case "storage_unavailable": case "state_unreadable":
+        return "Could not read this project's saved state. Check that the folder and disk are accessible, then retry.";
+      case "git_output_too_large": case "repo_too_large":
+        return "The repository details exceed the display limit. Inspect the checkout in Git.";
+      case "private_directory_unsafe":
+        return "A private service directory has unsafe permissions. Restrict access to your account, then retry.";
+      case "git_failed": return "Git could not inspect this checkout. Check the folder and Git permissions, then retry.";
+      case "machine_busy": return "The service is busy reading repositories. Try again shortly.";
+      default: return "Could not read the repository. Check the service connection and retry.";
+    }
+  }
+  function publishRepository(id: string, entry: RepoEntry) {
+    if (repoReads.get(id) !== entry || !projects.some(p => p.projectId === id)) return;
+    for (const notify of observers) notify({ kind: "repository", projectId: id, read: entry.read });
+    if (entry.read.status === "loaded") {
+      planBackgroundFetch();
+      if (!fetchAttempts.has(id)) void fetchOpenProject(id);
+    }
+  }
+  function forgetRepository(id: string) {
+    fetchAttempts.delete(id);
+    repoReads.delete(id);
+    clearTimeout(repoRetries.get(id)?.timer);
+    repoRetries.delete(id);
+  }
+  function planRepositoryRetry(id: string) {
+    const retry = repoRetries.get(id);
+    if (!retry) return;
+    if (!observers.size || !gitVisible() || !wantsGit(id)) {
+      clearTimeout(retry.timer);
+      retry.timer = undefined;
+      return;
+    }
+    if (retry.timer !== undefined) return;
     retry.timer = setTimeout(() => {
       retry.timer = undefined;
-      if (observers.size && wantsGit(id) && projects.some(p => p.projectId === id)) void repositoryFacts(id, true, true);
+      if (observers.size && gitVisible() && wantsGit(id) && projects.some(p => p.projectId === id)) void repositoryFacts(id, true);
     }, Math.min(REPO_RETRY_MS * 2 ** (retry.failures - 1), REPO_RETRY_MAX_MS));
   }
-  async function repositoryFacts(id: string, fresh = false, publish = false) {
-    let entry = repoReads.get(id);
-    if (!entry || (!entry.running && (fresh || Date.now() - entry.at > 3000))) {
-      const previous = entry?.value ?? null;
-      entry = { at: Date.now(), pending: machine<RepoRead | null>("repo.snapshot", id), running: true, value: previous, error: false };
-      repoReads.set(id, entry);
-      const current = entry;
-      // A retry after a failure publishes its result itself: no screen read is waiting for it.
-      let deferred = previous !== null || publish;
-      current.pending = current.pending.then(value => {
-        const retry = repoRetries.get(id);
-        if (retry) { clearTimeout(retry.timer); repoRetries.delete(id); }
-        current.value = value;
-        if (deferred && repoReads.get(id) === current) {
-          // A slow Git reply is new facts, not a new task snapshot. A full refresh
-          // could outlast the cache and spawn the next slow Git read forever.
-          const project = projects.find(p => p.projectId === id), generation = presentationRead;
-          if (project) void factsOf(project).then(facts => {
-            if (generation === presentationRead && repoReads.get(id) === current) { sent.set(id, facts); for (const notify of observers) notify({kind:"facts",facts}); }
-          }).catch(() => {}); // Keep the last confirmed facts; the normal poll retries.
-        }
-        return value;
-      }).catch(error => {
-        current.error = true;
-        // The machine's own words say what is wrong and where; anything else stays generic.
-        current.reason = error instanceof Refusal && error.code !== "machine_tool_failed" ? error.message : undefined;
-        if (repoReads.get(id) === current) retryRepository(id);
-        return current.value;
-      }).finally(() => { current.running = false; current.at = Date.now(); });
-      // Cached facts render immediately; the single in-flight read publishes its replacement.
-      if (previous !== null) return entry;
+  async function repositoryFacts(id: string, fresh = false, manual = false) {
+    const entry = repoReads.get(id), retry = repoRetries.get(id);
+    if (entry?.running || (entry && !manual && (retry?.timer !== undefined || (!fresh && Date.now() - entry.at <= 3000)))) return entry;
+    if (manual && retry) { clearTimeout(retry.timer); repoRetries.delete(id); }
+    const previous = entry?.value ?? null;
+    const current: RepoEntry = {
+      at: Date.now(), pending: Promise.resolve(), running: true, value: previous,
+      // Keep the failure visible during automatic retries, without flashing to a loading page.
+      read: !manual && entry?.read.status === "error" ? entry.read : { status: "loading" },
+    };
+    repoReads.set(id, current);
+    publishRepository(id, current);
+    let deferred = previous !== null || manual;
+    current.pending = machine<RepoRead | null>("repo.snapshot", id).then(value => {
+      if (!value || value.projectId !== id || !Array.isArray(value.checkouts) ||
+          (value.hasGit !== false && !value.checkouts.length)) throw new Error("Missing repository facts");
+      current.value = value;
+      current.read = { status: value.hasGit === false ? "not-a-repository" : "loaded", repo: value,
+        openBranch: value.openBranch, defaultBranch: value.defaultBranch };
+      if (repoReads.get(id) !== current) return;
+      clearTimeout(repoRetries.get(id)?.timer);
+      repoRetries.delete(id);
+    }).catch(error => {
+      current.read = { status: "error", message: repositoryError(error) };
+      if (repoReads.get(id) === current) {
+        const retry = repoRetries.get(id) ?? { failures: 0 };
+        retry.failures++;
+        repoRetries.set(id, retry);
+        planRepositoryRetry(id);
+      }
+    }).finally(() => {
+      current.running = false; current.at = Date.now();
+      // This is a repository reply, not a task presentation. Other projects' board reads
+      // cannot supersede it. The project key and entry identity guard against stale replies.
+      publishRepository(id, current);
+      const project = projects.find(p => p.projectId === id);
+      if (deferred && project && repoReads.get(id) === current && shownTasks.get(id)?.size) {
+        streamFacts(project); // Task Changes may also need to catch up with the new snapshot.
+      }
+    });
+    if (!previous) {
       // Only fast Git belongs on the coherent task refresh path. A large checkout finishes separately.
       let timer: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([current.pending, new Promise<void>(resolve => { timer = setTimeout(() => { deferred = true; resolve(); }, 50); })]);
       clearTimeout(timer);
     }
-    return entry;
+    return current;
   }
 
   /** `git` false keeps the repository last read (no Git work at all), except for a project never read, whose branches are
@@ -631,7 +733,9 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       return files.filter(f => own.has(f.path));
     };
     const reviewed = (taskId: string) => product.tasks[taskId]?.status !== "done" || (product.tasks[taskId]?.closedAs === "as_is" && (!!repo?.taskDiffs?.[taskId] || recorded(taskId).size > 0));
-    const reviews: TaskChanges[] = started.filter(reviewed).map(taskId => ({ taskId, sha: "", unavailableReason: repo?.taskDiffs?.[taskId]?.reason ?? (!repo || repository.error ? (repository.error && repository.reason) || "Repository details are updating or unavailable. Refresh Code or inspect Git before reviewing changes." : undefined), files: repo?.taskDiffs?.[taskId]?.files ?? (product.tasks[taskId]?.status === "done" ? keptFiles(taskId) : changesOf(repo, taskId, product.tasks[taskId])), scopes: [], comments: product.comments?.[taskId] ?? [] }));
+    const reviewIssue = repository.read.status === "error" ? repository.read.message :
+      !repo ? "Repository details are updating or unavailable. Refresh Code or inspect Git before reviewing changes." : undefined;
+    const reviews: TaskChanges[] = started.filter(reviewed).map(taskId => ({ taskId, sha: "", unavailableReason: repo?.taskDiffs?.[taskId]?.reason ?? reviewIssue, files: repo?.taskDiffs?.[taskId]?.files ?? (product.tasks[taskId]?.status === "done" ? keptFiles(taskId) : changesOf(repo, taskId, product.tasks[taskId])), scopes: [], comments: product.comments?.[taskId] ?? [] }));
     // After this read is published: a settling read of the same project follows it (`settleFacts`).
     if (unsettledRead) queueMicrotask(() => settleFacts(project));
     return { projectId: id, hasGit: product.hasGit, issue, openBranch: repo?.openBranch ?? "", defaultBranch: repo?.defaultBranch ?? "", repo, workers, reviews, overlays: product.tasks, sprints: product.sprints.map(s => withPlanning(presentSprint(product.tasks, s))), messages: messages.filter(m => tasks.get(m.taskId)?.projectId === id),
@@ -710,7 +814,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     return decodeResponse(type, await transport.request(operation, message)).value;
   };
 
-  let negotiated = false, orderedConversations = false;
+  let negotiated = false, orderedConversations = false, initialTaskTitle = false;
   async function capabilitiesGet(): Promise<PortCapabilities> {
     try {
       return await negotiateCapabilities();
@@ -723,12 +827,15 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
 
   async function negotiateCapabilities(): Promise<PortCapabilities> {
     if (options.registry) {
-      const service = await transport.request("service.capabilities", {}) as { methods?: unknown; codeLsp?: unknown; releaseQualificationProfiles?: unknown };
+      const service = await transport.request("service.capabilities", {}) as { methods?: unknown; codeLsp?: unknown; backgroundGitFetch?: unknown; pasteProjectFile?: unknown; releaseQualificationProfiles?: unknown };
       if (!Array.isArray(service.methods) || !service.methods.every(m => typeof m === "string")) throw new Error("Invalid service capabilities");
       serviceMethods = service.methods;
+      backgroundGitFetch = options.localCode === true && service.backgroundGitFetch === true;
       setSidebarAvailability(["sidebar.read", "sidebar.markSeen"].every(method => serviceMethods.includes(method)) ? "shared" : "legacy");
       codeLanguageOn = options.localCode === true && service.codeLsp === true;
       machineOn = (service as { machine?: unknown }).machine === true;
+      pasteProjectFileOn = machineOn && options.localCode === true && service.pasteProjectFile === true;
+      planBackgroundFetch();
       // Older services omit this field; only explicit support enables the feature.
       resultQaOn = (service as { resultQa?: unknown }).resultQa === true;
       releaseQualificationOn = Array.isArray(service.releaseQualificationProfiles) && service.releaseQualificationProfiles.includes("cortex_desktop_deb_v1");
@@ -740,6 +847,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         if (typeof p.projectId !== "string" || typeof p.displayName !== "string" || typeof p.canonicalRoot !== "string") throw new Error("Invalid project registry");
         return {projectId:p.projectId,name:p.displayName,repository:p.canonicalRoot,openBranch:"",defaultBranch:"",activated:p.activation != null};
       });
+      for (const p of projects) if (!next.some(current => current.projectId === p.projectId && current.repository === p.repository)) forgetRepository(p.projectId);
       projects.splice(0, projects.length, ...next);
       for (const [id,b] of cachedBoards) if (!next.some(p => p.projectId === id && p.repository === b.project.repository)) cachedBoards.delete(id);
       writeBoards(options.boardStorage,actorId,[...cachedBoards.values()]);
@@ -765,8 +873,9 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     offered = shared.operations;
     negotiated = true;
     orderedConversations = shared.protocol.minor >= 12 && offered.includes("history.page") && offered.includes("decisions.list");
+    initialTaskTitle = shared.protocol.minor >= 17 && offered.includes("tasks.create");
     attachmentSupport = remote.attachments === true;
-    return { everything: false, operations: [...(attachmentSupport ? ["workspace.attachments"] : []), ...WIRE_OPERATIONS.filter(operation => offered.includes(operation)), ...(serviceMethods.includes("native.pick_folder") ? ["workspace.pick_folder"] : []), ...(serviceMethods.includes("directories.search") ? ["workspace.search_folders"] : []), ...(serviceMethods.includes("projects.register") ? ["workspace.add_project"] : []), ...(serviceMethods.includes("projects.rename") ? ["workspace.rename_project"] : []), ...(serviceMethods.includes("projects.activate") ? ["workspace.activate_project"] : []), ...(serviceMethods.includes("projects.remove") ? ["workspace.remove_project"] : []), ...(serviceMethods.includes("native.open_editor") ? ["workspace.open_editor"] : []), ...(serviceMethods.includes("native.open_editor.vscode") ? ["workspace.open_vscode"] : []), ...(serviceMethods.includes("native.reveal_file") ? ["workspace.reveal_file"] : []), ...(serviceMethods.includes("native.open_logs") ? ["workspace.open_logs"] : []), ...(serviceMethods.includes("native.open_pull_request") ? ["workspace.open_pull_request"] : []), ...(serviceMethods.includes("remote.status") ? [FEATURES.remoteAccess] : []), ...(machineOn ? [...MACHINE_COMMANDS.map(capabilityOf), ...(options.localCode ? [FEATURES.editFiles] : []), ...(codeLanguageOn ? [CODE_LANGUAGE] : []), "workspace.worker_messages", ...(serviceMethods.includes("native.query") ? [] : [FEATURES.workerAttachments]), ...(resultQaOn ? [FEATURES.resultQa] : []), ...(releaseQualificationOn ? [FEATURES.releaseQualification] : []), ...(options.localCode && serviceMethods.includes("releaseQualification.log") ? [FEATURES.releaseLog] : []), ...(projectReleaseAvailable() ? [FEATURES.projectRelease] : []), ...(taskWorktrees ? ["workspace.task_worktrees"] : []), "workspace.task_route"] : [])] };
+    return { everything: false, operations: [...(pasteProjectFileOn ? ["workspace.paste_project_file"] : []), ...(initialTaskTitle ? [FEATURES.initialTaskTitle] : []), ...(attachmentSupport ? ["workspace.attachments"] : []), ...WIRE_OPERATIONS.filter(operation => offered.includes(operation)), ...(serviceMethods.includes("native.pick_folder") ? ["workspace.pick_folder"] : []), ...(serviceMethods.includes("directories.search") ? ["workspace.search_folders"] : []), ...(serviceMethods.includes("projects.register") ? ["workspace.add_project"] : []), ...(serviceMethods.includes("projects.rename") ? ["workspace.rename_project"] : []), ...(serviceMethods.includes("projects.activate") ? ["workspace.activate_project"] : []), ...(serviceMethods.includes("projects.remove") ? ["workspace.remove_project"] : []), ...(serviceMethods.includes("native.open_editor") ? ["workspace.open_editor"] : []), ...(serviceMethods.includes("native.open_editor.vscode") ? ["workspace.open_vscode"] : []), ...(serviceMethods.includes("native.reveal_file") ? ["workspace.reveal_file"] : []), ...(serviceMethods.includes("native.open_logs") ? ["workspace.open_logs"] : []), ...(serviceMethods.includes("native.open_pull_request") ? ["workspace.open_pull_request"] : []), ...(serviceMethods.includes("remote.status") ? [FEATURES.remoteAccess] : []), ...(machineOn ? [...MACHINE_COMMANDS.map(capabilityOf), ...(options.localCode ? [FEATURES.editFiles] : []), ...(codeLanguageOn ? [CODE_LANGUAGE] : []), "workspace.worker_messages", ...(serviceMethods.includes("native.query") ? [] : [FEATURES.workerAttachments]), ...(resultQaOn ? [FEATURES.resultQa] : []), ...(releaseQualificationOn ? [FEATURES.releaseQualification] : []), ...(options.localCode && serviceMethods.includes("releaseQualification.log") ? [FEATURES.releaseLog] : []), ...(projectReleaseAvailable() ? [FEATURES.projectRelease] : []), ...(taskWorktrees ? ["workspace.task_worktrees"] : []), "workspace.task_route"] : [])] };
   }
 
   async function projectTasks(project: ProjectLocator, cached = false) {
@@ -929,17 +1038,19 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
    *  after the ones already held. `tail` is the forward cursor of the last page, null from a service that offers none. A
    *  slow page is waited for. `limit` is the page size `from` was read with
    *  (absent: the service's default), asked for by every page of this read. */
-  async function readHistory(projectId: string, taskId: string, from: string | null = null, limit?: number) {
+  async function readHistory(projectId: string, taskId: string, from: string | null = null, limit?: number, current?: () => boolean) {
     const rows: HistoryRow[] = [];
+    const seen = new Set<string>();
     let cursor: string | null = from, tail: string | null = null, decisionRevision: string | undefined;
     let coverage: HistoryCoverage | undefined, position: string | undefined;
     // A conversation has no page budget: a long task's history is read to its end. Only a service that stops moving
     // forward (the same cursor twice) fails the read.
     for (;;) {
-      const asked = cursor;
+      if (cursor !== null) seen.add(cursor);
       const response = serviceMethods.includes("native.query")
         ? await nativeHistory(projectId, "history.page", taskId, cursor, limit ?? 100)
         : { page: await read("HistoryPage", "history.page", request(projectId, "history.page", {target:taskId,cursor,...(limit === undefined ? {} : {limit})})), coverage: undefined };
+      if (current && !current()) throw new ConversationChanged();
       const next = response.page;
       // A forward cursor freezes the range selected by the first page. Later
       // replies may observe newer commits without reading their rows.
@@ -953,7 +1064,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       const forward = (next as { tailCursor?: unknown }).tailCursor;
       tail = typeof forward === "string" ? forward : null;
       if (cursor === null) break;
-      if (cursor === asked) throw new Error("The conversation read stopped moving forward");
+      if (seen.has(cursor)) throw new Error("The conversation read stopped moving forward");
     }
     return { rows, tail, decisionRevision, coverage, position };
   }
@@ -972,12 +1083,19 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   }
   /** A conversation read afresh: its latest part from a service that reads backwards, else all of it. */
   /** The entries the conversation on screen would show for these rows: what one screen of it is measured in. */
-  const shownEntries = (projectId: string, taskId: string, rows: HistoryRow[]) => {
+  const fillsFirstWindow = (projectId: string, taskId: string, rows: HistoryRow[], screen: number) => {
     const description = nativeSnapshots.get(projectId)?.items.find(t => t.taskId === taskId)?.description ?? "";
-    return conversationOf(rows, { description, partial: true, answers: [] }).filter(({ entry }) => entry.kind !== "fold" || !!shownFold(entry, false).text).length;
+    const entries = conversationOf(rows, { description, partial: true, noteCutReply: true, answers: [] });
+    // A dense run of owner messages can fill the viewport even when the most
+    // recent coordinator reply is just before it. Give the reply the same
+    // bounded lookback as a reply already known to cross the page boundary.
+    const reply = entries.some(({ entry }) => entry.kind === "cortex");
+    const cut = entries.some(({ entry }) => entry.id.startsWith("history:cut-reply:"));
+    return (reply || !orderedConversations && !cut)
+      && entries.filter(({ entry }) => entry.kind !== "fold" || !!shownFold(entry, false).text).length >= screen;
   };
   const firstWindow = () => Math.max(1, options.firstWindow?.() ?? firstWindowEntries());
-  async function readLatest(projectId: string, taskId: string): Promise<{ rows: HistoryRow[]; tail: string | null; earlier: string | null; limit?: number; decisionRevision?: string; coverage?: HistoryCoverage; position?: string }> {
+  async function readLatest(projectId: string, taskId: string, current: () => boolean): Promise<{ rows: HistoryRow[]; tail: string | null; earlier: string | null; limit?: number; decisionRevision?: string; coverage?: HistoryCoverage; position?: string }> {
     if (backward()) {
       try {
         const rows: HistoryRow[] = [], seen = new Set<string>(), screen = firstWindow();
@@ -989,13 +1107,14 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         let coverage: HistoryCoverage | undefined, position: string | undefined;
         for (let page = 0; page < pages; page++) {
           const next: Awaited<ReturnType<typeof readBackPage>> = await readBackPage(projectId, taskId, earlier, seen, limit);
+          if (!current()) throw new ConversationChanged();
           requireRevision(decisionRevision, next.decisionRevision);
           decisionRevision = next.decisionRevision;
           rows.unshift(...next.rows);
           if (page === 0) { tail = next.tail; coverage = next.coverage; position = next.position; }
           earlier = next.earlier;
           // About one screen is enough to open on: the rest is read as the owner scrolls up to it.
-          if (earlier === null || rows.length >= HISTORY_FIRST_ROWS || shownEntries(projectId, taskId, rows) >= screen) break;
+          if (earlier === null || rows.length >= HISTORY_FIRST_ROWS || fillsFirstWindow(projectId, taskId, rows, screen)) break;
         }
         return { rows, tail, earlier, limit, decisionRevision, coverage, position };
       }
@@ -1005,7 +1124,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         readsBack = false;
       }
     }
-    return { ...await readHistory(projectId, taskId), earlier: null };
+    return { ...await readHistory(projectId, taskId, null, undefined, current), earlier: null };
   }
   /** The service could not continue from a held position: the history was reset, or the position belongs to another session. */
   const historyMoved = (error: unknown) => error instanceof Error && /history_reset|invalid_cursor/.test(error.message);
@@ -1016,24 +1135,24 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   };
   /** One conversation brought up to date: only what was written after the rows held when the service can read forward
    *  from them, else the whole of it again (the first read, another execution, a history that was reset). */
-  async function updateHistory(projectId: string, task: WireTask) {
+  async function updateHistory(projectId: string, task: WireTask, current: () => boolean) {
     const held = historyReads.get(task.taskId);
     if (held?.tail && !held.reset && held.executionId === task.executionId && held.projectId === projectId
       && (!orderedConversations || held.cards?.revision !== undefined)) {
       try {
-        const page = await readHistory(projectId, task.taskId, held.tail, held.limit);
+        const page = await readHistory(projectId, task.taskId, held.tail, held.limit, current);
         // Merge into the held object when applying the reply, not now: an earlier read may still prepend to it.
         return {...page, earlier:null, limit:held.limit, continued:held};
       } catch (error) { if (!historyMoved(error)) throw error; }
     }
-    return { ...await readLatest(projectId, task.taskId), continued:null };
+    if (!current()) throw new ConversationChanged();
+    return { ...await readLatest(projectId, task.taskId, current), continued:null };
   }
   /** Whether a conversation is read in the background: its task is on view (`interest`). With no screen declaring what it
    *  shows (a headless store), every conversation is. Another conversation is read when it is opened, from where it was. */
   let explicitConversationViews = false;
   const conversationShown = (projectId: string, taskId: string) =>
-    explicitConversationViews && transport.followHistory && serviceMethods.includes("native.history.follow")
-      ? followInterest.has(JSON.stringify([projectId, taskId]))
+    explicitConversationViews ? followInterest.has(JSON.stringify([projectId, taskId]))
       : !interests.size || (shownTasks.get(projectId)?.get(taskId) ?? 0) > 0;
   // With a native board, conversations are read per task, beside the board and its details and never inside their consistency
   // window: a running task moves the watermark every moment, and a whole-project read that had to finish without it moving
@@ -1131,8 +1250,14 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     const held = historyReads.get(task.taskId);
     const resume = held?.projectId === projectId && held.executionId === execution && !held.reset
       && held.coverage?.generation === snapshot.generation && held.cards?.revision && held.tail ? held : undefined;
-    const request = { projectId, taskId:task.taskId, executionId:execution, generation:snapshot.generation,
-      cursor:resume?.tail ?? null, limit:resume?.limit ?? Math.min(HISTORY_PAGE_ROWS, firstWindow()) };
+    // The follow socket's cold read is one raw page, which need not cover a
+    // viewport. Bootstrap through the same bounded read as the phone, then
+    // subscribe from its forward cursor so commits in between are not lost.
+    const request = current?.request ?? (resume?.tail ? {
+      projectId, taskId:task.taskId, executionId:execution, generation:snapshot.generation,
+      cursor:resume.tail, limit:resume.limit ?? HISTORY_PAGE_ROWS,
+    } : undefined);
+    if (!request) return false;
     const watch: Follow = current ?? {request, generation:snapshot.generation, cursor:request.cursor, pending:[]};
     const fail = () => {
       if (follows.get(key) !== watch) return;
@@ -1185,25 +1310,36 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       if (followTask(project, task)) followed.add(task.taskId);
     }
     for (const [key, watch] of follows) if (watch.request.projectId === project.projectId && !followed.has(watch.request.taskId)) stopFollow(key);
-    if (historyWork.has(project.projectId)) { historyAgain.add(project.projectId); return; }
+    // A slow read for a parked conversation must not keep the next task's
+    // conversation on the skeleton. Each visible task keeps its own read slot.
+    if (explicitConversationViews) {
+      for (const task of snapshot?.items ?? []) {
+        if (conversationShown(project.projectId, task.taskId)) scheduleHistories(project, task.taskId);
+      }
+    } else scheduleHistories(project);
+  }
+  function scheduleHistories(project: ProjectLocator, taskId?: string) {
+    const key = JSON.stringify([project.projectId, taskId]);
+    if (historyWork.has(key)) { historyAgain.add(key); return; }
     const work = (async () => {
       do {
-        historyAgain.delete(project.projectId);
+        historyAgain.delete(key);
         const snapshot = nativeSnapshots.get(project.projectId);
         if (!snapshot) return;
         // A conversation never read comes first, then the most recently active ones.
         const unread = (t: WireTask) => historyReads.get(t.taskId)?.executionId === t.executionId ? 1 : 0;
         const started = Date.now();
-        const wanted = snapshot.items.filter(t => t.executionId !== null && !follows.has(JSON.stringify([project.projectId, t.taskId])) && !historyRetries.has(t.taskId) && conversationShown(project.projectId, t.taskId) && historyStale(t))
+        const wanted = snapshot.items.filter(t => (taskId === undefined || taskId === t.taskId) && t.executionId !== null && !follows.has(JSON.stringify([project.projectId, t.taskId])) && !historyRetries.has(t.taskId) && conversationShown(project.projectId, t.taskId) && historyStale(t))
           .sort((a, b) => unread(a) - unread(b) || String(b.lastConfirmedAt ?? "").localeCompare(String(a.lastConfirmedAt ?? "")));
-        clearTimeout(historyTrailing.get(project.projectId));
-        historyTrailing.delete(project.projectId);
+        clearTimeout(historyTrailing.get(key));
+        historyTrailing.delete(key);
         let trailingAt = Infinity;
         for (const task of wanted) {
           if (!observers.size) return;
           const stillCurrent = () => {
             const latest = nativeSnapshots.get(project.projectId);
-            return latest?.generation === snapshot.generation && latest.items.find(t => t.taskId === task.taskId)?.executionId === task.executionId;
+            return conversationShown(project.projectId, task.taskId) && latest?.generation === snapshot.generation &&
+              latest.items.find(t => t.taskId === task.taskId)?.executionId === task.executionId;
           };
           if (!stillCurrent()) continue;
           const due = historyDue.get(task.taskId), epoch = commandEpoch;
@@ -1222,7 +1358,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
             const rowsBefore = before?.rows, confirmed = before?.cards;
             const readCards = () => executionDecisions(project, task.executionId!);
             // Start the cold reads together. After that, pure streaming with the same revision needs no decision reread.
-            const [page, firstCards] = await Promise.allSettled([updateHistory(project.projectId, task),
+            const [page, firstCards] = await Promise.allSettled([updateHistory(project.projectId, task, stillCurrent),
               !confirmed && offered.includes("decisions.list") ? readCards() : undefined]);
             if (page.status === "rejected") throw page.reason;
             if (firstCards.status === "rejected") throw firstCards.reason;
@@ -1233,10 +1369,10 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
             requireRevision(decisionRevision, cards.revision);
             if (!stillCurrent() || !observers.size) continue;
             if (follows.has(JSON.stringify([project.projectId, task.taskId]))) continue;
-            if (epoch !== commandEpoch) { historyAgain.add(project.projectId); continue; }
+            if (epoch !== commandEpoch) { historyAgain.add(key); continue; }
             const current = historyReads.get(task.taskId);
             // A reply in flight when an earlier cursor was refused must not restore the position that was dropped.
-            if (continued && (current !== continued || continued.reset)) { historyAgain.add(project.projectId); continue; }
+            if (continued && (current !== continued || continued.reset)) { historyAgain.add(key); continue; }
             const rows = continued ? appended(continued.rows, readRows) : readRows;
             // Pending cards may have opened before the held window. Keep them in place after they're answered.
             let pinnedCards = before?.pinnedCards;
@@ -1269,7 +1405,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
             if (continued && rows === rowsBefore && cards === confirmed && !failed) continue;
           } catch (error) {
             if (!stillCurrent() || !observers.size) continue;
-            if (epoch !== commandEpoch) { historyAgain.add(project.projectId); continue; }
+            if (epoch !== commandEpoch) { historyAgain.add(key); continue; }
             // A crossed snapshot is expected occasionally. Reopen the walk, but report a persistent mismatch.
             const slow = slowRead(error), failures = (historyFailures.get(task.taskId) ?? 0) + (slow ? 0 : 1);
             const crossing = error instanceof ConversationChanged && failures < 3;
@@ -1282,22 +1418,23 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
           }
           if (!observers.size) return;
           await publishHistory(project, task.taskId);
+          if (stillCurrent()) followTask(project, task);
         }
         if (Number.isFinite(trailingAt) && observers.size) {
-          historyTrailing.set(project.projectId, setTimeout(() => {
-            historyTrailing.delete(project.projectId);
+          historyTrailing.set(key, setTimeout(() => {
+            historyTrailing.delete(key);
             queueHistories(project);
           }, Math.max(0, trailingAt - Date.now())));
         }
         // Changes that arrived during this round are read right after it, and never sooner than `HISTORY_AGAIN_MS` after it
-        // began: one read in flight per project, the events of a streaming task collapsing into the next one.
-        if (historyAgain.has(project.projectId)) await new Promise(resolve => setTimeout(resolve, Math.max(0, HISTORY_AGAIN_MS - (Date.now() - started))));
-      } while (historyAgain.has(project.projectId) && observers.size);
+        // began. Streaming events collapse into the next read of the same view.
+        if (historyAgain.has(key)) await new Promise(resolve => setTimeout(resolve, Math.max(0, HISTORY_AGAIN_MS - (Date.now() - started))));
+      } while (historyAgain.has(key) && observers.size);
     })().catch(() => {}).finally(() => {
-      historyWork.delete(project.projectId);
-      if (historyAgain.has(project.projectId)) queueHistories(project);
+      historyWork.delete(key);
+      if (historyAgain.delete(key)) queueHistories(project);
     });
-    historyWork.set(project.projectId, work);
+    historyWork.set(key, work);
   }
   // History and detail updates can take their task rows from a newer native snapshot while its saved board is pending.
   function publishEnrichment(update: ProjectionUpdate) {
@@ -1646,6 +1783,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   /** Read membership after the native board. An earlier product read can omit newly committed members. */
   async function boardFacts(project: ProjectLocator): Promise<ProjectFacts> {
     const snapshot = nativeSnapshots.get(project.projectId);
+    const readOrder = ++factsBegun;
     const product = await machine<Product>("product.board", project.projectId);
     rememberSprints(project.projectId, product);
     // A member the service already deleted (a sprint deletion that stopped part-way) is never on the board again.
@@ -1675,9 +1813,9 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     return {...previous,projectId:project.projectId,openBranch:previous?.openBranch ?? "",defaultBranch:previous?.defaultBranch ?? "",
       repo:previous?.repo ?? null,workers:previous?.workers ?? [],reviews:previous?.reviews ?? [],
       overlays,sprints:shown.sprints.map(withPlanning),
-      // Workers, results and Git are the last facts read's, carried over: so is its place in the read order. A full facts read
-      // that began before this board read still replaces it.
-      readOrder:previous?.readOrder ?? 0};
+      // Detail-only fields are retained above. The board's own fields (including route and acceptance) are a new
+      // read: a full facts call that captured the previous state must not roll them back when it eventually returns.
+      readOrder};
   }
   function queueEnrichment(project: ProjectLocator, changed?: ReadonlySet<string>) {
     const base = nativeSnapshots.get(project.projectId), confirmed = boardTasks.get(project.projectId);
@@ -1794,7 +1932,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     settling.set(id, gate);
     void factsOf(project, false, false, true).then(facts => {
       if (!observers.size || epoch !== commandEpoch) return;
-      sent.set(id, facts); for (const notify of observers) notify({ kind: "facts", facts });
+      if (rememberFacts(facts)) for (const notify of observers) notify({ kind: "facts", facts });
     }).catch(() => {}).finally(() => {
       settling.delete(id);
       if (gate.again) settleFacts(project);
@@ -1822,7 +1960,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       const epoch = commandEpoch;
       void factsRead(project, false, showsGit(id) && (moved || repoStale(id))).then(facts => {
         if (!observers.size || epoch !== commandEpoch) { gate.mark = undefined; return; }
-        sent.set(id, facts); for (const notify of observers) notify({ kind: "facts", facts });
+        if (rememberFacts(facts)) for (const notify of observers) notify({ kind: "facts", facts });
       }).catch(() => {}).finally(() => {
         gate.running = false; gate.ended = Date.now();
         if (!observers.size) return;
@@ -1974,7 +2112,8 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     if (command.type === "create_task") {
       if (command.projectReleaseQualification && (command.releaseQualification || !projectReleaseAvailable())) return null;
       if (command.releaseQualification && !releaseQualificationOn) return null;
-      return { operation: "tasks.create", message: { ...base, projectId: command.projectId, target: command.projectId, operation: "tasks.create", expectedVersion: "0", ownerEpoch: null, payload: { description: command.description, ...(command.projectReleaseQualification ? {projectReleaseQualification:command.projectReleaseQualification} : {}), ...(command.releaseQualification ? {releaseQualification:command.releaseQualification} : {}), ...(command.attachments?.length ? {attachments:wireAttachments(command.attachments)} : {}), ...(command.settings?.model ? { settings: command.settings } : {}), checkout: { kind: command.checkout.kind } } } };
+      if (command.draftTitle !== undefined && !initialTaskTitle) return null;
+      return { operation: "tasks.create", message: { ...base, projectId: command.projectId, target: command.projectId, operation: "tasks.create", expectedVersion: "0", ownerEpoch: null, payload: { description: command.description, ...(command.draftTitle !== undefined ? { draftTitle: command.draftTitle } : {}), ...(command.projectReleaseQualification ? {projectReleaseQualification:command.projectReleaseQualification} : {}), ...(command.releaseQualification ? {releaseQualification:command.releaseQualification} : {}), ...(command.attachments?.length ? {attachments:wireAttachments(command.attachments)} : {}), ...(command.settings?.model ? { settings: command.settings } : {}), checkout: { kind: command.checkout.kind } } } };
     }
     if (command.type === "start_task") {
       const task = tasks.get(command.taskId);
@@ -2087,6 +2226,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         if (!command.confirmed) return {requestId,ok:false,outcome:"invalid_request",message:"Confirm removing the project first."};
         await transport.request("projects.remove", {projectId:command.projectId,confirmed:true});
         projects.splice(0,projects.length,...projects.filter(p => p.projectId !== command.projectId));
+        forgetRepository(command.projectId);
         slices.delete(command.projectId);
         return ok();
       }
@@ -2321,7 +2461,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
           const shown = result, projectId = task(command.taskId), project = projects.find(p => p.projectId === projectId);
           if (project) {
             const facts = await factsOf(project, false, false, true);
-            sent.set(projectId, facts); for (const notify of observers) notify({ kind: "facts", facts });
+            if (rememberFacts(facts)) for (const notify of observers) notify({ kind: "facts", facts });
             result = displayedResult(command.taskId);
             const settled = !!shown && !!result && !shown.sourceVersion && shown.version === result.version;
             if (settled && result?.digest) digest = result.digest;
@@ -2347,7 +2487,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
           if (!saved?.acceptance || saved.acceptance.automatic === true ||
               (saved.status !== "ready_to_merge" && saved.status !== "done") ||
               saved.result?.sourceVersion !== result.sourceVersion || saved.result.version !== result.version ||
-              saved.result.digest !== digest || saved.acceptance.digest !== digest || saved.acceptance.version !== result.version) throw error;
+              saved.result.digest !== digest || saved.acceptance.digest !== digest || saved.acceptance.version !== result.sourceVersion) throw error;
         }
         return ok();
       }
@@ -2363,7 +2503,15 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       case "git_fetch": await machine("git", command.projectId, { requestId, action: "fetch" }); return ok();
       // One native owner operation, bound to the command identity; never replay an uncertain Git effect.
       case "git_init": await machine("git", command.projectId, { requestId, action: "git_init", confirmed: command.confirmed }); return ok();
-      case "git_pull": return git(command.checkoutId, { action: "pull", ...(command.mode ? { mode: command.mode } : {}) });
+      case "git_pull": {
+        const reply = await machine<{ state?: string }>("git", projectOfCheckout(command.checkoutId), {
+          action: "pull", requestId, checkoutId: command.checkoutId,
+          ...(command.mode ? { mode: command.mode } : {}),
+          ...(command.confirmed ? { confirmed: true, resolveConflicts: command.resolveConflicts === true } : {}),
+        });
+        return reply?.state ? { ...ok(), outcome: "pull_handoff" } : ok();
+      }
+      case "git_pull_resolve": return git(command.checkoutId, { action: "pull_resolve", confirmed: command.confirmed, conflictId: command.conflictId });
       case "git_pull_continue": return git(command.checkoutId, { action: "pull_continue" });
       case "git_pull_abort": return git(command.checkoutId, { action: "pull_abort", confirmed: command.confirmed });
       case "git_push": return git(command.checkoutId, { action: "push", remote: command.remote, branch: command.branch, confirmed: command.confirmed, ...(command.summary !== undefined ? { summary: command.summary } : {}) });
@@ -2444,8 +2592,8 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         if (sprint.planningTaskId && tasks.get(sprint.planningTaskId)?.executionId) {
           await control(sprint.planningTaskId, {action:"task_settings",settings});
         }
-        // A model the owner picks here is the sprint model: every task created from the plan uses it.
-        await sprintPatch(id, command.sprintId, command.settings.model ? {settings, taskRoute: "sprint"} : {settings});
+        // Changing the planning route must not implicitly pin every created task.
+        await sprintPatch(id, command.sprintId, {settings});
         return ok();
       }
       case "rename_sprint": await sprintPatch(await projectOfSprint(command.sprintId), command.sprintId, { title: command.title }); return ok();
@@ -2669,6 +2817,9 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   return {
     mode: "real",
     get readsFacts() { return machineOn; },
+    retryRepository(projectId) {
+      if (machineOn && projects.some(p => p.projectId === projectId)) void repositoryFacts(projectId, true, true);
+    },
     ...(options.registry ? { sidebar: {
       availability: sidebarAvailability,
       async read(projectId) {
@@ -2698,6 +2849,10 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       if (operation === "project.facts") {
         presentationRead++;
         const facts = machineOn ? projectReads(projects.filter(wanted), "facts", async p => {
+          const { fresh, git } = parameters as QueryParameters["project.facts"];
+          // A Git tab's first snapshot does not need a successfully loaded task board.
+          const startGit = wantsGit(p.projectId) && !repoReads.has(p.projectId);
+          if (startGit) void repositoryFacts(p.projectId);
           // An independent facts request must not expose sprint membership while
           // the first coherent board is still waiting for its task read.
           if (serviceMethods.includes("native.board")) {
@@ -2707,11 +2862,10 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
           } else await presentations.get(p.projectId)?.catch(() => {});
           const prepared = presentationFacts.get(p.projectId);
           presentationFacts.delete(p.projectId);
-          const { fresh, git } = parameters as QueryParameters["project.facts"];
-          return prepared && !fresh ? Promise.resolve(prepared) : factsRead(p, fresh, git !== false);
-        }, facts => ({kind:"facts",facts})) : Promise.resolve([]);
+          return prepared && !fresh ? Promise.resolve(prepared) : factsRead(p, fresh, git !== false && !startGit);
+        }, facts => { rememberFacts(facts); return {kind:"facts",facts}; }) : Promise.resolve([]);
         if (!projectId) readScope = new Set();
-        return facts.then(all => { for (const f of all) sent.set(f.projectId, f); return all; }).finally(() => { presentationRead++; }) as Promise<QueryResults[O]>;
+        return facts.then(all => { for (const f of all) rememberFacts(f); return all; }).finally(() => { presentationRead++; }) as Promise<QueryResults[O]>;
       }
       const epoch = commandEpoch;
       return projectReads(projects.filter(wanted), "snapshot", p => {
@@ -2738,7 +2892,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       }, update => {
         if (update.scope === "project") {
           const facts = presentationFacts.get(update.slice.project.id);
-          if (facts) { sent.set(facts.projectId, facts); for (const notify of observers) notify({kind:"facts",facts}); }
+          if (facts && rememberFacts(facts)) for (const notify of observers) notify({kind:"facts",facts});
         }
         return update;
       }) as Promise<QueryResults[O]>;
@@ -2835,6 +2989,19 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     async readCommandOutput({ projectId, ...params }) {
       return machine<CommandOutput>("command.output", projectId, params);
     },
+    async readTaskDescription(projectId, taskId, expectedVersion) {
+      // This is a separate, on-demand read. Never install its body into the board or delta cache.
+      if (!serviceMethods.includes("native.query")) throw new Error("Full descriptions are unavailable.");
+      const reply = await nativeRead(projectId, "tasks.description", { id: taskId });
+      if (reply.data.type !== "task_description") throw new Error("Native read type mismatch");
+      const detail = reply.data.value as { taskId?: string; version?: string; description?: unknown } | null;
+      if (detail?.taskId !== taskId || !nativeVersion(detail.version) || detail.version === "0"
+        || (expectedVersion !== undefined && detail.version !== expectedVersion)
+        || typeof detail.description !== "string" || !detail.description.trim()) {
+        throw new Error("The complete saved description could not be confirmed.");
+      }
+      return validate("Text", detail.description);
+    },
     async readTaskAttachments(taskId) {
       // A page restored at launch is painted from the cached board before the service has
       // confirmed its task. Its files are read once that project's first read says where it is.
@@ -2855,6 +3022,43 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       if (!Array.isArray(refs) || refs.length !== files.length) throw new Refusal("attachments_unavailable", "Attachments could not be saved. Choose the files again.");
       return wireAttachments(refs) as AttachmentRef[];
     },
+    async savePastedProjectFile(projectId, checkoutId, taskId, text) {
+      if (!pasteProjectFileOn) throw new Refusal("unsupported", "Saving pasted text to a checkout needs the local Workspace app.");
+      const chunkBytes = 1024 * 1024;
+      const maxBytes = 64 * chunkBytes;
+      const tooLarge = () => new Refusal("paste_too_large", "Pasted text can be at most 64 MiB.");
+      if (text.length > maxBytes) throw tooLarge();
+      const source = new Blob([text]);
+      if (source.size > maxBytes) throw tooLarge();
+      if (!source.size) throw new Refusal("invalid_request", "There is no pasted text to save.");
+      const scope = { uploadId: crypto.randomUUID(), checkoutId, ...(taskId ? {taskId} : {}) };
+      const chunks: {sha256: string; size: number}[] = [];
+      try {
+        for (let offset = 0; offset < source.size; offset += chunkBytes) {
+          const bytes = new Uint8Array(await source.slice(offset, offset + chunkBytes).arrayBuffer());
+          let binary = "";
+          for (let start = 0; start < bytes.length; start += 8192) {
+            binary += String.fromCharCode(...bytes.subarray(start, start + 8192));
+          }
+          const chunk = await machine<{sha256: string; size: number}>("project.paste_file", projectId,
+            {...scope, action:"stage", chunk:btoa(binary)});
+          if (!/^[a-f0-9]{64}$/.test(chunk?.sha256) || chunk.size !== bytes.length) {
+            throw new Refusal("paste_upload_failed", "The service could not confirm the pasted text. Try again.");
+          }
+          chunks.push(chunk);
+        }
+        const result = await machine<{path: string; size: number; sha256: string}>("project.paste_file", projectId,
+          {...scope, action:"save", confirmed:true, chunks});
+        if (!/^[a-f0-9]{64}$/.test(result?.sha256) || result.size !== source.size ||
+            result.path !== `cortex-pasted-text/${result.sha256}.txt`) {
+          throw new Refusal("paste_save_unconfirmed", "The pasted-text file could not be confirmed.");
+        }
+        void repositoryFacts(projectId, true, true);
+        return result;
+      } finally {
+        await machine("project.paste_file", projectId, {...scope, action:"cancel"}).catch(() => undefined);
+      }
+    },
     // Bounded by the machine: one saved body by its digest, checked against the reference.
     async readAttachment(file) {
       const read = await machine<{data?: unknown; size?: unknown}>("product.attachment", undefined, {action:"read", sha256:file.sha256});
@@ -2872,14 +3076,19 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     retryHistory,
     loadEarlierHistory,
     readsConversation: true,
+    declareConversationViews: () => { explicitConversationViews = true; },
     scopesFacts: () => negotiated ? machineOn : null,
     retryFirstView: retryHistory,
     interest(projectId, kind, taskId, conversation) {
       if (conversation !== undefined) explicitConversationViews = true;
       const viewKey = JSON.stringify([projectId, taskId]);
       if (conversation && taskId) followInterest.set(viewKey, (followInterest.get(viewKey) ?? 0) + 1);
+      const wasOpen = watched(projectId);
       const key = `${projectId}|${kind}`;
       interests.set(key, (interests.get(key) ?? 0) + 1);
+      planBackgroundFetch();
+      if (kind === "git") planRepositoryRetry(projectId);
+      if (!wasOpen) void fetchOpenProject(projectId);
       if (taskId) { const shown = shownTasks.get(projectId) ?? new Map<string, number>(); shownTasks.set(projectId, shown.set(taskId, (shown.get(taskId) ?? 0) + 1)); }
       if (kind === "git") for (const plan of gitShown) plan();
       // A conversation comes on view: it is read now, or continued from the rows already held.
@@ -2891,6 +3100,8 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         released = true;
         const left = (interests.get(key) ?? 1) - 1;
         if (left > 0) interests.set(key, left); else interests.delete(key);
+        planBackgroundFetch();
+        if (kind === "git") planRepositoryRetry(projectId);
         const shown = taskId ? shownTasks.get(projectId) : undefined;
         if (shown && taskId) {
           const n = (shown.get(taskId) ?? 1) - 1;
@@ -3037,6 +3248,9 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     } satisfies LocalCodePort : {}),
     subscribe(listener: (update: PortUpdate) => void) {
       observers.add(listener);
+      for (const [projectId, entry] of repoReads) {
+        if (projects.some(p => p.projectId === projectId)) listener({ kind: "repository", projectId, read: entry.read });
+      }
       if (machineName) listener({ kind: "machine", facts: { machineId: LOCAL_MACHINE_ID, patch: { name: machineName } } });
       for (const cached of cachedBoards.values()) {
         const p = cached.project;
@@ -3046,9 +3260,11 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
           workers:[],reviews:[],overlays:cached.product.tasks,sprints:cached.product.sprints};
         listener({kind:"preview",slice,facts});
       }
-      // No project is polled. A project on screen is read when its screen opens (`interest`), on its events and on return to
-      // the window; its Git, while a Git screen is on view and the window focused, also every GIT_VISIBLE_REFRESH_MS.
-      let active = true, focused = true, gitTimer: ReturnType<typeof setTimeout> | undefined;
+      // Background fetch is independent of task/facts polling and of the faster local
+      // snapshot timer used only on visible Git screens. Closed projects are skipped.
+      planBackgroundFetch();
+      fetchOpenProjects();
+      let active = true, gitTimer: ReturnType<typeof setTimeout> | undefined;
       // The machine has its own timer, lined up with the service's limits snapshots (machineReadDelay), never behind a slow repository.
       let machineTimer: ReturnType<typeof setTimeout> | undefined, machineDue = Date.now() + MACHINE_POLL_MS, catchUp = true, overviewRead = Date.now();
       // A slow repository must not stack reads behind itself: the next read starts when this one ended.
@@ -3059,17 +3275,16 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       const readShown = (project: ProjectLocator, git: boolean) => once(project.projectId, () => {
         const generation = presentationRead;
         return factsOf(project, git, git).then(facts => {
-          if (!active || generation !== presentationRead || sameFacts(sent.get(project.projectId), facts)) return;
-          sent.set(project.projectId, facts);
+          if (!active || generation !== presentationRead || sameFacts(sent.get(project.projectId), facts) || !rememberFacts(facts)) return;
           listener({ kind: "facts", facts });
         });
       });
       const planGit = () => {
         clearTimeout(gitTimer); gitTimer = undefined;
-        if (!active || hidden() || !focused || !projects.some(p => wantsGit(p.projectId))) return;
+        if (!active || !gitVisible() || !projects.some(p => wantsGit(p.projectId))) return;
         gitTimer = setTimeout(() => {
           gitTimer = undefined;
-          if (!active || hidden() || !focused || !machineOn) return;
+          if (!active || !gitVisible() || !machineOn) return;
           void Promise.all(projects.filter(p => wantsGit(p.projectId)).map(p => readShown(p, true))).then(planGit);
         }, GIT_VISIBLE_REFRESH_MS);
       };
@@ -3093,10 +3308,16 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       };
       // Coming back from another window is exactly when Git may have moved, and when the limits shown may be old. Only the
       // projects on screen are read, and only what is older than FOCUS_STALE_MS.
+      const planGitBackground = () => {
+        planBackgroundFetch();
+        for (const id of repoRetries.keys()) planRepositoryRetry(id);
+      };
       const back = (event?: Event) => {
-        if (event?.type === "focus") focused = true;
+        if (event?.type === "focus") windowFocused = true;
+        planGitBackground();
         if (hidden()) { planGit(); planMachine(); return; }
-        if (machineOn) for (const project of projects.filter(p => watched(p.projectId))) {
+        fetchOpenProjects();
+        if (machineOn && gitVisible()) for (const project of projects.filter(p => watched(p.projectId))) {
           const id = project.projectId, old = (at: number | undefined) => at === undefined || Date.now() - at >= FOCUS_STALE_MS;
           const git = showsGit(id) && old(repoReads.get(id)?.at);
           if (git || old(factsReadAt.get(id))) void readShown(project, git);
@@ -3105,7 +3326,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         if (machineDue <= Date.now()) { catchUp = true; machineRound(); } else planMachine();
       };
       // A window in the background is not looked at: its Git screen's periodic refresh waits for focus.
-      const away = () => { focused = false; planGit(); };
+      const away = () => { windowFocused = false; planGitBackground(); planGit(); };
       const page = typeof document !== "undefined" ? document : undefined, screen = typeof window !== "undefined" ? window : undefined;
       page?.addEventListener("visibilitychange", back);
       screen?.addEventListener("focus", back);
@@ -3142,7 +3363,14 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
           if (typeof event.movingHistory === "boolean") {
             relocationEvents.set(event.projectId, ++relocationEventRevision);
             publishProjectMigration(event.projectId, event.movingHistory);
-          } else void projectChanged(event.projectId, listener);
+          } else {
+            void projectChanged(event.projectId, listener);
+            const cached = repoReads.get(event.projectId);
+            if (cached?.value?.checkouts.some(c => c.pullResolution) && watched(event.projectId)) {
+              repoReads.set(event.projectId, { ...cached, at: -Infinity, running: false });
+              void repositoryFacts(event.projectId, true, true);
+            }
+          }
           return;
         }
         if (event.type === "code_lsp" || event.type === "code_lsp_resync") return;
@@ -3160,14 +3388,18 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         observers.delete(listener);
         if (!observers.size) {
           for (const retry of [...projectRetries.values(), ...historyRetries.values(), ...historyTrailing.values()]) clearTimeout(retry);
+          for (const retry of repoRetries.values()) clearTimeout(retry.timer);
+          repoRetries.clear();
           projectRetries.clear();
           historyRetries.clear();
           historyTrailing.clear();
+          historyAgain.clear();
           historyStreamStarted.clear();
           resetFollows();
           nativeWork.clear();
           decisionsFollowingHistory.clear();
         }
+        planBackgroundFetch();
         clearTimeout(gitTimer); gitShown.delete(planGit);
         clearTimeout(machineTimer); machineReads.delete(machineRead);
         page?.removeEventListener("visibilitychange", back);

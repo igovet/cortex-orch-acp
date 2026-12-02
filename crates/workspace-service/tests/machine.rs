@@ -157,6 +157,40 @@ impl Drop for Fixture {
     }
 }
 #[tokio::test]
+async fn project_paste_requires_confirmation_and_a_matching_upload_scope() {
+    let f = Fixture::new().await;
+    let checkout = format!("{}:main", f.id);
+    let upload = "84db9e4f-181f-4d4a-9fa5-6d10f4249aa1";
+    let chunk = f.ok("project.paste_file", json!({
+        "action":"stage","uploadId":upload,"checkoutId":checkout,"chunk":"aGVsbG8K"
+    })).await;
+    let save = |checkout_id: &str, task: Option<&str>, confirm: bool| {
+        let mut p = json!({
+            "action":"save","uploadId":upload,"checkoutId":checkout_id,
+            "confirmed":confirm,"chunks":[chunk.clone()]
+        });
+        if let Some(task) = task {
+            p["taskId"] = json!(task);
+        }
+        p
+    };
+    let refused = f.call("project.paste_file", save(&checkout, None, false)).await;
+    assert_eq!(refused["code"], "confirmation_required", "{refused}");
+    let refused = f.call("project.paste_file", save("another:main", None, true)).await;
+    assert_eq!(refused["code"], "worktree_binding_invalid", "{refused}");
+    let _store = f.store();
+    let refused = f.call("project.paste_file", save(&checkout, Some("unknown"), true)).await;
+    assert_eq!(refused["code"], "unknown_task", "{refused}");
+    assert!(!f.repo.join("cortex-pasted-text").exists());
+    let result = f.ok("project.paste_file", save(&checkout, None, true)).await;
+    assert_eq!(fs::read(f.repo.join(result["path"].as_str().unwrap())).unwrap(), b"hello\n");
+    f.ok("project.paste_file", json!({
+        "action":"cancel","uploadId":upload,"checkoutId":checkout
+    })).await;
+    f.service.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn code_lsp_without_a_bundle_leaves_code_readable() {
     let fixture = Fixture::plain().await;
     fixture.write("lib.rs", b"fn on_disk() {}");

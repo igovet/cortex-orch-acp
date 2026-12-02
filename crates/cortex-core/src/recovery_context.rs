@@ -37,10 +37,12 @@ const EVENT_PAYLOAD_CHARS: usize = 1_500;
 const TEXT_CHARS: usize = 1_500;
 /// Texts at least this long that repeat an earlier retained text are carried once.
 const REPEAT_CHARS: usize = 200;
+/// The original goal is carried whole up to this many characters (the former message limit), as a preview beyond it.
+const GOAL_CHARS: usize = 32_000;
 /// Budget for the ids of constraints omitted from the capsule.
 const CONSTRAINT_INDEX_BUDGET: usize = 4_000;
 const CONSTRAINT_READ: &str =
-    "read_source with <event_id>:constraint returns the full owner/coordinator constraint; an owner_steering row (id steering:<n>) is the owner's message, also in retained_user_messages; omitted_event_ids lists omitted ids newest first";
+    "For a constraint in this task, call read_source with its exact ID followed by :constraint (numeric event ID, or steering:<n> for owner_steering). omitted_event_ids lists omitted IDs newest first.";
 /// Per-call chatter and routing noise that carries no recovery decision: per-command,
 /// per-permission, per-page and per-external-call records, session configuration and
 /// route selection (`current_nodes` and `attempts` carry the outcome). In-flight
@@ -667,7 +669,13 @@ pub fn snapshot_for(
     let rule_files = json!({"paths":crate::lifecycle::steering::rule_file_protections(db, task)?,
         "note":RULE_FILE_NOTE});
     let owner_answers = owner_answers_so_far(db, task)?;
-    let mut context = json!({"task":task,"owner_epoch":owner,"state":state,"revision":revision,"original_goal":goal,
+    // The goal is exact up to GOAL_CHARS; a longer one (a task may be as long as the wire allows) is a preview with its size and
+    // digest, and its whole text is the task's first source.
+    let mut original_goal = clipped_text(&goal, GOAL_CHARS);
+    if original_goal.is_object() {
+        original_goal["how_to_read"] = json!("the complete original request is an owner source: list_sources, then read_source");
+    }
+    let mut context = json!({"task":task,"owner_epoch":owner,"state":state,"revision":revision,"original_goal":original_goal,
         "owner_decisions_so_far":owner_answers,
         "retained_user_messages":messages,"retained_decisions":decisions,"constraints":constraints,"questions":questions,
         "owner_write_denials":denials,"rule_file_protection":rule_files,"environment":environment(db, task)?,"verification_failure":verification_failure(db, task)?,"investigation_only":investigation_only_note(db, task)?,"obstacles":crate::lifecycle::obstacles::capsule(db, task)?,

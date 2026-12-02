@@ -674,7 +674,7 @@ impl IncomingHost {
         if message_id.is_empty()
             || message_id.len() > 512
             || text.trim().is_empty()
-            || text.chars().count() > 32_000
+            || text.chars().count() > workspace_protocol::TEXT_CHARACTERS
         {
             return Err(io::Error::other("invalid_message"));
         }

@@ -16,6 +16,56 @@ Targets, not measurements or guarantees. Record hardware, OS, GPU, build, datase
 
 Baseline both 500 tasks and 10,000 events; avoid full-screen rerender on streaming updates. Missing or unreliable instrumentation must be reported, not called a pass. Feasibility and budget failures block a performance claim.
 
+## Desktop tab retention diagnostic (2026-12-02)
+
+On Linux 7.0.0-44 with an Intel Core i5-14600K, headless Chrome 158.0.8127.88
+ran the no-paid seeded web loop at 1360×820 with GPU acceleration disabled.
+The driver opened 20 tabs, visited Home, Inbox, Board and Archive, cycled through
+three 1,200-row conversations, and scrolled repeatedly toward earlier history.
+It then revisited three open conversations and closed 19 tabs. This deliberately
+reuses heavily paged histories; it is not a test of 20 independent executions.
+
+| At 20 tabs | Before | After |
+| --- | ---: | ---: |
+| Mounted tab views | 20 | 3 |
+| JS heap after forced garbage collection | 693.4 MB | 145.1 MB |
+| DOM nodes (Chrome DevTools counter) | 356,075 | 90,287 |
+| Elements attached to the document | 219,226 | 33,233 |
+| Rendered transcript rows across panes | 23,976 | 3,597 |
+| JS event listeners (Chrome DevTools counter) | 1,072 | 396 |
+| Active timeouts / intervals | 2 / 5 | 2 / 5 |
+| Open event streams / web sockets | 1 / 1 | 1 / 1 |
+| In-flight bridge RPCs (checkpoint / peak) | 0 / 7 | 0 / 7 |
+| History RPCs (cumulative) | 174 | 174 |
+| Main-thread long tasks (count / total / longest) | 128 / 11,028 ms / 159 ms | 125 / 9,799 ms / 132 ms |
+| Sidebar section click to route shown (p95) | 483 ms | 427 ms |
+| Task click to confirmed transcript shown (p95) | 605 ms | 544 ms |
+
+Chrome DevTools supplied the heap, node, listener and socket counters. In-page
+instrumentation counted timer handles, bridge requests and long tasks (50 ms or
+more). Click timings include CDP dispatch and readiness polling, not native
+input-to-paint. The one socket is Vite hot reload; the event stream is the web
+bridge. The web loop does not exercise native history-follow or its queue.
+Across both runs, all targeted clicks opened their destinations. The installed
+app's complete loss of click response was not reproduced.
+
+Each parked tab used to retain its entire rendered screen and the last
+workspace state and index it read. The growing DOM and heap, with stable active
+timers and connection counts, identify retained views rather than accumulating
+pollers or a growing bridge backlog in this fixture. The three most recently
+used views now stay mounted. Older eligible views release their rendered
+content and reopen on demand; [tabs with unsent work or terminal state stay
+mounted](SCREENS.md#tabs-desktop). This bounds screen duplication, not the
+number of open tabs or the size of one conversation.
+
+Reopening released views still costs work. After closing to one tab, both runs
+had about 11,300 attached elements; immediate post-close JS heap was 63.2 MB
+before and 92.6 MB after, and the longest task through teardown was 159 ms
+before and 173 ms after. Those single checkpoints do not establish idle memory
+or a latency guarantee. The [web-loop launcher](../project/verification.md#fast-workspace-web-loop)
+and the focused `packages/workspace-ui/test/tabs-flow.test.tsx` tests reproduce
+the navigation and retention checks.
+
 ## Proposed budgets pending acceptance
 
 The rows below are proposals from backlog items. They are not measurements and are not accepted targets until the owner accepts them and a recorded measurement exists.
@@ -114,7 +164,7 @@ With nothing changing, CPU is effectively zero; with work running, cost follows 
 | Machine facts | about every 5 minutes, lined up with the engine limits snapshot, while the window is visible | the startup configuration read publishes the channel’s saved machine name before waiting for project settings. The same subscription updates the title bar after a confirmed rename. The sidebar also shows engine limits; the machine overview is read when a screen that shows it opens (again only when older than 60 s), joins this poll only while such a screen is on view, and is never read at startup |
 | Engine limits refresh in the service | one background pass when a settings read asks for it, at most one pass per 15 s, each connection at most once per 5 minutes | no thread runs between reads: with no window reading settings, no engine CLI starts |
 | Sprint loop in the service | once per project at start or activation; on an owner or loop change of a sprint or task record; on a runtime task event while the project has a sprint in motion (a queue running, planning, or a result waiting for an automatic settle); every 30 s for such a project as a safety tick | at most one pass per project per 2 s however often it is woken; a project with no sprint in motion costs nothing between changes; automatic acceptance rides the same passes |
-| Conversation history | only for the task on view (its page or board preview); newest-first open on about one screen (the entries a window of its height holds, in pages of one screen's rows, at most 100, until that or about 150 rows are held; every later read of the same conversation asks for that same page size, which its cursors are bound to), then append from the forward cursor on task stream events; prefetch earlier only while the visible feed is near its held-history boundary | at most one read in flight per project, the next right after it when more events arrived, never sooner than 120 ms after the previous began; a forward read seeks its position through the display tables' (session, seq) indexes, so it costs the same on a long conversation as on a short one (in-memory synthetic session, debug build: about 5,100 SQLite VM steps, 1.5–2 ms, to read 10 new rows after 200 or after 10,000 rows); a service without forward cursors gets the former whole reread; incomplete reads never cached |
+| Conversation history | only for the task on view (its page or board preview); newest-first, in pages sized for the window and capped at 100 rows. With ordered history the first reveal looks for a complete coordinator reply and about one screen of entries, up to a budget of about 150 rows. Later reads use the same cursor-bound page size. Forward reads follow task stream events. Earlier pages are prefetched near the visible boundary | at most one forward or first-window read in flight per visible task. The next streaming read starts at least 120 ms after the previous began. A parked task's in-flight page does not hold the next task's request in the client. A forward read seeks through the display tables' (session, seq) indexes (in-memory synthetic session, debug build: about 5,100 SQLite VM steps, 1.5–2 ms, to read 10 new rows after 200 or after 10,000 rows). A service without forward cursors reads the whole conversation. Incomplete reads are never cached |
 | A view's first reveal (`first-view.ts`) | once per machine, project, task and execution in a window | the conversation waits for its latest transcript window, its execution's questions and the first facts read naming the task, then shows all of them at once; nothing else (Git settlement, older history, report bodies, other tasks) is waited for; the questions of the task on view are read on their own first, and the board's read of every task's questions waits for that read, for at most 5 s (`FIRST_VIEW_MS`); a slow first read is waited for with the skeleton however long it takes, and only a genuine failure or going offline shows what was confirmed with a notice naming the rest; a view already shown is never gated again |
 | Worker and coordinator activity | first screen from the rows the worker's facts already carry | about one screen of the newest rows is drawn; held rows are drawn as the reader nears the top, and the next older page is read (`workers` with its cursor) only once all held rows are drawn; the service's first page is fixed (up to 200 events per worker), so this bounds what is drawn, not what that first read sends; rows read stay with the Work details pane while another worker is picked |
 | Working indicators | animated only while something is pending | a pressed control's bar sweeps by `transform` after 150 ms; a loader icon turns in 12 steps (0.9 s a turn while waiting for a reply or a page, 2.4 s for a long-running working status); all are removed when the work settles and paused in a parked tab or a hidden window; reduced motion pulses opacity every 2 s instead |

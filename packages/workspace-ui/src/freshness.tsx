@@ -14,6 +14,12 @@ export function createUnsent(check: () => boolean) {
   onCleanup(add(check));
 }
 
+/** Component state that must survive switching tabs, but does not require confirmation on explicit close. */
+export const TabRetention = createContext<(check: () => boolean) => () => void>(() => () => undefined);
+export function createTabRetention(check: () => boolean) {
+  onCleanup(useContext(TabRetention)(check));
+}
+
 const bodyMarks = new Map<string, number>();
 let nextMark = 0;
 /** A mark on `document.body` for the stylesheet, held only by the screen on view: a parked tab neither sets one nor clears another tab's. */

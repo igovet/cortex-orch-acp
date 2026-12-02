@@ -910,8 +910,8 @@ impl RouteResolver {
                 && !c.route_id().is_empty()
                 && !(c.connection_id() == connection && c.model() == model)
         }) {
-            let usage = self.usage(c)?;
-            if usage.is_none_or(|v| v < 100.0) {
+            let (usage, exhausted) = self.usage_state(c)?;
+            if !exhausted {
                 options.push((c.connection_id() == connection, usage.unwrap_or(0.0), c));
             }
         }
@@ -1363,7 +1363,7 @@ impl crate::native_runtime::NativeRoutes for ConfiguredRoutes {
             .iter()
             .find(|c| c.connection_id() == route.connection && c.model() == route.model)
             .ok_or(CoreError::Refused("native_task_route_unavailable"))?;
-        if current.usage(candidate)?.is_some_and(|used| used >= 100.0) {
+        if current.usage_state(candidate)?.1 {
             return refuse("engine_quota_exhausted");
         }
         Ok(())

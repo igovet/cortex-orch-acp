@@ -116,11 +116,11 @@ to be read in one details read that no stream event could overtake. Under a
 running task, or after a service restart left recovered runs working, that read
 was overtaken every time, and the conversation never appeared. The page showed
 the task description and the Working line only. Now each task's read is
-published as soon as it finishes: never-read conversations first, then the most
-recently active. Only a conversation whose task is on view (its page, or its
-board preview) is read in the background; another is read when it is opened. A
-window with no screen declaring what it shows (a headless store) reads every
-conversation.
+published as soon as it finishes. A conversation that comes on view can start
+its read while a parked conversation waits for a page. An in-flight page may
+finish after the owner leaves, but the client stops its page walk when it sees
+that the conversation is no longer on view. A headless store reads every
+conversation, starting with those it has never read.
 
 Streamed message chunks are display rows that the runtime does not commit one by
 one. Each chunk's row waits in memory as a deferred write
@@ -166,11 +166,11 @@ backwards with `history.earlier` (see the
 [protocol](protocol.md#native-desktop-read-api)) until it holds about one screen
 of the conversation: the entries the feed would show for the rows read, against
 the number a screen of the window's height holds (an estimate of 40 px per entry,
-between 12 and 60 entries). It stops there, once 150 rows are held, after four
-pages, or at the first row. The newest page's `tailCursor` continues it forward
-exactly as after a complete read. A 22,000-row conversation therefore shows its
-latest part after one or two requests instead of 220; the rest is read as the
-owner scrolls up to it.
+between 12 and 60 entries). If ordered history's first screen is all owner
+messages or tool steps, it keeps looking for a complete coordinator reply.
+The read stops at the beginning, once 150 rows are held, or after enough
+requests to cover 150 source rows at the current page size. The newest page's
+`tailCursor` continues it forward. The rest is read as the owner scrolls up to it.
 While earlier rows remain, the boundary below the brief says "Earlier conversation
 is not shown." with **Show earlier** as a fallback. The visible feed automatically
 reads earlier parts on opening, resizing or scrolling if the boundary has not
@@ -216,9 +216,10 @@ takes: the skeleton stays and nothing says it failed. Only a genuine failure (a
 refused or unreadable read) or the machine going offline stops it: what was
 confirmed is shown with one notice naming what is not ("Couldn’t finish loading
 the conversation.") and **Retry**, and a later arrival clears it.
-A view already shown in this window (a parked tab, a reconnect, a reread of the
-same execution, a task the owner just started from its page) keeps what it
-shows, its draft, focus and position, with no skeleton. Git settlement, older
+A mounted view (including a recent parked tab) keeps its draft, focus and
+position across a reconnect or reread of the same execution. Returning to an
+[older tab whose view was released](SCREENS.md#tabs-desktop) rebuilds the view
+from confirmed state; it does not restore scroll or expanded rows. Git settlement, older
 history, report bodies and other tasks are never waited for. Until the first
 transcript read finishes, the conversation says it is loading. A conversation page has no deadline: a slow page is
 waited for. A read that genuinely fails (refused, unreadable, disconnected) shows its reason on that task with **Retry now**. Earlier confirmed rows stay

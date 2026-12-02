@@ -316,7 +316,7 @@ fn targeted_steering_keeps_completed_work_consent_and_pending_qualification() {
         FROM pending_questions WHERE id='approval'");
     let prior_approval = approval();
     let preserved = active_plan_args(&s);
-    let proposal = json!({
+    let mut proposal = json!({
         "expected_plan":preserved["expected_plan"], "source_request":"owner-steer",
         "changes":{
             "upsert_tasks":[checked("steering", &["delivered"], "addition"),
@@ -325,6 +325,12 @@ fn targeted_steering_keeps_completed_work_consent_and_pending_qualification() {
             "add_outcomes":[{"id":"addition","statement":"Deliver the new owner request."}]
         }
     });
+    for node in proposal["changes"]["upsert_tasks"].as_array_mut().unwrap() {
+        node.as_object_mut().unwrap().remove("model");
+    }
+    let mut locked = proposal.clone();
+    locked["changes"]["upsert_tasks"][0]["complexity"] = json!("high");
+    assert_amend_refused(&s, &task, &locked, "active_plan_routing_locked");
     let mut collision = proposal.clone();
     collision["changes"]["add_outcomes"][0]["id"] = json!("prior");
     assert_amend_refused(&s, &task, &collision, "active_plan_outcome_already_exists");
@@ -344,6 +350,7 @@ fn targeted_steering_keeps_completed_work_consent_and_pending_qualification() {
     let current = active_plan_args(&s);
     assert_eq!(current["plan"]["verification"], preserved["plan"]["verification"]);
     assert_eq!(current["plan"]["tasks"][0], preserved["plan"]["tasks"][0]);
+    assert!(current["plan"]["tasks"].as_array().unwrap().iter().all(|n| n["model"] == "auto"));
     assert_eq!(current["plan"]["outcomes"][0], preserved["plan"]["outcomes"][0]);
     assert_eq!(current["plan"]["outcomes"][1], preserved["plan"]["outcomes"][1]);
     assert_eq!(current["plan"]["outcomes"][2]["statement"], preserved["plan"]["outcomes"][2]["statement"]);
@@ -466,10 +473,10 @@ fn an_unobserved_active_handoff_survives_and_only_its_own_committed_reply_can_co
     say(&s, &execution, "one", "First guidance").unwrap();
     say(&s, &execution, "two", "Second guidance").unwrap();
     let abandoned = s.write(|db| {
-        let watermark = steering::active_watermark(db, &task)?.unwrap();
+        let watermark = steering::active_watermark(db, &task, 0)?.unwrap();
         let (handoff, handed) = steering::hand_active_tx(db, &task, "lost", 0, watermark)?;
         assert_eq!(handed.iter().map(|m| &m["request"]).collect::<Vec<_>>(), vec![&json!("one"), &json!("two")]);
-        assert_eq!(steering::active_watermark(db, &task)?, None);
+        assert_eq!(steering::active_watermark(db, &task, 0)?, None);
         assert_eq!(steering::confirm_tx(db, &task)?, 0);
         assert_eq!(completion::pending_input_tx(db, &task)?.len(), 2);
         Ok(handoff)
@@ -482,7 +489,7 @@ fn an_unobserved_active_handoff_survives_and_only_its_own_committed_reply_can_co
         db.execute("INSERT INTO acp_host_sessions(session_id,project_root,task_id,client_info,client_capabilities,mcp_servers,created_at)
             VALUES ('display','/fixture',?,'{\"name\":\"cortex-native\"}','{}','[]','now')", [&task])?;
         event_tx(db, &task, "NATIVE_ACTIVE_STEER_CHANNEL", json!({"channel_id":channel}))?;
-        let through = steering::active_watermark(db, &task)?.unwrap();
+        let through = steering::active_watermark(db, &task, 0)?.unwrap();
         let (handoff, handed) = steering::hand_active_tx(db, &task, channel, 0, through)?;
         assert_eq!(handed.iter().map(|m| &m["request"]).collect::<Vec<_>>(), vec![&json!("three")]);
         db.execute("INSERT INTO host_transcript(session_id,seq,kind,text,message_id,created_at)
@@ -514,11 +521,29 @@ fn an_unobserved_active_handoff_survives_and_only_its_own_committed_reply_can_co
         assert!(!steering::confirm_active_tx(db, &task, channel, reply)?);
         assert_eq!(steering::pending(db, &task)?.iter().map(|m| m["request"].as_str().unwrap().to_owned()).collect::<Vec<_>>(),
             vec!["one", "two", "four"]);
-        assert_eq!(completion::pending_input_tx(db, &task)?.len(), 3);
+        let pending = completion::pending_input_tx(db, &task)?;
+        assert_eq!(pending.len(), 4);
+        assert_eq!(pending.iter().filter(|item| {
+            item["kind"] == "undelivered_steering" && item["message"]["coordination_required"] == true
+        }).count(), 1);
         Ok(())
     }).unwrap();
     assert_eq!(count(&s, "STEERING_DELIVERED"), 1);
-    assert_eq!(count(&s, "STEERING_APPLIED"), 1);
+    // The visible prose reply was delivered, but it did not prove a plan or
+    // worker action. It must reach the next ordinary coordinator boundary once.
+    assert_eq!(count(&s, "STEERING_APPLIED"), 0);
+    assert_eq!(count(&s, "STEERING_COORDINATION_REQUIRED"), 1);
+    let ordinary = s.write(|db| steering::deliver_tx(db, &task)).unwrap();
+    assert_eq!(ordinary.len(), 1);
+    assert_eq!(ordinary[0]["request"], "three");
+    assert_eq!(ordinary[0]["text"], "Third guidance");
+    assert_eq!(ordinary[0]["coordination_required"], true);
+    assert!(steering::guidance_prompt(&ordinary).contains("delivered history"));
+    confirmed_prompt(&s, &task);
+    assert_eq!(s.write(|db| steering::confirm_tx(db, &task)).unwrap(), 1);
+    assert_eq!(s.write(|db| steering::confirm_tx(db, &task)).unwrap(), 0);
+    assert_eq!(count(&s, "STEERING_COORDINATION_DELIVERED"), 1);
+    assert!(s.write(|db| steering::deliver_tx(db, &task)).unwrap().is_empty());
     assert_eq!(one(&s, "SELECT state FROM runtime_tasks"), "EXECUTING");
     assert_eq!(one(&s, "SELECT status FROM runtime_nodes"), "running");
 }

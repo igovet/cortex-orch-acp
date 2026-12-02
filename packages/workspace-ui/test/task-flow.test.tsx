@@ -108,6 +108,25 @@ describe("machine Board", () => {
     expect(nav.getAttribute("aria-current")).toBeNull();
   });
 
+  it("shows a sprint task's current coordinator route after it changes", async () => {
+    const s = everything();
+    await mount(s.port, href);
+    const planned = { routeId: "route-opus", model: "opus", engine: "claude-agent-acp", effort: "high", tier: "flagship", complexity: "high", usedPercent: null } as const;
+    const show = (version: string, model: string) => {
+      const t = task("member", { status: "paused", sprintId: "sp", sprintRoute: planned });
+      t.settings = { ...t.settings, model, effort: "high" };
+      const state = world([t], [sprint({ taskIds: [t.id] })]);
+      state.options.models = [{ id: "route-astra", label: "Astra", engine: "codex-acp" }];
+      s.emit(projection(version, state));
+      return settled();
+    };
+    await show("1", "route-opus");
+    expect(card("member")?.textContent).toContain("Flagship");
+    await show("2", "route-astra");
+    expect(card("member")?.textContent).toContain("Astra, High");
+    expect(card("member")?.textContent).not.toContain("Flagship");
+  });
+
   it("distinguishes an empty machine from one with no board tasks", async () => {
     const s = everything();
     await mount(s.port, href);

@@ -4,9 +4,13 @@ import { createEffect, onCleanup } from "solid-js";
 export function autoGrow(el: HTMLTextAreaElement, value: () => string) {
   el.dataset.grow = "";
   let width = 0, height = 0, pending = 0;
+  const cap = () => { const max = parseFloat(getComputedStyle(el).maxHeight); return Number.isFinite(max) ? max : Infinity; };
   const fit = () => {
     // A field that is not laid out reads 0. It keeps its height, and the observer fits it once it shows.
     if (!el.getClientRects().length) { width = 0; return; }
+    // A field already at its cap whose text still overflows stays as it is: folding it to measure would lay the whole (possibly very
+    // long) text out a second time on every key, and its scrollbar and caret would flash.
+    if (height && height >= cap() - 1 && el.offsetWidth === width && el.offsetHeight === height && el.scrollHeight > el.clientHeight) return;
     // Measuring folds the field for a moment, which can pull a scrolled page back: each scrolled box around it is put back where it was.
     // Nothing around the field is held to its height, because a held grid, like a dialog's .fld, stretches the field it measures.
     const kept: [Element, number][] = [];

@@ -150,6 +150,14 @@ pub(super) async fn run(
         context::open(root, OpenMode::LiveReadOnly)?;
         return files::read(&checkout, params);
     }
+    let _repo = if checkout == root && matches!(op, "repo.file.lease.acquire" | "repo.file.save") {
+        // Coordinate Code writes with the Pull resolver's checkout-wide claim.
+        let lock = super::pull_handoff::writer_lock(state, project, root)?;
+        if super::pull_handoff::active(&super::pull_handoff::read(state, project, root)?) {
+            return Err(super::pull_handoff::busy());
+        }
+        Some(lock)
+    } else { None };
     let path = RelativePath::new(name).map_err(|_| refuse("invalid_path", "Invalid path."))?;
     let checkout = Checkout::identify(&checkout).map_err(lease_error)?;
     let actor = crate::actor();

@@ -148,6 +148,16 @@ impl MergeTask<'_> {
             if observed != task_merge::Observed::Stopped {
                 return Err(task_merge::unsafe_merge());
             }
+            if record["merge"]["pull"] == true {
+                let claim = super::pull_handoff::read(self.state, self.project, self.checkout)?;
+                if claim["state"] != "starting" || claim["taskId"] != self.binding.draft
+                    || claim["conflictId"] != request["conflictId"]
+                    || request["requestId"] != format!("pull-handoff-{}", request["conflictId"].as_str().unwrap_or(""))
+                {
+                    return Err(super::pull_handoff::stale());
+                }
+                super::pull_handoff::exact(self.checkout, &record["merge"], &mut git).await?;
+            }
             let manifest =
                 integration::conflicts::manifest(self.checkout, &record["merge"], &mut git).await?;
             if task_merge::observe(self.checkout, &record["merge"], &mut git).await? != observed {
@@ -270,9 +280,23 @@ impl MergeTask<'_> {
             self.path(&record, &mut git).await?;
             let merge = &record["merge"];
             let observed = task_merge::observe(self.checkout, merge, &mut git).await?;
+            let pull = merge["pull"] == true;
+            if pull && (observed != task_merge::Observed::Stopped
+                || !super::pull_handoff::same_operation(self.checkout, merge, &mut git).await.unwrap_or(false)) {
+                super::pull_handoff::settled(self.state, self.project, self.checkout, &self.binding.draft, merge, "cancelled")?;
+                task_merge::clear_abort(&mut record, false, Value::Null);
+                self.save(&record)?;
+                return Ok((summary(&record), true));
+            }
             let cortex_completed = handoff["state"] == "active"
                 && outcome.handoff_delivered
-                && outcome.phase == "COMPLETED";
+                && outcome.phase == "COMPLETED"
+                && (!pull || super::pull_handoff::same_other_index(self.checkout, merge, &mut git).await.unwrap_or(false));
+            // A read inspecting a completed Pull must not consume the active
+            // handoff before the driver's Git finalization has its turn.
+            if pull && cortex_completed && !allow_commit {
+                return Ok((summary(&record), false));
+            }
             let had_handoff = !handoff.is_null() || record["conflict"] == "resolving";
             match observed {
                 task_merge::Observed::AtSource => {
@@ -314,6 +338,9 @@ impl MergeTask<'_> {
                                 record["merge"]["handoff"]["state"] = json!("unknown");
                                 record["conflict"] = json!("failed");
                                 self.save(&record)?;
+                                if pull {
+                                    super::pull_handoff::settled(self.state, self.project, self.checkout, &self.binding.draft, &record["merge"], "failed")?;
+                                }
                                 return Ok((summary(&record), true));
                             }
                         }
@@ -325,6 +352,11 @@ impl MergeTask<'_> {
                         record["merge"]["gitState"] = json!("completed");
                         let after = json!({"task":self.binding.task,"revision":outcome.revision});
                         task_merge::finished(&mut record, revision, "cortex", after);
+                        if pull {
+                            self.save(&record)?;
+                            super::pull_handoff::settled(self.state, self.project, self.checkout, &self.binding.draft, &record["merge"], "resolved")?;
+                            return Ok((summary(&record), true));
+                        }
                     } else {
                         record["merge"]["gitState"] =
                             json!(if stopped { "stopped" } else { "completed" });
@@ -340,6 +372,9 @@ impl MergeTask<'_> {
                                 });
                         }
                         record["conflict"] = json!("conflict");
+                        if pull && allow_commit {
+                            super::pull_handoff::settled(self.state, self.project, self.checkout, &self.binding.draft, &record["merge"], "failed")?;
+                        }
                     }
                 }
             }

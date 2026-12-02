@@ -93,7 +93,7 @@
         "minor": 0
       },
       "buildIdentity": "1.0.6+test",
-      "schemaFingerprint": "70cf4671c21692e7d007d319cd93fc99245ddbb916c4f4d08292cb87b426e163",
+      "schemaFingerprint": "6bf9e3c4443dbef8613e69bcaa6efa7daa4b5f419d78c0a29ca6a1c92774f1d9",
       "mappingVersion": "1",
       "operations": [
         "capabilities.get",
@@ -117,7 +117,7 @@
         "historyPerPage": 100,
         "pageContentBytes": 65536,
         "frameBytes": 8388608,
-        "textCharacters": 32000,
+        "textCharacters": 500000,
         "requestIdCharacters": 128
       },
       "generation": "9007199254740993",
@@ -1369,7 +1369,7 @@
         "futureField": true
       },
       "buildIdentity": "1.0.6+test",
-      "schemaFingerprint": "70cf4671c21692e7d007d319cd93fc99245ddbb916c4f4d08292cb87b426e163",
+      "schemaFingerprint": "6bf9e3c4443dbef8613e69bcaa6efa7daa4b5f419d78c0a29ca6a1c92774f1d9",
       "mappingVersion": "1",
       "operations": [
         "capabilities.get",
@@ -1393,7 +1393,7 @@
         "historyPerPage": 100,
         "pageContentBytes": 65536,
         "frameBytes": 8388608,
-        "textCharacters": 32000,
+        "textCharacters": 500000,
         "requestIdCharacters": 128
       },
       "generation": "9007199254740993",

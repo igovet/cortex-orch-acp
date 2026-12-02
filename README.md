@@ -4,9 +4,11 @@
 
 Coordinator and worker instructions, side-chat answers and short-text requests include an [editorial self-check](docs/features/unified-system-prompt/index.md#delivery-per-engine) for human-facing prose. It asks models to preserve evidence and uncertainty; delivery does not guarantee compliance and is not an acceptance gate.
 
-Cortex [waits for memory](docs/features/task-lifecycle/index.md#host-memory-and-heavy-commands) before starting more managed work under pressure. Workspace shows the wait and resumes automatically when there is headroom. It also shows [file and worker waits](docs/cortex-workspace/local-task-execution.md#waiting-for-files-and-other-work) with waiting indicators.
+Cortex adapts concurrent builds and tests to available CPU and memory. Workspace shows [resource waits](docs/features/task-lifecycle/index.md#host-memory-and-heavy-commands) and resumes queued work when there is capacity. It also shows [file and worker waits](docs/cortex-workspace/local-task-execution.md#waiting-for-files-and-other-work).
 
 Worker briefs carry recent owner decisions across replans. Read-only verification uses a writable Cargo target, and final answers can display a translated label for a retained check.
+
+Independent tasks can opt into [shared offline Cargo verification](docs/project/shared-verification.md) with an owner-enabled pinned local Docker image. Sharing requires identical immutable source inputs and execution settings; ordinary host commands remain independent.
 
 <h1 align="center">Cortex</h1>
 <p align="center"><strong>Multi-agent coordination for software work, as an ACP agent.</strong></p>
@@ -49,7 +51,7 @@ manual copying. Coordinators and workers can select and read [published Workspac
 Coordinators and workers can also [propose a draft change](docs/cortex-workspace/local-task-execution.md#agent-proposals-for-saved-tasks) in their current project.
 Nothing is saved until you review and allow the exact proposal, even in Auto mode.
 
-When you use **Send now** to ask for a replan while work is running, the coordinator can [stop the affected worker](docs/features/steering-and-questions/index.md#stop-a-worker-to-replan) without interrupting unrelated workers. Workspace shows the stop and its reason. Stopping does not undo changes or accept unfinished work.
+When you use **Send now** to ask for a replan while work is running, the coordinator can [stop the affected worker](docs/features/steering-and-questions/index.md#stop-a-worker-to-replan) without interrupting unrelated workers. Workspace shows the stop and its reason. Stopping does not undo changes or accept unfinished work. If the steering session waits for an engine startup slot, its reply timer starts after setup.
 
 Use **⋯** beside a sprint in either sidebar view to close or delete it. The confirmation names the project and sprint.
 
@@ -82,6 +84,7 @@ Unfinished tasks ask first. A note shows if stopping could not be confirmed, eve
 Restore does not start or resume work.
 
 A Workspace task waiting for another task’s files shows the holder’s board title on its card and the wait reason on its opened page.
+Detailed orchestration waits, including automatic and dependency waits, are listed in the task's Work details rather than occupying the conversation header. Questions and other actions that need the owner remain visible in the conversation.
 
 Workspace desktop shows [selective tooltips](docs/cortex-workspace/SCREENS.md#desktop-tooltip-inventory) after hover or keyboard focus. Press Esc to dismiss them.
 
@@ -294,6 +297,11 @@ readable by the owner remain readable to verification, including when the
 project root is the owner's `HOME`; no namespace, mount
 or snapshot copy, and no bubblewrap. Writing roles receive project-wide command
 grants independently of reservations; Development permits outside cwd.
+
+When two workers need the same file, a file wait can identify the holding
+step. Workers can exchange a structured question and reply about the file’s
+interface or when to recheck the reservation.
+[Shared file reservations](docs/features/orchestration/index.md)
 Verification can write existing Git-ignored directories; other project writes
 are refused. Review baselines record the current Git
 commit when one exists. Ignored build outputs have a separate metadata check;
@@ -521,7 +529,10 @@ Deep, Standard, Light), each with its own effort range. Only those models can
 coordinate, the coordinator's effort stays inside the union of its model's
 ranges, and tasks created from a sprint plan without an owner-chosen model get
 a runtime-picked listed model from the plan item's complexity, that
-category's range and provider usage. A profile without the list keeps the
+category's range and provider usage. A known reading below 95% ranks ahead of
+unknown usage, followed by usable routes at or above 95%. When there is no
+usable category route, the default coordinator uses the sprint's access mode
+and language. A profile without the list keeps the
 older rule (any model with a worker tier, at its tier ranges). See [coordinator models](docs/features/routing-and-fallback/index.md#coordinator-models-and-per-tier-effort-ranges)
 and [sprint task routes](docs/features/routing-and-fallback/index.md#sprint-task-routes).
 
@@ -626,7 +637,7 @@ See [local build instructions](docs/project/packaging.md#local-desktop-debian-bu
 
 Workspace's Rust service starts without an interpreter or Python helper assets, and the `.deb` depends on no `python3` and ships no `src/` or `.py` files. Native Git/files, task/history reads, Settings and native-account setup stay available; requests that only the former Python helper could answer are refused natively. Bundled engine/voice assets use the trusted runtime root. See [native service startup](docs/cortex-workspace/local-task-execution.md#python-independent-native-service-startup).
 
-Workspace Fetch, Pull and Push use the owner’s existing Git credentials and session SSH agent without asking for credentials in the terminal. See [Git authentication](docs/cortex-workspace/local-task-execution.md#git-authentication).
+Workspace Fetch, Pull and Push use the owner’s existing Git credentials and session SSH agent without asking for credentials in the terminal. See [Git authentication](docs/cortex-workspace/local-task-execution.md#git-authentication). Workspace also fetches the open project's upstream in the background so incoming commits show without pressing Fetch, Pull is merge-only, and a Pull that stops at a conflict can start a task to resolve it (a checkbox in the Pull confirmation, on by default, or the **Resolve conflicts with the configured model** button); see [Git actions](docs/cortex-workspace/local-task-execution.md#git-actions-and-the-project-pull-handoff). Pasting more than 4,000 characters into a message or task field attaches it as a text file instead of filling the field.
 
 Workspace waits for its local service socket on cold start, separately from request deadlines. Reconnect
 invalidates presentation caches without waiting for each project controller. Registered projects remain
@@ -653,7 +664,7 @@ The desktop New task composer shows **Where the task will work**. It shows the s
 
 Workspace supports editing a never-started task's saved request and adding drafts to an active sprint. Agents can also propose replacing a draft’s attachments or renaming a kept started task. Each proposal needs the owner’s approval. Close sprint puts the sprint and its tasks in the Archive together, including drafts, and stops its queue. Started tasks need current completion evidence or an explicit owner closure. Disputed records, unsettled executions and ongoing merge or pull-request operations block closure. Closing discards nothing. Restoring a task returns it to the project without a sprint. The separate Delete sprint… action permanently removes the sprint and all its tasks after confirmation, stopping running work first. Clean app-created worktrees can be removed; other worktrees are kept with their paths shown. The project folder and Git branches are never deleted. Unconfirmed stops leave a visible, retryable deletion instead of claiming success. See [editing and sprint closure](docs/cortex-workspace/local-task-execution.md#editing-saved-tasks-and-closing-sprints).
 
-Workspace animates a loader only while its work is pending (a sweeping bar on the pressed control, a stepped turning icon for loading and working states), using transform and opacity only, paused in hidden windows and tabs out of view, and never on an idle screen. Conversation history is reused by task/execution version, and slow Git completion publishes facts rather than starting another full refresh. See [CPU measurements and limits](docs/cortex-workspace/performance.md#recorded-on-the-reference-machine).
+Workspace animates a loader only while its work is pending (a sweeping bar on the pressed control, a stepped turning icon for loading and working states), using transform and opacity only, paused in hidden windows and tabs out of view, and never on an idle screen. Conversation history is reused by task/execution version, and slow Git completion publishes facts rather than starting another full refresh. When Git previews exceed the reply limit, Workspace can still show branch, commit and file summaries with the diff hunks omitted. See [CPU measurements and limits](docs/cortex-workspace/performance.md#recorded-on-the-reference-machine).
 
 Workspace action acknowledgements no longer wait for a full workspace refresh. Task and sprint actions
 reconcile their own project in the background, with a separate Updating confirmed state notice; only
@@ -897,6 +908,8 @@ The shared composer uses native text selection and undo while focused. Typing th
 Workspace forms for messages and new work support dropped files,
 clipboard images and picked files (eight files, 4 MiB combined), shown as removable chips with image thumbnails. Queue Edit
 restores both text and files. Each file is uploaded once, when it is attached, and kept as a private content-addressed file on the machine; messages, commands and reads carry a reference to it, and its bytes are read only when it is opened. Open an image from a draft, edit form or sent message to view it full screen, zoom with the wheel and drag to pan; Esc and the corner X close it. Save a copy through the system's save dialog; an answer's files are kept as long as a message's, until the task is deleted; local JSON frames are bounded to 8 MiB. See [attachments](docs/cortex-workspace/local-task-execution.md#attachments).
+
+When a large paste cannot fit the attachment limits, a started task with a bound checkout on a supported local Workspace offers to save it as a project file, up to 64 MiB. Confirmation names the checkout and exact path and warns that the file may appear in Git. The draft then refers to the file; it is not sent automatically. Unbound drafts and unsupported surfaces keep the text for the owner to save separately.
 
 The hourly Workspace maintenance pass removes only old, closed entries in the known `engine-logs`/`agent-crashes` producer formats, after private ownership, newest-file age and one `/proc` liveness snapshot pass; uncertain shape, closure, ownership or active evidence is retained.
 
@@ -1395,9 +1408,10 @@ storage maintenance can still block editing. See [storage and recovery](docs/pro
 
 Sprints have three run modes. **Manual** starts each ready task yourself. **Hybrid** runs the queue one
 task at a time and stops each passing result at Ready to merge, so you confirm each merge. **Automatic**
-runs the queue in the project folder's current branch (separate worktrees are refused), accepts passing
-results under the same rules, commits them locally on that branch and reaches Done without per-task owner
-action. Automatic also recognizes an external commit of the exact accepted content
+runs the queue and accepts passing results under the same rules. In the project folder or
+a shared sprint worktree it runs one member at a time and can commit verified changes locally.
+With a separate worktree per task, independent members can run together within a host resource
+budget. Verified results wait at Ready to merge for your integration decision. Automatic also recognizes an external commit of the exact accepted content
 on the target branch and finishes without making another commit. Hybrid and Automatic
 send repairable results and failed runs with known effects back to the coordinator by themselves. When the queue needs an owner decision, **Open task** opens the conversation
 with a pinned card that lists what is asked: you can let the agent fix it once more, authorize Automatic
@@ -1476,8 +1490,9 @@ and project SQLite row remain authoritative either way. Cortex also
 discovers project skills under `.agents/skills` (Codex) and, through a
 guarded symlink, `.claude/skills` (Claude Code) — see
 [skill management](docs/features/skill-management/index.md). Sessions that can
-read project files see these project skills listed and read them with Cortex MCP
-`read_skill` by name or project path (see
+read project files receive the startup skill catalogue of their execution checkout from the first prompt.
+They use `list_project_skills` for additional catalogue pages, `read_skill` for a published entry, and ask which skill the owner means
+when the request is ambiguous (see
 [project skills](docs/features/unified-system-prompt/index.md#project-skills)).
 
 ## Documentation

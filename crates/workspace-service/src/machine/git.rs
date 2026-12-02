@@ -45,7 +45,20 @@ pub struct Git {
     local_only: bool,
     /// An owner read's Git: each command runs until it completes, never `git_timeout`.
     owner_read: bool,
+    background_fetch: bool,
 }
+
+/// Cancel Git's transport helpers as well as Git itself when a background read of
+/// the remote times out, overflows or loses its caller.
+struct FetchGroup(Option<i32>);
+impl Drop for FetchGroup {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0.take() {
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+        }
+    }
+}
+
 struct Output {
     bytes: Vec<u8>,
     ok: bool,
@@ -68,6 +81,7 @@ async fn git_user_environment(
             cmd.env_remove(key);
         }
     };
+    keep("HOME");
     keep("XDG_CONFIG_HOME");
     if !remote_operation {
         return;
@@ -126,6 +140,55 @@ fn too_large() -> Refused {
     )
 }
 const REFUSED: &str = "Git refused this operation. Inspect the checkout in Git; no automatic retry was made.";
+
+/// Remote and hook output is untrusted. Only disclose selected diagnostic lines,
+// after removing terminal controls and common credential forms.
+pub(super) fn sanitize_git_reason(stderr: &str, stdout: &str) -> Option<String> {
+    use regex::Regex;
+    let ansi = Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)").unwrap();
+    let userinfo = Regex::new(r"([A-Za-z][A-Za-z0-9+.-]*://)[^\s/@]+@").unwrap();
+    let secrets = Regex::new(r"(?i)gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|bearer\s+\S+|(?:token|password|secret|key)=\S+|[A-Za-z0-9+/=_-]{32,}").unwrap();
+    let input = format!("{stderr}\n{stdout}");
+    let clean = ansi.replace_all(&input, "");
+    let clean: String = clean.chars().filter(|c| !c.is_control() || *c == '\n' || *c == '\t').collect();
+    let mut lines = Vec::new();
+    let mut omitted = false;
+    for line in clean.lines() {
+        let line = line.trim_start();
+        if !["error:", "fatal:", "hint:", "remote:", "!"].iter().any(|prefix| line.starts_with(prefix)) {
+            continue;
+        }
+        if lines.len() == 12 { omitted = true; break; }
+        let line = userinfo.replace_all(line, "${1}***@");
+        lines.push(secrets.replace_all(&line, "[redacted]").into_owned());
+    }
+    if lines.is_empty() { return None; }
+    let joined = lines.join("\n");
+    let mut result: String = joined.chars().take(799).collect();
+    if omitted || joined.chars().count() > 800 {
+        result.push('…');
+    } else if joined.chars().count() == 800 {
+        result = joined;
+    }
+    Some(result)
+}
+#[cfg(test)]
+#[test]
+fn git_reason_redacts_and_bounds_output() {
+    let token = format!("ghp_{}", "a".repeat(25));
+    let input = format!("remote: rejected {token} https://user:pass@example.com/repo\n{}", "hint: more\n".repeat(20));
+    let reason = sanitize_git_reason(&input, "").unwrap();
+    assert!(!reason.contains(&token));
+    assert!(!reason.contains("user:pass"));
+    assert!(reason.contains("https://***@example.com"));
+    assert!(reason.ends_with('…'));
+    assert!(reason.chars().count() <= 800);
+    let long = sanitize_git_reason(&format!("error: {}", "short ".repeat(300)), "").unwrap();
+    assert_eq!(long.chars().count(), 800);
+    assert!(long.ends_with('…'));
+    assert_eq!(sanitize_git_reason("untrusted arbitrary line", ""), None);
+}
+
 /// The generic refusal plus, for commands that cannot run hooks or reach a remote, a secret-free
 /// summary of Git's own first error line (`git <verb>: <line>`). Commands that run hooks or talk
 /// to a remote keep the bare text, because their output is not Git's alone.
@@ -209,7 +272,7 @@ pub(super) fn failure(verb: &str, stderr: &str) -> Refused {
     {
         return refuse(
             "push_not_fast_forward",
-            next("The remote branch has commits this checkout does not have, so the push would not be a fast-forward.", "Fetch, then choose Pull… to merge or rebase the remote commits (or do it in the terminal, Ctrl+J), and push again. Cortex never force-pushes."),
+            next("The remote branch has commits this checkout does not have, so the push would not be a fast-forward.", "Fetch, then choose Pull… to merge the remote commits (or do it in the terminal, Ctrl+J), and push again. Cortex never force-pushes."),
         );
     }
     if verb == "pull"
@@ -239,7 +302,7 @@ pub(super) fn failure(verb: &str, stderr: &str) -> Refused {
             "pull_not_fast_forward",
             next(
                 "The local and remote histories diverged, so Git cannot fast-forward this branch.",
-                "Choose Pull… to merge or rebase the remote commits, then push.",
+                "Choose Pull… to merge the remote commits, then push.",
             ),
         );
     }
@@ -254,7 +317,10 @@ pub(super) fn failure(verb: &str, stderr: &str) -> Refused {
             next("This branch has no upstream.", "Set one in the terminal (git push -u <remote> <branch> or git branch --set-upstream-to), then try again."),
         );
     }
-    if has(&[
+    if !has(&["does not appear to be a git repository"]) && has(&[
+        "permission denied",
+        "publickey",
+        "could not read from remote repository",
         "authentication failed",
         "permission denied (publickey",
         "could not read username",
@@ -276,7 +342,6 @@ pub(super) fn failure(verb: &str, stderr: &str) -> Refused {
         "connection timed out",
         "network is unreachable",
         "unable to access",
-        "could not read from remote repository",
         "does not appear to be a git repository",
         "repository not found",
         "failed to connect",
@@ -344,6 +409,7 @@ impl Git {
             runtime_config: None,
             local_only: false,
             owner_read: false,
+            background_fetch: false,
         }
     }
     pub fn for_service(config: &crate::Config) -> Self {
@@ -352,6 +418,7 @@ impl Git {
             runtime_config: Some(config.clone()),
             local_only: false,
             owner_read: false,
+            background_fetch: false,
         }
     }
     /// The Git of an owner read (`machine::owner_read`): a slow repository is waited for,
@@ -402,6 +469,16 @@ impl Git {
         if self.local_only {
             cmd.env("GIT_NO_LAZY_FETCH", "1").env("GIT_ALLOW_PROTOCOL", "");
         }
+        if self.background_fetch {
+            cmd.process_group(0)
+                .env("GIT_ASKPASS", "/bin/false")
+                .env("SSH_ASKPASS", "/bin/false")
+                .env("SSH_ASKPASS_REQUIRE", "never")
+                .env("GCM_INTERACTIVE", "never")
+                .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+                .env("GIT_ALLOW_PROTOCOL", "file:http:https:ssh")
+                .args(["-c", "core.hooksPath=/dev/null", "-c", "credential.interactive=false"]);
+        }
         cmd.args(["-c", "core.quotepath=false", "-c", "color.ui=false"])
             .args(argv)
             .current_dir(path)
@@ -430,6 +507,11 @@ impl Git {
                 e.into()
             }
         })?;
+        let mut group = FetchGroup(if self.background_fetch {
+            child.id().and_then(|id| i32::try_from(id).ok())
+        } else {
+            None
+        });
         let mut stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
@@ -464,6 +546,7 @@ impl Git {
             let (out, err) = match read {
                 Ok(read) => read,
                 Err(problem) => {
+                    drop(group);
                     let _ = child.start_kill();
                     let _ = child.wait().await;
                     writer.abort();
@@ -474,6 +557,7 @@ impl Git {
                 }
             };
             let status = child.wait().await?;
+            let _ = group.0.take();
             writer
                 .await
                 .map_err(|_| refuse("git_failed", "Git input could not be written."))??;
@@ -487,7 +571,14 @@ impl Git {
         if self.owner_read {
             return run.await;
         }
-        tokio::time::timeout(Duration::from_secs(25),run).await.map_err(|_|refuse("git_timeout","Git did not answer in time; a write may have completed. Inspect before retrying."))?
+        tokio::time::timeout(Duration::from_secs(25),run).await.map_err(|_| {
+            let message = if argv.iter().any(|arg| matches!(arg.as_str(), "push" | "pull" | "fetch")) {
+                "Network timed out. A write may have completed; inspect before retrying."
+            } else {
+                "Git did not answer in time; a write may have completed. Inspect before retrying."
+            };
+            refuse("git_timeout", message)
+        })?
     }
     async fn raw(&self, path: &Path, argv: &[String], input: Option<Vec<u8>>) -> Result<Output> {
         self.raw_bounded(path, argv, input, workspace_protocol::FRAME_BYTES)
@@ -514,6 +605,8 @@ impl Git {
         limit: usize,
     ) -> Result<Option<Output>> {
         let changes = snapshot_reuse::mutating(&argv);
+        let porcelain_push = argv.first().is_some_and(|s| s == "push")
+            && argv.iter().any(|s| s == "--porcelain");
         let verb = argv.first().cloned().unwrap_or_default();
         let full = self.prepared(path, argv).await?;
         let found = self.raw_bounded(path, &full, input, limit).await;
@@ -525,8 +618,20 @@ impl Git {
             return Ok(None);
         };
         if check && !out.ok {
-            // Never return stderr: remote URLs, hook output or credentials can occur there.
-            return Err(failure(&verb, &out.error));
+            // Porcelain push puts the per-ref rejection reason on stdout, not stderr.
+            // Neither stream is returned: both can contain remote or hook secrets.
+            let diagnostic = if porcelain_push {
+                format!("{}\n{}", out.error, out.text)
+            } else {
+                out.error.clone()
+            };
+            let mut refused = failure(&verb, &diagnostic);
+            if verb == "push" {
+                let reason = sanitize_git_reason(&out.error, &out.text)
+                    .unwrap_or_else(|| "Git returned no disclosable diagnostic.".to_owned());
+                refused.message = format!("{}\nReason: {}", refused.message, reason);
+            }
+            return Err(refused);
         }
         Ok(Some(out))
     }
@@ -680,24 +785,31 @@ impl Git {
             .is_empty())
     }
     pub(super) async fn trees(&mut self, root: &Path) -> Result<Vec<Value>> {
-        let text = self.out(root, &["worktree", "list", "--porcelain"]).await?;
-        let mut result = Vec::new();
-        let mut entry = json!({});
-        for line in text.lines().chain(std::iter::once("")) {
-            if line.is_empty() {
-                if entry.get("path").is_some() {
-                    result.push(entry);
-                }
-                entry = json!({});
-            } else if let Some(path) = line.strip_prefix("worktree ") {
-                entry["path"] = json!(path);
-            } else if let Some(branch) = line.strip_prefix("branch refs/heads/") {
-                entry["branch"] = json!(branch);
-            } else if line == "detached" {
-                entry["branch"] = json!("");
-            }
+        let text = self.out(root, &["worktree", "list", "--porcelain", "-z"]).await?;
+        Ok(parse_worktrees(&text))
+    }
+
+    async fn live_worktree(&mut self, path: &Path, tree: &Value) -> Result<bool> {
+        if tree["prunable"] == true || !path.join(".git").exists() {
+            return Ok(false);
         }
-        Ok(result)
+        let probe = self.run(path, args(&["rev-parse", "--show-toplevel"]), false, None).await;
+        match probe {
+            Ok(probe) => Ok(probe.ok && probe.text.strip_suffix('\n').map(Path::new) == Some(path)),
+            Err(error) if error.code == "checkout_missing" => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+    /// Git lists the primary worktree first, even when the registered project is a linked
+    /// worktree. The project's own checkout must have the same identity in reads and actions.
+    async fn project_trees(&mut self, root: &Path) -> Result<Vec<Value>> {
+        let mut trees = self.trees(root).await?;
+        if let Some(position) = trees.iter().position(|tree| {
+            tree["path"].as_str().is_some_and(|path| Path::new(path) == root)
+        }) {
+            trees[..=position].rotate_right(1);
+        }
+        Ok(trees)
     }
     pub async fn resolve(&mut self, root: &Path, project: &str, wanted: &str) -> Result<PathBuf> {
         use cortex_core::workspace::worktrees;
@@ -722,9 +834,12 @@ impl Git {
                 ))
             };
         }
-        for (i, t) in self.trees(root).await?.iter().enumerate() {
+        for (i, t) in self.project_trees(root).await?.iter().enumerate() {
             let path = t["path"].as_str().unwrap_or("");
             if checkout_id(project, path, i == 0) == wanted {
+                if i != 0 && !self.live_worktree(Path::new(path), t).await? {
+                    return Err(refuse("checkout_missing", "This Git worktree is no longer available."));
+                }
                 return Ok(PathBuf::from(path));
             }
         }
@@ -1379,12 +1494,15 @@ impl Git {
         let key = self.snapshot_key(root, project, &product).await?;
         if let (Some(key), Some(seen)) = (&key, held.as_ref()) {
             if seen.key == *key && seen.at.elapsed() < super::task_facts::RECENT {
-                return Ok(seen.value.clone());
+                let mut value = seen.value.clone();
+                drop(held);
+                self.project_pull_status(root, project, state, &mut value).await;
+                return Ok(value);
             }
         }
         *held = None;
         let at = std::time::Instant::now();
-        let value = self.snapshot_fresh(root, project, &product).await?;
+        let mut value = self.snapshot_fresh(root, project, &product).await?;
         if let Some(key) = key {
             *held = Some(snapshot_reuse::Seen {
                 key,
@@ -1392,8 +1510,22 @@ impl Git {
                 value: value.clone(),
             });
         }
+        drop(held);
+        self.project_pull_status(root, project, state, &mut value).await;
         Ok(value)
     }
+
+    async fn project_pull_status(&mut self, root: &Path, project: &str, state: &Path, value: &mut Value) {
+        if let Some(record) = value["checkouts"].as_array_mut()
+            .and_then(|rows| rows.iter_mut().find(|row| row["id"] == format!("{project}:main")))
+        {
+            record["pullHandoffAvailable"] = json!(self.runtime_config.is_some());
+            if let Ok(status) = super::pull_handoff::project(state, project, root, &record["operation"], self).await {
+                record["pullResolution"] = status;
+            }
+        }
+    }
+
     /// The cheap reuse key of a snapshot, or None when a filesystem signal is
     /// unavailable (for example, when a file changed just now).
     async fn snapshot_key(
@@ -1461,7 +1593,7 @@ impl Git {
                 ],
             )
             .await?;
-        let trees = self.out(root, &["worktree", "list", "--porcelain"]).await?;
+        let trees = self.out(root, &["worktree", "list", "--porcelain", "-z"]).await?;
         let remote = self
             .run(root, args(&["remote", "get-url", "origin"]), false, None)
             .await?
@@ -1483,13 +1615,14 @@ impl Git {
             h.update(b"\0\x1e");
         }
         // Every checkout is signalled at once: each costs a few listings and stats.
-        let signals = trees
-            .lines()
-            .filter_map(|line| line.strip_prefix("worktree "))
+        let signals = parse_worktrees(&trees)
+            .into_iter()
+            .filter(|tree| tree["prunable"] != true)
+            .filter_map(|tree| tree["path"].as_str().map(PathBuf::from))
             .map(|path| {
-                let path = PathBuf::from(path);
+                let is_project = path == root;
                 tokio::task::spawn_blocking(move || {
-                    if path.is_dir() {
+                    if path.join(".git").exists() || is_project {
                         super::task_facts::folder_signal(&path)
                     } else {
                         Some("absent".to_owned())
@@ -1589,7 +1722,7 @@ impl Git {
                 .push(json!({"name":f[0],"where":f[1],"task":null,"ahead":ahead,"behind":behind}));
         }
         snapshot["branches"] = json!(branches);
-        let trees = self.trees(root).await?;
+        let trees = self.project_trees(root).await?;
         let mut checkouts = Vec::new();
         // One snapshot inspects each checkout once and each task baseline once: tasks
         // of one folder, often several on the same base revision, share the reads.
@@ -1605,8 +1738,9 @@ impl Git {
                     .map(|(k, _)| k.as_str())
             });
             let (up, mut ahead, mut behind) = upstream.get(branch).cloned().unwrap_or_default();
-            let bound_unavailable = task.is_some_and(|task| product["tasks"][task]["checkout"]["unavailable"] == true);
-            let files = if !bound_unavailable && path.is_dir() {
+            let bound_unavailable = i != 0 && task.is_some_and(|task| product["tasks"][task]["checkout"]["unavailable"] == true);
+            let live = !bound_unavailable && (i == 0 || self.live_worktree(path, t).await?);
+            let files = if live {
                 let found = self.status(path).await?;
                 statuses.insert(path.to_path_buf(), found.clone());
                 found
@@ -1639,7 +1773,7 @@ impl Git {
             }
             // A merge or rebase stopped here (a pull's, a task update's or the owner's own in
             // the terminal), so every screen shows it and offers its way out.
-            let operation = if path.is_dir() {
+            let operation = if live {
                 self.operation(path).await?
             } else {
                 Value::Null
@@ -1659,6 +1793,25 @@ impl Git {
                 product["drafts"][&id].as_str().unwrap_or(""),
             );
             record["operation"] = operation;
+            if !live {
+                record["unavailable"] = json!(true);
+            }
+            if !up.is_empty() && behind > 0 && live {
+                let incoming = self.run(
+                    path, args(&["log", "--max-count=20", "--format=%h%x00%s", "HEAD..@{u}", "--"]),
+                    false, None,
+                ).await;
+                // The count remains usable if an incoming subject or object cannot be read.
+                if let Ok(incoming) = incoming {
+                    if incoming.ok {
+                        record["incoming"] = json!(incoming.text.lines().filter_map(|line| {
+                            let (sha, subject) = line.split_once('\0')?;
+                            Some(json!({"sha":sha,"subject":subject.chars()
+                                .filter(|c| !c.is_control()).take(200).collect::<String>()}))
+                        }).collect::<Vec<_>>());
+                    }
+                }
+            }
             checkouts.push(record);
         }
         snapshot["checkouts"] = json!(checkouts);
@@ -1690,28 +1843,26 @@ impl Git {
                 if !trees
                     .iter()
                     .any(|t| t["path"] == candidate && t["branch"] == record["checkout"]["branch"])
+                    || !statuses.contains_key(Path::new(candidate))
                 {
-                    return Err(refuse(
-                        "unknown_checkout",
-                        "The task worktree is missing or its branch changed.",
-                    ));
+                    snapshot["taskDiffs"][task] = json!({"files":[],"reason":"The task worktree is missing or its branch changed."});
+                    continue;
                 }
                 path = Path::new(candidate);
             }
             let mut revisions = vec![base.to_owned()];
             if removed {
-                revisions.push(
-                    record["integration"]["sourceHead"]
-                        .as_str()
-                        .filter(|s| valid_sha(s))
-                        .ok_or_else(|| {
-                            refuse(
-                                "unknown_checkout",
-                                "Removed worktree has no retained source revision.",
-                            )
-                        })?
-                        .to_owned(),
-                );
+                let Some(source) = record["integration"]["sourceHead"]
+                    .as_str()
+                    .filter(|s| valid_sha(s))
+                else {
+                    snapshot["taskDiffs"][task] = json!({
+                        "files": [],
+                        "reason": "The removed worktree has no retained source revision."
+                    });
+                    continue;
+                };
+                revisions.push(source.to_owned());
             }
             let key = (path.to_path_buf(), revisions.clone(), removed);
             if let Some(seen) = task_diffs.get(&key) {
@@ -1839,6 +1990,14 @@ impl Git {
                 for f in c["files"].as_array_mut().unwrap() {
                     if f["hunks"].as_array().is_some_and(|h| !h.is_empty()) {
                         f["hunks"] = json!([]);
+                        removed = true;
+                    }
+                }
+            }
+            for diff in snapshot["taskDiffs"].as_object_mut().unwrap().values_mut() {
+                for file in diff["files"].as_array_mut().unwrap() {
+                    if file["hunks"].as_array().is_some_and(|hunks| !hunks.is_empty()) {
+                        file["hunks"] = json!([]);
                         removed = true;
                     }
                 }
@@ -2073,13 +2232,80 @@ impl Git {
     /// `rebase` bring in remote commits the local branch lacks, as the owner chose. Never
     /// stashes, resets or force-pushes; a pull that stops at a conflict stays stopped for
     /// the owner, with Continue and an exact Abort.
+    async fn fetch_background(&mut self, root: &Path, state: &Path, p: &Value) -> Result<Value> {
+        if p.as_object().is_none_or(|fields| fields.len() != 1) {
+            return Err(refuse("invalid_request", "Background fetch only takes a registered project."));
+        }
+        let skipped = |reason| Ok(json!({"fetched":false,"reason":reason}));
+        let Some(_permit) = crate::native_resources::background_fetch() else {
+            return skipped("host_busy");
+        };
+        let Some(_repo) = Lock::try_long(state, &repo_lock(root), "git_in_progress",
+            "A background fetch of this repository is running. Try again when it finishes.")? else {
+            return skipped("busy");
+        };
+        if !self.is_repo(root).await? {
+            return skipped("no_repository");
+        }
+        let remotes = self.out(root, &["remote"]).await?;
+        let head = self.run(root, args(&["symbolic-ref", "--quiet", "HEAD"]), false, None).await?;
+        let upstream = if head.ok && head.text.trim().starts_with("refs/heads/") {
+            self.out(root, &["for-each-ref", "--format=%(upstream:remotename)", head.text.trim()]).await?
+        } else {
+            String::new()
+        };
+        let tracked = upstream.lines().next().filter(|name| !name.is_empty());
+        // A local branch upstream (.) is not a network destination.
+        let remote = tracked.unwrap_or("origin");
+        if !remotes.lines().any(|name| name == remote) {
+            return skipped("no_remote");
+        }
+        // A repository can supply an executable credential helper. Do not start
+        // a configured helper from the repository just because it was opened.
+        for scope in ["--local", "--worktree"] {
+            let helpers = self.run(root, args(&["config", scope, "--includes", "--get-regexp",
+                r"^credential(\..*)?\.helper$"]), false, None).await?;
+            if helpers.ok {
+                return skipped("repository_credential_helper");
+            }
+        }
+        // Unlike a manual fetch, this must only change tracking refs. Honor
+        // configured mappings if they are tracking-only, not mirror refspecs.
+        let key = format!("remote.{remote}.fetch");
+        let specs = self.run(root, args(&["config", "--null", "--get-all", &key]), false, None).await?;
+        if !specs.ok {
+            return skipped("no_tracking_refspec");
+        }
+        let specs = specs.text.split_terminator('\0').collect::<Vec<_>>();
+        let mut positive = false;
+        for spec in &specs {
+            if spec.starts_with('^') {
+                continue;
+            }
+            if !spec.split_once(':').is_some_and(|(source, dest)| {
+                source.trim_start_matches('+').starts_with("refs/heads/") && dest.starts_with("refs/remotes/")
+            }) {
+                return skipped("unsafe_tracking_refspec");
+            }
+            positive = true;
+        }
+        if !positive {
+            return skipped("no_tracking_refspec");
+        }
+        let mut argv = args(&["fetch", "--quiet", "--no-write-fetch-head", "--no-tags",
+            "--no-prune", "--no-prune-tags", "--no-recurse-submodules", "--no-auto-maintenance",
+            "--upload-pack=git-upload-pack", "--refmap=", "--", remote]);
+        argv.extend(specs.into_iter().map(str::to_owned));
+        let mut git = self.clone();
+        git.background_fetch = true;
+        git.checked(root, argv).await?;
+        Ok(json!({"fetched":true}))
+    }
+
     async fn pull(&mut self, path: &Path, p: &Value) -> Result<()> {
         let mode = p["mode"].as_str().unwrap_or("ff");
-        if !matches!(mode, "ff" | "merge" | "rebase") {
-            return Err(refuse(
-                "unsupported_action",
-                "Choose merge or rebase for this pull.",
-            ));
+        if !matches!(mode, "ff" | "merge") {
+            return Err(refuse("unsupported_action", "Workspace pulls fast-forward or merge; they do not rebase."));
         }
         if !self.operation(path).await?.is_null() {
             return Err(refuse("operation_in_progress", OPERATION_OPEN));
@@ -2101,20 +2327,17 @@ impl Git {
                 "No upstream is configured. Configure a remote and tracking branch before pulling.",
             ));
         }
-        if mode == "ff" {
-            return self.checked(path, args(&["pull", "--ff-only"])).await;
-        }
         // An abort restores HEAD, the index and every tracked file exactly only when none
         // of them had uncommitted changes; Git keeps untracked files and refuses to
         // overwrite one.
         if self.tracked_dirty(path).await? {
-            return Err(refuse("dirty_checkout", "This checkout has uncommitted changes. Commit them first; Cortex does not stash, and a merge or rebase over uncommitted changes could not be aborted exactly. Nothing was pulled."));
+            return Err(refuse("dirty_checkout", "This checkout has uncommitted changes. Commit them first; Cortex does not stash, and a merge over uncommitted changes could not be aborted exactly. Nothing was pulled."));
         }
         // Command-line options win over pull.rebase, pull.ff and the autostash settings.
         let argv: &[&str] = if mode == "merge" {
             &["pull", "--no-rebase", "--ff", "--no-edit", "--no-autostash"]
         } else {
-            &["pull", "--rebase", "--no-autostash"]
+            &["pull", "--no-rebase", "--ff-only", "--no-autostash"]
         };
         let out = self.run(path, args(argv), false, None).await?;
         let stopped = self.operation(path).await?;
@@ -2128,7 +2351,7 @@ impl Git {
     }
     /// A merge a task's update or integration left in its checkout is finished or aborted
     /// from the task, which keeps its record in step.
-    async fn held_by_task(
+    pub(super) async fn held_by_task(
         &mut self,
         root: &Path,
         project: &str,
@@ -2144,6 +2367,7 @@ impl Git {
             .flat_map(|m| m.iter())
         {
             let retained = record["merge"].is_object()
+                && record["merge"]["pull"] != true
                 && record["merge"]["finished"] != true
                 && matches!(
                     record["conflict"].as_str(),
@@ -2395,6 +2619,9 @@ impl Git {
         p: &Value,
     ) -> Result<Value> {
         let action = string(p, "action")?;
+        if action == "fetch_background" {
+            return self.fetch_background(root, state, p).await;
+        }
         // The owner's own action, Git or not (a draft, an untracked file removed), is
         // never followed by a reused snapshot from before it.
         let _invalidate = snapshot_reuse::OnDrop;
@@ -2450,6 +2677,11 @@ impl Git {
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{project}:main"));
         let path = self.resolve(root, project, &wanted).await?;
+        if path == root && action != "draft"
+            && super::pull_handoff::active(&super::pull_handoff::read(state, project, root)?)
+        {
+            return Err(super::pull_handoff::busy());
+        }
         if let Some(task) = p["taskId"].as_str() {
             if let Some(binding) = super::context::owned_checkout(root, project, task)? {
                 if binding.id != wanted || binding.path != path {
@@ -2464,7 +2696,9 @@ impl Git {
                 None => None,
             }
         } else { None };
-        if bound.is_some() && action != "draft" {
+        // Pull can merge on a stale count and touches the index and worktree.
+        // Protect a managed writer in the shared project folder too.
+        if (bound.is_some() && action != "draft") || matches!(action, "pull" | "pull_abort" | "pull_continue") {
             super::context::require_idle_checkout(root, project, &path)?;
         }
         match action {
@@ -2618,7 +2852,19 @@ impl Git {
                 product["drafts"].as_object_mut().unwrap().remove(&wanted);
                 settings::write_json(&product_path(state, project)?, &product)?;
             }
-            "pull" => self.pull(&path, p).await?,
+            "pull" => {
+                let source = if path == root && p["mode"] == "merge" {
+                    self.out(&path, &["rev-parse", "--verify", "HEAD"]).await.ok()
+                } else { None };
+                let result = self.pull(&path, p).await;
+                if let Some(source) = source.filter(|_| result.as_ref().is_err_and(|e| e.code == "pull_conflict")) {
+                    // Failure to bind an exact, bounded manifest does not undo the
+                    // Git conflict or authorize a later handoff of different input.
+                    let _ = super::pull_handoff::remember(state, project, root, p, source.trim(), self).await;
+                }
+                result?;
+                if path == root { super::pull_handoff::save(state, project, root, &Value::Null)?; }
+            }
             "pull_continue" | "pull_abort" => {
                 self.held_by_task(root, project, state, &path).await?;
                 if action == "pull_abort" {
@@ -2626,6 +2872,7 @@ impl Git {
                 } else {
                     self.pull_continue(&path).await?;
                 }
+                if path == root { super::pull_handoff::save(state, project, root, &Value::Null)?; }
             }
             "push" => {
                 let branch = p["branch"].as_str().unwrap_or("");
@@ -2918,6 +3165,30 @@ mod tests {
             "{}",
             push.message
         );
+        // Git's porcelain format puts the rejection reason on stdout.
+        let porcelain = std::process::Command::new("git")
+            .args(["push", "--porcelain", "--", "origin", "main"])
+            .current_dir(&b).env("LC_ALL", "C").env("GIT_TERMINAL_PROMPT", "0")
+            .output().unwrap();
+        assert!(!porcelain.status.success());
+        let diagnostic = format!("{}\n{}", String::from_utf8_lossy(&porcelain.stderr), String::from_utf8_lossy(&porcelain.stdout));
+        assert_eq!(failure("push", &diagnostic).code, "push_not_fast_forward");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let actual = runtime.block_on(async {
+            Git::new().out(&b, &["push", "--porcelain", "--no-follow-tags", "--", "origin", "main:refs/heads/main"]).await.err().unwrap()
+        });
+        assert_eq!(actual.code, "push_not_fast_forward", "{}", actual.message);
+        assert!(actual.message.contains("Reason:"));
+        let success = runtime.block_on(async {
+            Git::new().out(&a, &["push", "--porcelain", "--", "origin", "main:refs/heads/main"]).await
+        });
+        assert!(success.is_ok());
+        let missing = base.join("missing.git");
+        let unreachable = runtime.block_on(async {
+            Git::new().out(&a, &["push", "--porcelain", "--", missing.to_str().unwrap(), "main:refs/heads/main"]).await.err().unwrap()
+        });
+        assert_eq!(unreachable.code, "remote_unreachable");
+        assert!(unreachable.message.contains("Reason:"));
         git(&b, &["fetch", "-q"]);
         let pull = failure("pull", &refused_stderr(&b, &["pull", "--ff-only"]));
         assert_eq!(pull.code, "pull_not_fast_forward", "{}", pull.message);
@@ -2939,6 +3210,15 @@ mod tests {
             assert_eq!(refused.code, code, "{}", refused.message);
             assert!(!refused.message.contains("policy says no") && !refused.message.contains("GH006"));
         }
+        // Exercise the service path with a remote hook containing fake credentials.
+        let token = format!("ghp_{}", "z".repeat(25));
+        fs::write(&hook, format!("#!/bin/sh\necho 'denied {token} https://user:pass@example.invalid/repo' >&2\nexit 1\n")).unwrap();
+        let actual = runtime.block_on(async {
+            Git::new().out(&a, &["push", "--porcelain", "--", "origin", "main:refs/heads/main"]).await.err().unwrap()
+        });
+        assert_eq!(actual.code, "git_hook_rejected");
+        assert!(actual.message.contains("Reason:") && actual.message.contains("https://***@example.invalid"));
+        assert!(!actual.message.contains(&token) && !actual.message.contains("user:pass"));
         let gone = failure(
             "push",
             &refused_stderr(
@@ -3031,6 +3311,18 @@ mod tests {
         );
         let refused = g.out(&gone, &["status"]).await.unwrap_err();
         assert_eq!(refused.code, "checkout_missing");
+        fs::create_dir(&gone).unwrap();
+        fs::write(gone.join("unrelated.txt"), "not part of the checkout\n").unwrap();
+        let context = json!({"tasks":{"stale":{"baseRevision":"HEAD","checkout":{
+            "kind":"worktree","path":gone,"branch":"side"}}}});
+        let snapshot = g.snapshot(&root, "p", &state, Some(&context)).await.unwrap();
+        assert_eq!(snapshot["openBranch"], "main");
+        assert_eq!(snapshot["commits"].as_array().unwrap().len(), 1);
+        assert_eq!(snapshot["checkouts"][1]["unavailable"], true);
+        assert_eq!(snapshot["checkouts"][1]["files"], json!([]));
+        assert!(snapshot["taskDiffs"]["stale"]["reason"].is_string());
+        let id = snapshot["checkouts"][1]["id"].as_str().unwrap();
+        assert_eq!(g.resolve(&root, "p", id).await.unwrap_err().code, "checkout_missing");
         fs::remove_dir_all(base).unwrap();
     }
     /// Tasks of one folder on one base revision share a single diff and status read,
@@ -3425,6 +3717,68 @@ mod tests {
         );
         fs::remove_dir_all(base).unwrap();
     }
+    #[tokio::test]
+    async fn stale_task_checkout_does_not_hide_project_git() {
+        let root = std::env::temp_dir().join(format!("cw-stale-checkout-{}", settings::unique()));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        git(&root, &["init", "-b", "main"]);
+        fs::write(root.join("base.txt"), "base\n").unwrap();
+        git(&root, &["add", "base.txt"]);
+        git(&root, &["commit", "-m", "initial"]);
+        let context = json!({"tasks":{
+            "lost":{"baseRevision":"HEAD","checkout":{
+                "kind":"worktree","path":root.join("missing"),"branch":"gone"}},
+            "removed":{"baseRevision":"HEAD","checkout":{
+                "kind":"worktree","path":root.join("removed"),"branch":"gone"},
+                "integration":{"worktreeCleanup":"removed"}}
+        }});
+        let snapshot = Git::new().snapshot(&root, "p", &root, Some(&context)).await.unwrap();
+        assert_eq!(snapshot["openBranch"], "main");
+        assert_eq!(snapshot["checkouts"][0]["id"], "p:main");
+        assert_eq!(snapshot["commits"].as_array().unwrap().len(), 1);
+        assert_eq!(snapshot["taskDiffs"]["lost"]["reason"], "The task worktree is missing or its branch changed.");
+        assert_eq!(snapshot["taskDiffs"]["removed"]["reason"], "The removed worktree has no retained source revision.");
+    }
+
+    #[tokio::test]
+    async fn repeated_task_previews_can_exceed_frame_without_hiding_git() {
+        let root = std::env::temp_dir().join(format!("cw-task-previews-{}", settings::unique()));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        git(&root, &["init", "-b", "main"]);
+        fs::write(root.join("base.txt"), "before\n").unwrap();
+        git(&root, &["add", "base.txt"]);
+        git(&root, &["commit", "-m", "initial"]);
+        let line = format!("changed {}\n", "padding ".repeat(400));
+        fs::write(root.join("base.txt"), line.repeat(40)).unwrap();
+        const TASKS: usize = 80;
+        let tasks = (0..TASKS)
+            .map(|number| (format!("task-{number}"), json!({"baseRevision":"HEAD","checkout":{"kind":"main"}})))
+            .collect::<serde_json::Map<_, _>>();
+        let context = json!({"tasks":tasks});
+        let snapshot = Git::new().snapshot(&root, "p", &root, Some(&context)).await.unwrap();
+        assert_eq!(snapshot["openBranch"], "main");
+        assert_eq!(snapshot["taskDiffs"].as_object().unwrap().len(), TASKS);
+        let file = &snapshot["taskDiffs"]["task-0"]["files"][0];
+        assert_eq!(file["path"], "base.txt");
+        assert_eq!(file["add"], 40);
+        assert_eq!(file["hunks"], json!([]));
+        assert!(serde_json::to_vec(&snapshot).unwrap().len() <= FRAME_BUDGET);
+    }
+
     /// A working tree whose diff is larger than a frame must neither stall until the Git
     /// timeout nor fail the snapshot: hunks are dropped, counts stay, and the cleanliness
     /// check used by archive never builds the diff at all.
@@ -3525,6 +3879,27 @@ fn clean_remote(url: &str) -> String {
     }
     text.to_owned()
 }
+fn parse_worktrees(text: &str) -> Vec<Value> {
+    let mut result = Vec::new();
+    let mut entry = json!({});
+    for field in text.split('\0') {
+        if field.is_empty() {
+            if entry.get("path").is_some() {
+                result.push(std::mem::replace(&mut entry, json!({})));
+            }
+        } else if let Some(path) = field.strip_prefix("worktree ") {
+            entry["path"] = json!(path);
+        } else if let Some(branch) = field.strip_prefix("branch refs/heads/") {
+            entry["branch"] = json!(branch);
+        } else if field == "detached" {
+            entry["branch"] = json!("");
+        } else if field == "prunable" || field.starts_with("prunable ") {
+            entry["prunable"] = json!(true);
+        }
+    }
+    result
+}
+
 fn checkout_id(project: &str, path: &str, main: bool) -> String {
     if main {
         format!("{project}:main")

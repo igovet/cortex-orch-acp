@@ -737,6 +737,9 @@ pub async fn run(
             }
             return Ok(json!({"done":true}));
         }
+        "resolve_block" | "finish_merge" | "abort_merge" if record["merge"]["pull"] == true => {
+            return Err(refuse("project_pull_conflict", "Manage this pull from the project's Git tab."));
+        }
         "resolve_block" => {
             return super::task_resolution::resolve_block(
                 root,

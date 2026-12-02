@@ -93,6 +93,7 @@ pub(crate) fn supports(stage: Option<&str>, name: &str) -> bool {
     }
     match name {
         "read_skill"
+        | "list_project_skills"
         | "read_batch"
         | "ask_question"
         | "user_question_request"
@@ -114,6 +115,7 @@ pub(crate) fn supports(stage: Option<&str>, name: &str) -> bool {
         "result_submit" | "command_wait" | "external_job_wait" => {
             matches!(stage, Some("execution" | "review"))
         }
+        cortex_core::scheduler::policy::SHARED_FILE_COORDINATION => stage == Some("execution"),
         _ => {
             crate::native_documents::supports(name)
                 || crate::native_access::supports(name)
@@ -236,8 +238,13 @@ pub(crate) fn compose(name: &str, stage: Option<&str>, engine: EngineKind) -> Co
     } else {
         "`tools_discover`"
     };
+    if tools.iter().any(|tool| tool["name"] == "project_read") {
+        text.push_str("\nFor a reference to a project skill, use only the startup Project skills catalogue for this execution checkout. Match the owner's request to the listed names and descriptions. When the catalogue continues, use the advertised list_project_skills tool to complete the selection before deciding a match is missing or ambiguous. Read the selected entry through the advertised read_skill tool. An empty catalogue means project skills are unavailable in this session. Never search for skills in the checkout, HOME, global engine skill directories, sibling projects or other checkouts. If a request to use a skill does not identify a unique published match, or the request leaves using an existing skill versus creating one unclear, ask one focused owner question through the advertised question route. This applies in every language. Use an explicitly selected bundled skill through its role-approved read_skill entry.\n");
+    } else {
+        text.push_str("\nUse only the bundled skill entries available to this role through read_skill. Do not look for other skills in HOME, global engine skill directories, or other projects.\n");
+    }
     text.push_str(&format!(
-        "\nUse {discovery} only for the Cortex server's active tools and schemas. For external MCP tools, including code indexes, use the engine's tool list or search if offered. Read the tool's live description and schema and use the exact name advertised by the engine. Do not substitute the Cortex namespace or infer a tool name from a display title. If the external tool is not advertised, fall back to authorized project reads where available and report the limitation. Do not guess a tool name.\n\nAfter a JSON parsing error, split a large edit into smaller independent changes.\n"
+        "\nUse {discovery} only for the Cortex server's active tools and schemas. For external MCP tools, including code indexes, use the engine's tool list or search if offered. Read the tool's live description and schema and use the exact name advertised by the engine. Do not substitute the Cortex namespace or infer a tool name from a display title. If the code index offers no text search, search the task checkout with rg or grep through command_run where available. For other missing external tools, use authorized project reads where available. Do not guess a tool name.\n\nAfter a JSON parsing error, split a large edit into smaller independent changes.\n"
     ));
     if engine == EngineKind::Codex {
         let start = text.len();
@@ -421,6 +428,22 @@ mod tests {
         assert!(text.ends_with(TOOL_CALLS_ONLY_AGAIN));
         assert!(append_competencies(&mut text, &["unknown".to_owned()]).is_err());
     }
+    #[test]
+    fn skill_selection_guidance_uses_checkout_catalogue_and_role_boundary() {
+        for engine in [EngineKind::Claude, EngineKind::Codex, EngineKind::OpenCode] {
+            for (name, stage) in [("orchestrator", None), ("worker-general", Some("execution"))] {
+                let instructions = compose(name, stage, engine).unwrap();
+                assert!(instructions.contains("Project skills catalogue for this execution checkout"));
+                assert!(instructions.contains("Never search for skills in the checkout, HOME"));
+                assert!(instructions.contains("ask one focused owner question"));
+                assert!(instructions.contains("explicitly selected bundled skill"));
+            }
+            let consultant = compose("worker-senior-consultant", Some("execution"), engine).unwrap();
+            assert!(consultant.contains("Use only the bundled skill entries available to this role"));
+            assert!(!consultant.contains("Project skills catalogue for this execution checkout"));
+        }
+    }
+
     #[test]
     fn owner_language_reminder_is_only_in_coordinator_instructions() {
         let reminder = "Use the current selection only for prose in the coordinator chat feed";

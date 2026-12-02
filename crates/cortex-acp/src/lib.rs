@@ -969,7 +969,7 @@ fn prompt_text(blocks: &Value) -> io::Result<String> {
                 .ok_or_else(|| invalid("invalid_prompt"))?,
         );
     }
-    if text.trim().is_empty() || text.chars().count() > 32_000 {
+    if text.trim().is_empty() || text.chars().count() > workspace_protocol::TEXT_CHARACTERS {
         return Err(invalid("invalid_prompt"));
     }
     Ok(text)

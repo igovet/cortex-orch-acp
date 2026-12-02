@@ -19,6 +19,10 @@ receipt, pending question, resume phase and `WAITING_USER` transition before
 contacting the ACP client. Supported clients receive the existing elicitation
 form; other clients receive the question and options as ordinary chat text.
 A declined, cancelled or timed-out elicitation leaves the question open.
+In Workspace, resuming a task paused on a question restores the same wait;
+it does not start another engine turn. Decision history is paged by both card
+count and encoded bytes so long answers do not hide the next question. The
+cursor stays tied to one decision revision, and each card is returned whole.
 For a normal coordinator or worker question, the asker supplies one recommended
 option by its 1-based position, independently for each member of a batch.
 Cortex refuses a missing or out-of-list recommendation before opening the
@@ -288,28 +292,67 @@ coordinator at once, without waiting for the workers or restarting unaffected on
 The Workspace service runs one serial steering turn beside the active workers on the
 existing coordinator route. In it the coordinator can answer in the conversation,
 submit `steer_plan` to add, edit or explicitly cancel steps no worker has
-claimed, or send instructions to one exact live worker attempt. For Codex,
-the tool start identifies `steer_worker`. The following approval can carry
-only the matching call ID. Workspace uses that identity to apply the
-coordinator's tool permissions before the guidance reaches the broker. Prefer a
+claimed, send instructions to one exact live worker attempt, or stop a running
+execution worker when the owner message calls for replanning. For Codex,
+Workspace can correlate a tool start and its matching approval by call ID.
+The pinned adapter can also ask for a standalone Cortex approval before naming
+any tool. Workspace admits only a matching, session-bound one-time approval for
+the authenticated live steering coordinator. The gateway still checks the exact
+call. Later owner messages can amend the same running plan without restarting
+unaffected workers or discarding completed results. Prefer a
 targeted amendment: the runtime carries unmentioned steps, prior outcomes and
-verification from the current plan. The full-plan form still treats omitted
-unclaimed steps as cancellations. A new step can take on a deferred outcome
+verification from the current plan. In targeted upserts, omit routing fields:
+existing steps retain their route and new steps use automatic routing. The full
+plan retains existing routing exactly and treats omitted unclaimed steps as
+cancellations. Route changes belong to ordinary planning, not live steering. A new step can take on a deferred outcome
 without rewriting its statement. The runtime rechecks the plan digest,
 dependency graph, scope and `deny-write` rules before admitting any amendment.
 The execution revision, existing attempts and results are kept, and the
-scheduler picks up the amended work. A tool refusal is not a plan change. Targeted guidance reuses cancel-and-next-prompt on that worker's own
+scheduler picks up the amended work. The accepted change is published to the
+visible plan without waiting for those workers to finish. A tool refusal is not
+a plan change. If a source-bound amendment is refused and not corrected in the
+same turn, its owner message stays pending for the normal boundary even when
+there is a visible reply. Targeted guidance reuses cancel-and-next-prompt on that worker's own
 session, never overlaps prompts and never cancels siblings. Repeated stable action keys
 and identical instructions are deduplicated, and guidance for a completed or foreign
 attempt is refused. The queue receipt is not delivery; a replacement attempt does not
-inherit it. The steering turn is offered only read tools and the two steering tools:
+inherit it. The steering turn offers only read and steering tools:
 no planning, finalization, command, file-mutation or external-MCP lane, and steering
 prose never grants an assignment, route, approval or write reservation. Delivery
 requires both a normal `end_turn` and a committed, nonblank conversation reply
-from that exact handoff. A limit stop, empty reply, failed transcript write or
+from that exact handoff. The reply deadline starts after the session is admitted
+and configured, so a wait for the shared engine startup slot cannot consume
+the reply budget. A limit stop, empty reply, failed transcript write or
 timed-out reply does not clear the pending input. The service does not retry the
 same live handoff; newer input can start a separate turn without replaying the
-earlier one. Unconfirmed input stays pending for the safe boundary.
+earlier one. A failed turn does not strand later input outside its handoff page.
+Unconfirmed input stays pending for the safe boundary. A visible reply confirms
+that the live coordinator received the message. An accepted plan amendment or
+queued worker instruction identifies the corresponding action for that message.
+When the live turn replies only in chat, the ordinary coordinator receives
+the owner's original words before completion. It can act on the instruction
+or finish after addressing an informational message.
+
+### Stop a worker to replan
+
+The coordinator uses `steer_worker_stop` on an exact node, assignment and attempt
+from the current live steering turn. The runtime binds the stop to the owner
+message delivered in that turn, refuses stale or finished attempts, and revokes
+the target's channel and cancels its waits in the same transaction as the stop
+record. A stop request is not proof of process exit. The runtime signals the
+managed session and its supervised commands and checks for terminal command
+receipts before releasing the reservation. Unconfirmed termination stays
+unconfirmed; it is not permission to start a replacement. The stop does not
+cancel an external job that the worker was only observing, or undo external
+effects already made.
+
+Unrelated running workers are not interrupted by the stop. New claims pause,
+and when the runtime reaches the safe boundary, it returns to ordinary planning
+with the owner message, prior outcomes and attempt history. The stopped work has
+no accepted result. Files are not rolled back; the next plan must account for
+any changes already made. Independent review and runtime verification still
+apply. The Workspace worker card shows **Stopped by coordinator** and the
+recorded reason once settlement is confirmed.
 
 The live reply deadline is ten minutes after route resolution. Expiry fences
 the steering channel without stopping workers. The service retains supervision

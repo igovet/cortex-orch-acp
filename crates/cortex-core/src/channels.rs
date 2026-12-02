@@ -34,6 +34,7 @@ pub enum Principal<'a> {
     Coordinator,
     ActiveSteering,
     OwnerDecision { obstacle: &'a str },
+    Handoff { node: &'a str },
     Worker { assignment: &'a str },
 }
 /// Worker assignments must already be claimed by the scheduler. Never replay a
@@ -49,6 +50,10 @@ pub fn issue_tx(
     let steering = matches!(who, Principal::ActiveSteering);
     let decision = match who {
         Principal::OwnerDecision { obstacle } => Some(obstacle),
+        _ => None,
+    };
+    let handoff = match who {
+        Principal::Handoff { node } => Some(node),
         _ => None,
     };
     let (role, profile, assignment) = match who {
@@ -70,6 +75,13 @@ pub fn issue_tx(
             let trigger = crate::lifecycle::obstacles::decision_trigger(db, task, Some(obstacle))?;
             if trigger.is_none_or(|trigger| trigger.started) {
                 return refuse("owner_decision_not_current");
+            }
+            ("coordinator", "orchestrator".to_owned(), None)
+        }
+        Principal::Handoff { node } => {
+            let trigger = crate::lifecycle::obstacles::handoff_trigger(db, task)?;
+            if trigger.is_none_or(|trigger| trigger.node != node) {
+                return refuse("handoff_not_current");
             }
             ("coordinator", "orchestrator".to_owned(), None)
         }
@@ -121,6 +133,13 @@ pub fn issue_tx(
         crate::lifecycle::event_tx(db, task, "OWNER_DECISION_COORDINATOR_STARTED",
             serde_json::json!({"channel_id":channel_id,"obstacle":obstacle,"revision":revision}))?;
     }
+    if let Some(node) = handoff {
+        let assignment: Option<String> = db.query_row(
+            "SELECT assignment_ref FROM runtime_nodes WHERE task_id=? AND revision=? AND node_id=?",
+            (task, revision, node), |r| r.get(0)).optional()?;
+        crate::lifecycle::event_tx(db, task, "HANDOFF_COORDINATOR_STARTED",
+            serde_json::json!({"channel_id":channel_id,"node":node,"assignment_ref":assignment,"revision":revision}))?;
+    }
     Ok(Credential { channel_id, secret })
 }
 fn equal(a: &str, b: &str) -> bool {
@@ -141,7 +160,10 @@ pub fn authenticate(
              THEN 'active_steering'
              WHEN c.role='coordinator' AND EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=c.task_id
                  AND e.type='OWNER_DECISION_COORDINATOR_STARTED' AND json_extract(e.payload_json,'$.channel_id')=c.channel_id)
-             THEN 'owner_decision' ELSE n.stage END,
+             THEN 'owner_decision'
+             WHEN c.role='coordinator' AND EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=c.task_id
+                 AND e.type='HANDOFF_COORDINATOR_STARTED' AND json_extract(e.payload_json,'$.channel_id')=c.channel_id)
+             THEN 'handoff' ELSE n.stage END,
         CASE WHEN c.role='worker' THEN p.idempotency_key END,p.engine_session_ref,p.step,p.status,t.state,
         EXISTS(SELECT 1 FROM runtime_events e, json_each(e.payload_json,'$.plan.tasks') j
           WHERE e.id=(SELECT max(p.id) FROM runtime_events p WHERE p.task_id=n.task_id
@@ -167,7 +189,9 @@ pub fn authenticate(
         return refuse("channel_authority_refused");
     }
     let state: TaskState = state.parse().map_err(CoreError::Refused)?;
-    let permitted = if matches!(
+    let permitted = if matches!(identity.stage.as_deref(), Some("handoff")) {
+        state == TaskState::Executing
+    } else if matches!(
         identity.stage.as_deref(),
         Some(crate::lifecycle::steering::ACTIVE_STAGE | crate::lifecycle::obstacles::DECISION_STAGE)
     ) {

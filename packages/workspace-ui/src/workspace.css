@@ -967,6 +967,7 @@ input.chk { margin-top: 1px; }
 .ws-msg-tools { display: flex; justify-content: flex-start; min-width: 0; margin-top: -9px; color: var(--fg-3); }
 .ws-msg-tools.end { align-self: flex-end; justify-content: flex-end; }
 .brief .meta { flex-wrap: wrap; row-gap: 4px; }
+.ws-saved-description { white-space: pre-wrap; overflow-wrap: anywhere; }
 :is(.brief .meta, .rcard-h) > .ws-copy-src { margin-left: auto; }
 .rcard-h > .r + .ws-copy-src { margin-left: 0; }
 /* The worker's result ends its feed: a card, not a disclosure. */
@@ -1018,6 +1019,10 @@ body[data-tab="conversation"] .task-body { grid-template-columns: minmax(0, 1fr)
    A working status, which can last for hours, turns slowly; a wait for a reply (`ws-wait`, and the words of a loading
    list or page) turns briskly. A parked tab and a hidden window pause every one of them. */
 .spin { animation: spin 2.4s steps(12, end) infinite; will-change: transform; }
+/* Keep the small working arc in a fixed viewport: step the stroke, not a composited CSS mask. */
+.i.ws-loader { background: none; -webkit-mask: none; mask: none; overflow: hidden; }
+.ws-loader.spin { animation-name: ws-loader-turn; will-change: auto; }
+@keyframes ws-loader-turn { from { stroke-dashoffset: 0; } to { stroke-dashoffset: -12; } }
 .ws-loading .spin, .spin.ws-wait { animation-duration: .9s; }
 .typing .tick { animation: none; }
 .shimmer { background: none; -webkit-text-fill-color: currentColor; will-change: opacity; animation: ws-pulse 1.2s ease-in-out infinite alternate; }
@@ -1402,8 +1407,8 @@ button.step-t { text-align: left; font: inherit; }
 .mc > .mc-effect { padding: 12px 12px 0; font-size: var(--t-cap); line-height: 16px; color: var(--fg-2); overflow-wrap: anywhere; }
 .mc > .mc-effect strong { font-weight: 500; color: var(--fg); }
 .mc > .mc-field > textarea { min-height: 46px; padding: 12px 12px 0; }
-/* When editing, one native textarea paints both text and caret, including wrapped lines and IME text.
-   Markdown styling is a read-only view of the unfocused draft; it never supplies caret geometry. */
+/* The mirror never supplies caret geometry. While editing, the textarea paints every glyph and the caret;
+   the mirror supplies only decorations that do not alter the layout. */
 .mc-field { position: relative; min-width: 0; }
 .mc-field > textarea { position: relative; color: transparent; -webkit-text-fill-color: transparent; caret-color: var(--fg); }
 .mc-field > textarea::placeholder { color: var(--fg-3); -webkit-text-fill-color: var(--fg-3); }
@@ -1412,6 +1417,19 @@ button.step-t { text-align: left; font: inherit; }
 .mc-mirror { position: absolute; inset: 0; margin: 0; overflow: hidden; border: 0 solid transparent; white-space: pre-wrap; overflow-wrap: break-word; color: var(--fg); pointer-events: none; user-select: none; -webkit-user-select: none; }
 .mc-field[data-editing] > textarea, .mc-field[data-composing] > textarea { color: var(--fg); -webkit-text-fill-color: var(--fg); }
 .mc-field[data-editing] > .mc-mirror, .mc-field[data-composing] > .mc-mirror { visibility: hidden; }
+/* A very long draft is plain text: the field draws it and the Markdown layer is left out (markdown-field.tsx, MIRROR_MAX_CHARS). */
+.mc-field[data-large] > textarea { color: var(--fg); -webkit-text-fill-color: var(--fg); }
+.mc-field[data-large] > .mc-mirror { display: none; }
+.ws-att-size { color: var(--fg-3); font-size: .85em; white-space: nowrap; flex: none; margin-inline-start: 6px; }
+.ws-attachment-text { margin: 0; padding: 16px 20px; max-width: min(90vw, 960px); max-height: 80vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-family: var(--mono, monospace); font-size: var(--t-sec, 13px); background: var(--bg-1, var(--bg)); color: var(--fg); border-radius: var(--r-ctl, 8px); }
+.ws-attachment-note { margin: 8px 0 0; color: var(--fg-2); font-size: var(--t-sec, 13px); text-align: center; }
+/* Keep syntax visible as editable text. Draw just the rule, code box or slash decoration behind it, not a second copy of the glyphs. */
+.mc-field[data-editing]:not([data-composing]) > .mc-mirror :is(.md-code, .md-hr, .md-slash) { visibility: visible; color: transparent; }
+.mc-field[data-editing]:not([data-composing]) > .mc-mirror :is(.md-code, .md-hr) > span { visibility: hidden; }
+.mc-mirror .md-slash { border-radius: 4px; }
+.mc-mirror .md-slash-skill { background: color-mix(in srgb, var(--primary) 22%, transparent); color: var(--primary); }
+.mc-mirror .md-slash-command { background: var(--md-chip); }
+.mc-mirror .md-slash-unknown { text-decoration: underline wavy var(--fg-3); text-underline-offset: 2px; }
 .mc-mirror .md-mark { color: var(--fg-3); }
 .mc-mirror :is(.md-bullet, .md-lang) { color: var(--fg-2); }
 .mc-mirror :is(.md-strong, .md-h, .md-th) { -webkit-text-stroke: .035em currentColor; }
@@ -1427,7 +1445,7 @@ button.step-t { text-align: left; font: inherit; }
 .mc-mirror .md-box.md-first.md-last { box-shadow: var(--md-edge), inset 0 1px 0 var(--md-line), inset 0 -1px 0 var(--md-line); }
 .mc-mirror .md-box-code { background: var(--md-tint); }
 .mc-mirror .md-box-quote { color: var(--fg-2); }
-.mc-mirror .md-box-quote .md-code { background: var(--md-tint); }
+.mc-mirror .md-box-quote.md-code { background: var(--md-tint); }
 .mc .c-bar { gap: 8px; row-gap: 8px; min-height: 0; padding: 8px 12px 12px; font-size: var(--t-sec); }
 .mc .mc-tools, .mc .c-bar > .c-route, .mc .c-bar > .c-end { gap: 8px; }
 .mc .mc-tools { display: flex; align-items: center; flex: none; }

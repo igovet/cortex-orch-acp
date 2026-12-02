@@ -5,6 +5,13 @@ mod hermetic;
 mod command_acceptance;
 #[path = "../../cortex-engine/src/bin/fake-engine.rs"]
 mod peer;
+/// The Release journeys' gate. Test hook: `CORTEX_TEST_RELEASE_JOURNEYS_UNAVAILABLE=1`
+/// makes only these journeys see the verification sandbox as unavailable, to observe
+/// how the explicit and the default (aggregate) invocation report it. Every other
+/// case keeps the real observation.
+fn release_journey_verification_available(root: &std::path::Path) -> bool {
+    std::env::var_os("CORTEX_TEST_RELEASE_JOURNEYS_UNAVAILABLE").is_none() && verification_available(root)
+}
 fn verification_available(root: &std::path::Path) -> bool {
     match workspace_service::native_command_supervisor::observe_command_view(root, "read_only") {
         Ok(()) => true,
@@ -34,10 +41,10 @@ use workspace_service::native_sessions::{NativeHost, SessionRole, SessionRoute};
 struct Project(PathBuf);
 impl Project {
     fn new() -> Self {
-        Self::new_at(
-            &std::env::temp_dir(),
-            "native-session-long-project-path-regression",
-        )
+        Self::new_temp("native-session-long-project-path-regression")
+    }
+    fn new_temp(prefix: &str) -> Self {
+        Self::new_at(&std::env::temp_dir(), prefix)
     }
     fn new_at(parent: &std::path::Path, prefix: &str) -> Self {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -49,7 +56,17 @@ impl Project {
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&path)
-            .unwrap();
+            .unwrap_or_else(|err| {
+                use std::os::unix::fs::MetadataExt;
+                let parent_metadata =
+                    std::fs::metadata(parent).map(|meta| (meta.mode(), meta.uid(), meta.gid()));
+                panic!(
+                    "cannot create fixture {} under {} (parent mode/uid/gid: {:?}): {err}",
+                    path.display(),
+                    parent.display(),
+                    parent_metadata.map(|(mode, uid, gid)| (format!("{mode:#o}"), uid, gid)),
+                );
+            });
         Self(path)
     }
     fn key(&self) -> ProjectKey {
@@ -989,7 +1006,20 @@ async fn document_tools_through_engine_and_relay() {
 async fn channel_source_project_and_commands() {
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
-    let p = Project::new();
+    let scratch = Project::new_temp("cw-src");
+    let p = Project::new_at(&scratch.0, "source-command-project");
+    // The verifier may grant writes only under its private TMPDIR.
+    let outside = Project::new_at(&scratch.0, "cw-src-outside");
+    let outside_root = outside
+        .0
+        .canonicalize()
+        .unwrap_or_else(|err| panic!("cannot resolve fixture {}: {err}", outside.0.display()));
+    // Development grants shared temp writes under /tmp and /var/tmp, not
+    // arbitrary directories beside the checkout.
+    let outside_is_shared_temp = ["/tmp", "/var/tmp"]
+        .into_iter()
+        .filter_map(|root| std::path::Path::new(root).canonicalize().ok())
+        .any(|root| outside_root.starts_with(root));
     std::fs::create_dir(p.0.join("src")).unwrap();
     std::fs::write(p.0.join("src/value"), "one\ntwo\n").unwrap();
     std::fs::write(p.0.join("src/large"), "x".repeat(70000)).unwrap();
@@ -1042,7 +1072,7 @@ async fn channel_source_project_and_commands() {
     let image_file = source_dir.join(".source_blocks/image.bin");
     std::fs::write(&image_file, image).unwrap();
     std::fs::set_permissions(&image_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    s.write(|db|{
+    let steering_id = s.write(|db|{
         db.execute("INSERT INTO reports VALUES (?,'t','source',?,'fixture')",(source,format!("{source}.md")))?;
         db.execute("INSERT INTO editions(report_id,title,summary,author,updated_at,digest,size_bytes) VALUES (?,'Input','Input','user','fixture',?,?)",rusqlite::params![source,hash,body.len() as i64])?;
         db.execute("INSERT INTO source_revisions VALUES ('t',1,'client','message',?,'[]')",[source])?;
@@ -1060,7 +1090,8 @@ async fn channel_source_project_and_commands() {
         db.execute("INSERT INTO source_revisions VALUES ('t',2,'client','large','r_222222222222','[]')",[])?;
         db.execute("INSERT INTO source_blocks VALUES ('t',?,1,'resource_link',NULL,'gone',?,NULL,NULL,'reference_only',NULL,'user_direct',NULL,NULL,'fixture')",
             (source,format!("file://{}",p.0.join("gone").display())))?;
-        Ok(())
+        cortex_core::lifecycle::event_tx(db, "t", "USER_STEERING",
+            json!({"text":"Steered owner constraint","request":"fixture-steering"}))
     }).unwrap();
     async fn check(
         d: &workspace_service::native_sessions::SessionDriver,
@@ -1122,6 +1153,19 @@ async fn channel_source_project_and_commands() {
         json!({"/result/structuredContent/chunk":"line\n","/result/structuredContent/total_size":huge.len(),"/result/structuredContent/next_offset":null})).await;
     check(&d,"read_source",json!({"source_ref":"pq_unknown:answer"}),
         json!({"/result/structuredContent/asked_by":"unknown","/result/structuredContent/session_id":"legacy-answer-session","/result/structuredContent/session_binding":"recorded"})).await;
+    let steering_ref = format!("steering:{steering_id}:constraint");
+    check(&d, "read_source", json!({"source_ref":steering_ref}),
+        json!({"/result/isError":false,"/result/structuredContent/chunk":"Steered owner constraint",
+            "/result/structuredContent/event_type":"owner_steering",
+            "/result/structuredContent/trust_label":"user_direct"})).await;
+    check(&d, "read_source", json!({"source_ref":"steering:777001:constraint"}),
+        json!({"/result/isError":true,"/result/structuredContent/code":"unknown_source_ref"})).await;
+    check(&d, "read_batch", json!({"calls":[
+        {"id":"source-image","tool":"read_source","arguments":{"source_ref":format!("{source}:0")}},
+        {"id":"constraint","tool":"read_source","arguments":{"source_ref":"777001:constraint"}}
+    ]}), json!({"/result/isError":false,"/result/structuredContent/results/0/status":"deferred",
+        "/result/structuredContent/results/0/result/mime":"image/png",
+        "/result/structuredContent/results/1/result/chunk":"Owner constraint ξ"})).await;
     // A constraint dropped from a recovery capsule is read back in full by event id.
     check(&d,"read_source",json!({"source_ref":"777001:constraint"}),
         json!({"/result/structuredContent/chunk":"Owner constraint ξ","/result/structuredContent/trust_label":"user_direct"})).await;
@@ -1328,6 +1372,18 @@ async fn channel_source_project_and_commands() {
         std::fs::read_to_string(p.0.join("src/value")).unwrap(),
         "later"
     );
+    // A changed file may still be edited without a fresh read, but a removed
+    // anchor must be refused and accompanied by verbatim current text.
+    check(
+        &w,
+        "project_edit",
+        json!({"path":"src/value","edits":[{"old_string":"ONE","new_string":"stale"}]}),
+        json!({"/result/isError":true,"/result/structuredContent/code":"gateway_edit_not_found",
+            "/result/structuredContent/field":"edits[0].old_string",
+            "/result/structuredContent/current_read/content":"later"}),
+    )
+    .await;
+    assert_eq!(std::fs::read_to_string(p.0.join("src/value")).unwrap(), "later");
     check(
         &w,
         "project_edit",
@@ -1615,6 +1671,11 @@ async fn channel_source_project_and_commands() {
     {
         // Hold a real process until the same channel has read a file, replayed
         // its key and polled the command. A blocking MCP handler cannot pass.
+        check(&w, "command_run",
+            json!({"argv":["/bin/sh","-c","kill -TERM $$"],"request_key":"contained-signal"}),
+            json!({"/result/isError":false,"/result/structuredContent/settled":true,
+                "/result/structuredContent/complete":false,"/result/structuredContent/failure":"process_signalled",
+                "/result/structuredContent/signal":15})).await;
         let args = json!({"argv":["/bin/sh","-c","while [ ! -f release-command ]; do sleep 0.1; done"],"timeout_seconds":20,"request_key":"background"});
         let pending = json!({"/result/structuredContent/state":"running","/result/structuredContent/settled":false});
         check(&w, "command_run", args.clone(), pending.clone()).await;
@@ -1667,11 +1728,32 @@ async fn channel_source_project_and_commands() {
                 .contains(&json!("new-unreserved")),
             "{record}"
         );
-        // A sibling outside the project and the command's private scratch
-        // distinguishes the host-writable route from the Guarded profile.
-        let outside = Project::new();
-        check(&w,"command_run",json!({"argv":["/usr/bin/touch",outside.0.join("host-effect")],"request_key":"host-effect"}),json!({"/result/structuredContent/exit_code":0})).await;
-        assert!(outside.0.join("host-effect").exists());
+        // Development can always write its own command scratch, even when
+        // the parent process's TMPDIR is not under a shared temp root.
+        check(
+            &w,
+            "command_run",
+            json!({"argv":["/bin/sh","-c","touch \"$TMPDIR/command-effect\" && test -f \"$TMPDIR/command-effect\""],"request_key":"command-scratch-effect"}),
+            json!({"/result/structuredContent/exit_code":0,"/result/structuredContent/profile":"development"}),
+        )
+        .await;
+        // Outside both the checkout and the command scratch, Development can
+        // write the sibling fixture only when it is under shared temp.
+        let host_effect = outside.0.join("host-effect");
+        let exit_code = if outside_is_shared_temp { 0 } else { 1 };
+        check(
+            &w,
+            "command_run",
+            json!({"argv":["/usr/bin/touch",host_effect],"request_key":"host-effect"}),
+            json!({"/result/structuredContent/exit_code":exit_code,"/result/structuredContent/profile":"development"}),
+        )
+        .await;
+        assert_eq!(
+            host_effect.exists(),
+            outside_is_shared_temp,
+            "unexpected Development write behavior at {}",
+            host_effect.display()
+        );
         std::fs::write(p.0.join("src/denied"), "owner-protected").unwrap();
         s.write(|db| {
             cortex_core::access::switch_tx(db, "t", "guarded", "fixture-guarded", "acp_set_mode")
@@ -1695,6 +1777,58 @@ async fn channel_source_project_and_commands() {
         assert!(outside.0.join("auto-effect").exists());
         check(&w,"command_run",json!({"argv":["/bin/pwd"],"cwd":"/","request_key":"outside-cwd"}),
             json!({"/result/structuredContent/exit_code":0,"/result/structuredContent/output":"/\n"})).await;
+        // A timeout belongs only to its own host command. The first command is
+        // still running and can finish normally; neither wait relaunches it.
+        check(&w, "command_run",
+            json!({"argv":["/bin/sh","-c","while [ ! -f release-parallel ]; do sleep 0.05; done"],"request_key":"parallel-live","allow_wait":true,"timeout_seconds":20}),
+            json!({"/result/isError":false,"/result/structuredContent/state":"running"})).await;
+        check(&w, "command_run",
+            json!({"argv":["/bin/sleep","10"],"request_key":"parallel-timeout","timeout_seconds":1}),
+            json!({"/result/isError":false,"/result/structuredContent/settled":true,
+                "/result/structuredContent/complete":false,"/result/structuredContent/failure":"timeout"})).await;
+        let command = |key: &str| s.read(|db| {
+            let raw: String = db.query_row(
+                "SELECT coalesce(json_extract(result_json,'$.reply.structuredContent'),result_json)
+                 FROM runtime_requests WHERE request_key=? AND operation='outside_command'",
+                [format!("{key}.host")], |row| row.get(0))?;
+            Ok(serde_json::from_str::<Value>(&raw)?)
+        }).unwrap();
+        assert_ne!(command("parallel-live")["settled"], true);
+        let timed = command("parallel-timeout");
+        assert!(timed["tool_call_ref"].is_string());
+        check(&w, "command_run",
+            json!({"argv":["/bin/sh","-c","kill -TERM $$"],"request_key":"parallel-signal"}),
+            json!({"/result/isError":false,"/result/structuredContent/settled":true,
+                "/result/structuredContent/complete":false,"/result/structuredContent/failure":"process_signalled",
+                "/result/structuredContent/signal":15})).await;
+        check(&w, "command_run",
+            json!({"argv":["/bin/sh","-c","exit 7"],"request_key":"parallel-nonzero"}),
+            json!({"/result/isError":false,"/result/structuredContent/complete":true,
+                "/result/structuredContent/exit_code":7})).await;
+        check(&w, "command_wait",
+            json!({"tool_call_ref":command("parallel-signal")["tool_call_ref"],"request_key":"wait-parallel-signal"}),
+            json!({"/result/isError":false,"/result/structuredContent/state":"incomplete",
+                "/result/structuredContent/failure":"process_signalled","/result/structuredContent/signal":15})).await;
+        check(&w, "command_wait",
+            json!({"tool_call_ref":command("parallel-nonzero")["tool_call_ref"],"request_key":"wait-parallel-nonzero"}),
+            json!({"/result/isError":false,"/result/structuredContent/state":"exited",
+                "/result/structuredContent/exit_code":7})).await;
+        assert_ne!(command("parallel-live")["settled"], true);
+        check(&w,"command_wait",
+            json!({"tool_call_ref":timed["tool_call_ref"],"request_key":"wait-parallel-timeout"}),
+            json!({"/result/isError":false,"/result/structuredContent/state":"incomplete",
+                "/result/structuredContent/failure":"timeout"})).await;
+        std::fs::write(p.0.join("release-parallel"), "ready").unwrap();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while command("parallel-live")["settled"] != true {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.unwrap();
+        let finished = command("parallel-live");
+        check(&w,"command_wait",
+            json!({"tool_call_ref":finished["tool_call_ref"],"request_key":"wait-parallel-live"}),
+            json!({"/result/isError":false,"/result/structuredContent/state":"exited",
+                "/result/structuredContent/exit_code":0})).await;
         // The rest of the journey exercises the sandboxed (Landlock) Development profile and its receipts.
         s.write(|db| {
             cortex_core::access::switch_tx(db, "t", "development", "fixture-development-2", "acp_set_mode")
@@ -1861,6 +1995,17 @@ async fn channel_source_project_and_commands() {
     .await;
     if verification_available(&p.0) {
         check(&r,"command_run",json!({"argv":["/bin/cat","src/value"],"request_key":"ro-read"}),json!({"/result/structuredContent/exit_code":0,"/result/structuredContent/profile":"read_only"})).await;
+        check(
+            &r,
+            "command_run",
+            json!({"argv":["/usr/bin/grep","-Fn","--","written","src/value"],"request_key":"read-only-text-search"}),
+            json!({
+                "/result/structuredContent/exit_code":0,
+                "/result/structuredContent/output":"1:written\n",
+                "/result/structuredContent/profile":"read_only"
+            }),
+        )
+        .await;
         check(
             &r,
             "command_run",
@@ -2050,7 +2195,7 @@ async fn coordinator_tools_not_chat_and_lease() {
 /// `CORTEX_LATENCY_IGNORED` (Git-ignored files to add), it also prints the start
 /// latency (NATIVE_COMMAND_STARTED to NATIVE_COMMAND_PROCESS) of 20-command series.
 async fn command_start_never_waits_for_project_observation() {
-    let p = Project::new_at(&std::env::temp_dir(), "command-start-latency");
+    let p = Project::new_temp("command-start-latency");
     let git = |args: &[&str], at: &std::path::Path| {
         assert!(std::process::Command::new("git")
             .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "core.hooksPath=/dev/null"])
@@ -2704,7 +2849,7 @@ async fn access_modes_and_outside_routes() {
                         "/result/structuredContent/byte_count":70000,"/result/structuredContent/exit_code":0}),"end_turn").await;
                 checked(&d,"outside_command",json!({"argv":["/bin/sleep","5"],"timeout_seconds":1,"request_key":"timeout"}),
                     json!({"/result/structuredContent/complete":false,"/result/structuredContent/exit_code":null,
-                        "/result/structuredContent/failure":"interrupted_or_timeout"}),"end_turn").await;
+                        "/result/structuredContent/failure":"timeout"}),"end_turn").await;
                 assert_eq!(
                     std::fs::read_to_string(outside.0.join("count")).unwrap(),
                     "effect"
@@ -5331,6 +5476,23 @@ async fn result_failure_and_review_refusal_are_not_acceptance() {
         };
         let coverage = |expected| checked("read_capsule", json!({"review_coverage":true}), expected);
         if stage == "review" {
+            h.create("other".into(), "Unrelated task".into(), "owner".into()).await.unwrap();
+            let (own, other) = s.write(|db| {
+                let own = cortex_core::lifecycle::event_tx(db, "t", "USER_STEERING",
+                    json!({"text":"Owner review constraint","request":"current-steering"}))?;
+                let other = cortex_core::lifecycle::event_tx(db, "other", "USER_STEERING",
+                    json!({"text":"Other task constraint","request":"other-steering"}))?;
+                Ok((own, other))
+            }).unwrap();
+            d.prompt(&checked("read_capsule", json!({}), json!({
+                "/result/isError":false,
+                "/result/structuredContent/constraints/0/id":format!("steering:{own}")
+            }))).await.unwrap();
+            d.prompt(&checked("read_source", json!({"source_ref":format!("steering:{own}:constraint")}),
+                json!({"/result/isError":false,"/result/structuredContent/chunk":"Owner review constraint"}))).await.unwrap();
+            d.prompt(&checked("read_source", json!({"source_ref":format!("steering:{other}:constraint")}),
+                json!({"/result/isError":true,"/result/structuredContent/code":"unknown_source_ref"}))).await.unwrap();
+
             d.prompt(&coverage(json!({
                 "/result/isError":false,
                 "/result/structuredContent/status":"observed",
@@ -6080,6 +6242,388 @@ async fn plain_folder_task_runs_its_whole_lifecycle() {
     close(h).await;
 }
 
+/// Session-level view of the local handoff: a failed producer is handed to a
+/// qualified replacement while an independent branch keeps its original
+/// assignment. The fixture drives the real native ACP sessions and the
+/// coordinator's handoff_retry tool by hand, issuing the handoff channel from the
+/// live EXECUTING task. It does NOT exercise the runtime pump, automatic recovery
+/// or the coordinator-interruption fallback: those run through the real pump in
+/// `native_desktop` (`handoff-pump-probe`, `handoff-pump-interrupt-probe`).
+async fn native_local_handoff_keeps_independent_branch() -> bool {
+    let p = Project::new();
+    if !release_journey_verification_available(&p.0) {
+        // Returning false is an explicit non-pass: every invocation turns it into a
+        // nonzero exit, never into a passed journey.
+        println!("native verification unavailable: local handoff journey NOT RUN");
+        return false;
+    }
+    let h = p.host().await;
+    let owner = h.create("handoff".into(), "Preserve independent work".into(), "owner".into()).await.unwrap();
+    let coordinator = h.dispatch("handoff".into(), owner.clone(), SessionRole::Coordinator, p.route()).await.unwrap();
+    // A is planned for the read-only explorer role. It reports that another role
+    // (a writer) must produce a.txt, so the handoff reassigns A to a different
+    // supported role (general) at the same plan revision. A read-only node may
+    // only name scope that already exists, so the file is seeded.
+    std::fs::write(p.0.join("a.txt"), "seed").unwrap();
+    let plan = json!({"tasks":[
+        {"id":"a","role":"explorer","objective":"Prepare the producer output","dependencies":[],"scope":["a.txt"],"model":"auto"},
+        {"id":"b","role":"general","objective":"Consume the producer output","dependencies":["a"],"scope":["b.txt"],"model":"auto"},
+        {"id":"c","role":"general","objective":"Do independent work","dependencies":[],"scope":["c.txt"],"model":"auto"}
+    ],"verification":[["/usr/bin/cmp","/dev/null","/dev/null"]]});
+    coordinator.prompt(&call("plan_submit", json!({"plan":plan,"request_key":"plan"}))).await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    let first = h.advance("handoff".into(), owner.clone()).await.unwrap();
+    assert_eq!(first["state"], "EXECUTING", "{first}");
+    let assignment = |step: &Value, node: &str| step["assignments"].as_array().unwrap().iter()
+        .find(|a| a["node"] == node).and_then(|a| a["assignment_ref"].as_str()).unwrap().to_owned();
+    let a = assignment(&first, "a");
+    let c = assignment(&first, "c");
+    let dispatch_worker = |assignment: String| async {
+        h.dispatch("handoff".into(), owner.clone(), SessionRole::Worker { assignment }, p.route()).await.unwrap()
+    };
+    let failed = dispatch_worker(a.clone()).await;
+    submit_result(&h, &failed, "handoff", &owner, &a, json!({
+        "assignment_outcome":"failed","objective_status":"partial",
+        "blocker":{"kind":"other_role_work","detail":"A writer role must produce the output; the explorer is read-only."},
+        "remaining":["Finish the producer output"],"report":"# Producer failure\n\n## Evidence and work\n\nPartial.","summary":"The producer role is required.","checks":[],"request_key":"a-failed"
+    })).await;
+    failed.shutdown().await.unwrap();
+    let independent = dispatch_worker(c.clone()).await;
+    independent.prompt("native-write:{\"path\":\"c.txt\",\"content\":\"independent\"}").await.unwrap();
+    let blocked = h.advance("handoff".into(), owner.clone()).await.unwrap();
+    assert_eq!(blocked["state"], "EXECUTING", "{blocked}");
+    p.store().read(|db| {
+        let handoff: i64 = db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='handoff' AND type='HANDOFF_COORDINATOR_REQUIRED'", [], |r| r.get(0))?;
+        assert_eq!(handoff, 1);
+        let c_status: String = db.query_row("SELECT status FROM runtime_nodes WHERE task_id='handoff' AND node_id='c'", [], |r| r.get(0))?;
+        assert_eq!(c_status, "running");
+        let b_status: String = db.query_row("SELECT status FROM runtime_nodes WHERE task_id='handoff' AND node_id='b'", [], |r| r.get(0))?;
+        assert_eq!(b_status, "pending");
+        Ok(())
+    }).unwrap();
+    // A handoff channel that ends before it calls handoff_retry assigns nothing by
+    // itself. (What the runtime then does with that interruption, the one allowed
+    // fallback instead of a second attempt, is observed through the real pump in
+    // `native_desktop`; this session-level fixture only shows that the interrupted
+    // channel leaves the open handoff, the running branch and the pending consumer
+    // untouched.)
+    let interrupted = h.dispatch(
+        "handoff".into(),
+        owner.clone(),
+        SessionRole::Handoff { node: "a".into() },
+        p.route(),
+    ).await.unwrap();
+    interrupted.shutdown().await.unwrap();
+    p.store().read(|db| {
+        let retried: i64 = db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='handoff' AND type='ASSIGNMENT_RETRIED'", [], |r| r.get(0))?;
+        assert_eq!(retried, 0, "an interrupted coordinator must not assign anything");
+        let required: i64 = db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='handoff' AND type='HANDOFF_COORDINATOR_REQUIRED'", [], |r| r.get(0))?;
+        assert_eq!(required, 1);
+        let statuses: Vec<String> = db.prepare("SELECT status FROM runtime_nodes WHERE task_id='handoff' ORDER BY node_id")?
+            .query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        assert_eq!(statuses, ["failed", "pending", "running"]);
+        Ok(())
+    }).unwrap();
+    // The durable facts the pump (serve_handoff) reads after such an interruption:
+    // the handoff is still the one open trigger for A, it is recorded as started and
+    // it was not submitted. Nothing else was assigned. Another channel is opened
+    // here by hand only to exercise handoff_retry; the pump itself never does that
+    // for an already started handoff (it records the fallback instead).
+    let trigger = h.handoff_turn("handoff").await.unwrap().expect("the interrupted handoff trigger must stay open");
+    assert_eq!((trigger.node.as_str(), trigger.assignment.as_str()), ("a", a.as_str()));
+    assert!(h.handoff_started("handoff", "a", &a).await.unwrap());
+    assert!(!h.handoff_submitted("handoff", "a", &a).await.unwrap());
+    // Issue the scoped handoff channel from the live EXECUTING task. This
+    // deliberately does not reopen planning or fabricate a state transition.
+    let coordinator = h.dispatch(
+        "handoff".into(),
+        owner.clone(),
+        SessionRole::Handoff { node: "a".into() },
+        p.route(),
+    ).await.unwrap();
+    let args = json!({"request_key":"handoff-a","node":"a","previous_assignment":a,"role":"general","objective":"Finish the producer output","scope":["a.txt"]});
+    let result = coordinator.prompt(&call("handoff_retry", args)).await.unwrap();
+    assert_eq!(result.stop_reason, "end_turn");
+    coordinator.shutdown().await.unwrap();
+    submit_result(&h, &independent, "handoff", &owner, &c, json!({
+        "report":"# Independent work\n\n## Evidence and work\n\nDone.","summary":"Independent branch complete.","checks":[],"request_key":"c-done"
+    })).await;
+    independent.shutdown().await.unwrap();
+    let next = h.advance("handoff".into(), owner.clone()).await.unwrap();
+    assert_eq!(next["state"], "EXECUTING", "{next}");
+    let replacement = assignment(&next, "a");
+    let worker = dispatch_worker(replacement.clone()).await;
+    worker.prompt("native-write:{\"path\":\"a.txt\",\"content\":\"complete\"}").await.unwrap();
+    submit_result(&h, &worker, "handoff", &owner, &replacement, json!({
+        "report":"# Producer replacement\n\n## Evidence and work\n\nDone.","summary":"Producer output complete.","checks":[],"request_key":"a-replacement"
+    })).await;
+    worker.shutdown().await.unwrap();
+    let ready = h.advance("handoff".into(), owner.clone()).await.unwrap();
+    assert_eq!(ready["assignments"][0]["node"], "b", "{ready}");
+    let b = assignment(&ready, "b");
+    let worker = dispatch_worker(b.clone()).await;
+    worker.prompt("native-write:{\"path\":\"b.txt\",\"content\":\"done\"}").await.unwrap();
+    submit_result(&h, &worker, "handoff", &owner, &b, json!({
+        "report":"# Consumer\n\n## Evidence and work\n\nDone.","summary":"Consumer complete.","checks":[],"request_key":"b-done"
+    })).await;
+    worker.shutdown().await.unwrap();
+    let reviewing = h.advance("handoff".into(), owner.clone()).await.unwrap();
+    assert_eq!(reviewing["state"], "REVIEWING", "{reviewing}");
+    assert_eq!(reviewing["assignments"][0]["stage"], "review");
+    p.store().read(|db| {
+        let revision: i64 = db.query_row("SELECT revision FROM runtime_tasks WHERE task_id='handoff'", [], |r| r.get(0))?;
+        assert_eq!(revision, 1);
+        let retries: i64 = db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='handoff' AND type='ASSIGNMENT_RETRIED' AND json_extract(payload_json,'$.handoff')=1", [], |r| r.get(0))?;
+        assert_eq!(retries, 1);
+        let c_retries: i64 = db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='handoff' AND type='ASSIGNMENT_RETRIED' AND json_extract(payload_json,'$.node')='c'", [], |r| r.get(0))?;
+        assert_eq!(c_retries, 0);
+        // A moved to a different supported role at the same plan revision.
+        let (from_role, role): (String, String) = db.query_row(
+            "SELECT json_extract(payload_json,'$.from_role'),json_extract(payload_json,'$.role') FROM runtime_events WHERE task_id='handoff' AND type='ASSIGNMENT_RETRIED' AND json_extract(payload_json,'$.handoff')=1",
+            [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        assert!(from_role.contains("explorer") && role.contains("general") && from_role != role, "{from_role} -> {role}");
+        let node_role: String = db.query_row("SELECT role FROM runtime_nodes WHERE task_id='handoff' AND node_id='a'", [], |r| r.get(0))?;
+        assert_eq!(node_role, role);
+        // B started only after the replacement of A completed: exactly one
+        // assignment per node, none for C beyond its original one.
+        let assigned: i64 = db.query_row("SELECT count(DISTINCT assignment_ref) FROM runtime_nodes WHERE task_id='handoff' AND stage='execution' AND assignment_ref IS NOT NULL", [], |r| r.get(0))?;
+        assert_eq!(assigned, 3);
+        Ok(())
+    }).unwrap();
+    close(h).await;
+    true
+}
+
+/// Runs the Release journeys (`only` selects one explicit mode; `None` or
+/// `release-journeys` runs all) and returns the names of the journeys that did not
+/// pass because they could not run.
+async fn release_journeys(only: Option<&str>) -> Vec<&'static str> {
+    let wanted = |name: &str| only.is_none_or(|mode| mode == name || mode == "release-journeys");
+    let mut not_passed = Vec::new();
+    macro_rules! journey {
+        ($name:literal, $seconds:expr, $journey:expr) => {
+            if wanted($name) {
+                eprintln!("native session case: {}", $name);
+                let passed = tokio::time::timeout(Duration::from_secs($seconds), $journey)
+                    .await
+                    .unwrap_or_else(|_| panic!("{} journey exceeded {}s", $name, $seconds));
+                if !passed {
+                    not_passed.push($name);
+                }
+            }
+        };
+    }
+    journey!("local-handoff", 90, native_local_handoff_keeps_independent_branch());
+    journey!("review-cross-branch", 120, native_review_cross_branch_fixes_leave_the_independent_branch_and_rereview());
+    journey!("review-rebind-limit", 120, native_review_second_misbinding_falls_back_to_every_branch());
+    not_passed
+}
+
+/// Plans three independent producers, finishes A and B and proves that no
+/// independent review is admitted while C is still running (a review starts only
+/// when every execution node of the plan has settled), then finishes C and returns
+/// the owner epoch, each producer's assignment, the first review assignment and its
+/// review session (coverage already read).
+async fn xbranch_to_first_review(
+    p: &Project,
+    h: &NativeHost,
+    task: &str,
+) -> (cortex_core::ownership::OwnerEpoch, BTreeMap<String, String>, String, workspace_service::native_sessions::SessionDriver) {
+    let writer = p.native_writer_route();
+    let o = h.create(task.into(), "Cross-branch review".into(), "owner".into()).await.unwrap();
+    let coordinator = h.dispatch(task.into(), o.clone(), SessionRole::Coordinator, p.route()).await.unwrap();
+    let plan = json!({"tasks":[
+        {"id":"a","role":"general","objective":"Write a.txt","dependencies":[],"scope":["a.txt"],"model":"auto"},
+        {"id":"b","role":"general","objective":"Write b.txt","dependencies":[],"scope":["b.txt"],"model":"auto"},
+        {"id":"c","role":"general","objective":"Write c.txt","dependencies":[],"scope":["c.txt"],"model":"auto"}
+    ],"verification":[["/usr/bin/cmp","/dev/null","/dev/null"]]});
+    assert_eq!(coordinator.prompt(&call("plan_submit", json!({"plan":plan,"request_key":"plan"}))).await.unwrap().stop_reason, "end_turn");
+    coordinator.shutdown().await.unwrap();
+    let step = h.advance(task.into(), o.clone()).await.unwrap();
+    assert_eq!(step["state"], "EXECUTING", "{step}");
+    let mut finished = BTreeMap::<String, String>::new();
+    let mut running_c = None;
+    for item in step["assignments"].as_array().cloned().unwrap_or_default() {
+        let node = item["node"].as_str().unwrap().to_owned();
+        let assignment = item["assignment_ref"].as_str().unwrap().to_owned();
+        let worker = h.dispatch(task.into(), o.clone(), SessionRole::Worker { assignment: assignment.clone() }, writer.clone()).await.unwrap();
+        worker.prompt(&format!("native-write:{}", json!({"path":format!("{node}.txt"),"content":"first"}))).await.unwrap();
+        if node == "c" {
+            running_c = Some((worker, assignment));
+            continue;
+        }
+        submit_result(h, &worker, task, &o, &assignment, json!({
+            "report":format!("# Producer {node}\n\n## Evidence and work\n\nWrote the file."),"summary":"Producer done.","checks":[],"request_key":format!("done-{node}")
+        })).await;
+        worker.shutdown().await.unwrap();
+        finished.insert(node, assignment);
+    }
+    let (c_worker, c_assignment) = running_c.expect("C is claimed together with A and B");
+    assert_eq!(finished.len(), 2, "{step}");
+    // A and B are settled; C still runs. No review is admitted yet, so the
+    // requested interleaving (fixes on A and B while C keeps running) cannot
+    // arise: the review needs every branch, and C is only ever unchanged-complete.
+    let waiting = h.advance(task.into(), o.clone()).await.unwrap();
+    assert_eq!(waiting["state"], "EXECUTING", "{waiting}");
+    p.store().read(|db| {
+        assert_eq!(db.query_row("SELECT count(*) FROM runtime_nodes WHERE task_id=? AND stage='review'", [task], |r| r.get::<_, i64>(0))?, 0,
+            "a review was admitted while C was still running");
+        let c: (String, Option<String>) = db.query_row("SELECT status,assignment_ref FROM runtime_nodes WHERE task_id=? AND node_id='c' AND stage='execution'", [task], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        assert_eq!((c.0.as_str(), c.1.as_deref()), ("running", Some(c_assignment.as_str())));
+        Ok(())
+    }).unwrap();
+    submit_result(h, &c_worker, task, &o, &c_assignment, json!({
+        "report":"# Producer c\n\n## Evidence and work\n\nWrote the file.","summary":"Producer done.","checks":[],"request_key":"done-c"
+    })).await;
+    c_worker.shutdown().await.unwrap();
+    finished.insert("c".into(), c_assignment);
+    let step = h.advance(task.into(), o.clone()).await.unwrap();
+    assert_eq!(step["state"], "REVIEWING", "{step}");
+    let first_review = step["assignments"][0]["assignment_ref"].as_str().unwrap().to_owned();
+    let review = h.dispatch(task.into(), o.clone(), SessionRole::Worker { assignment: first_review.clone() }, p.route()).await.unwrap();
+    review_reads(p, &review, task, &first_review).await;
+    (o, finished, first_review, review)
+}
+
+/// One observed independent-review run on real native sessions. Three independent
+/// producers A, B and C finish (C last; a review is admitted only once every
+/// branch settled). The reviewer first submits a finding bound to an unknown plan
+/// node: it is refused before any report is published and is corrected once in the
+/// same review assignment. The corrected cross-cutting finding touches A and B
+/// only: fixes are scheduled for exactly those two branches, C keeps its completed
+/// assignment unchanged, and a fresh independent review (a new assignment) must
+/// approve before runtime verification and completion.
+async fn native_review_cross_branch_fixes_leave_the_independent_branch_and_rereview() -> bool {
+    let p = Project::new();
+    if !release_journey_verification_available(&p.0) {
+        println!("native verification unavailable: cross-branch review journey NOT RUN");
+        return false;
+    }
+    let h = p.host().await;
+    let (o, finished, first_review, review) = xbranch_to_first_review(&p, &h, "xbranch").await;
+    let reports = || p.store().read(|db| Ok(db.query_row("SELECT count(*) FROM reports", [], |r| r.get::<_, i64>(0))?)).unwrap();
+    let reports_before = reports();
+    let finding = |node: &str| json!([{"node":node,"cross_cutting":true,"files":["a.txt","b.txt"],"fix":"Keep a.txt and b.txt aligned."}]);
+    let result = |key: &str, node: &str| json!({"report":"# Independent review\n\nA and B disagree.","summary":"Changes requested.",
+        "checks":[],"verdict":"REQUEST_CHANGES","request_key":key,"findings":finding(node)});
+    // The misbound finding is refused before publication; the review stays the
+    // one running review and nothing is scheduled.
+    review.prompt(&format!("call:{}", json!({
+        "name":"result_submit","arguments":with_sections(result("review-misbound", "no-such-node")),
+        "__fixture_expect":{"/result/isError":true,"/result/structuredContent/code":"review_findings_scope","/result/structuredContent/recorded":false}
+    }))).await.unwrap();
+    assert_eq!(reports(), reports_before, "a refused finding must not publish a report");
+    p.store().read(|db| {
+        assert_eq!(db.query_row("SELECT count(*) FROM runtime_nodes WHERE task_id='xbranch' AND stage='review' AND status='running' AND result_json IS NULL", [], |r| r.get::<_, i64>(0))?, 1);
+        assert_eq!(db.query_row("SELECT count(*) FROM runtime_nodes WHERE task_id='xbranch' AND node_id LIKE '_fix_%'", [], |r| r.get::<_, i64>(0))?, 0);
+        Ok(())
+    }).unwrap();
+    // One correction in the same assignment is accepted.
+    submit_result(&h, &review, "xbranch", &o, &first_review, result("review-corrected", "a")).await;
+    review.shutdown().await.unwrap();
+    let fixing = h.advance("xbranch".into(), o.clone()).await.unwrap();
+    assert_eq!(fixing["state"], "EXECUTING", "{fixing}");
+    let mut fix_nodes: Vec<String> = fixing["assignments"].as_array().unwrap().iter().map(|a| a["node"].as_str().unwrap().to_owned()).collect();
+    p.store().read(|db| {
+        let all: Vec<String> = db.prepare("SELECT node_id FROM runtime_nodes WHERE task_id='xbranch' AND node_id LIKE '\\_fix\\_%' ESCAPE '\\' ORDER BY node_id")?
+            .query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        assert_eq!(all, ["_fix_1_a", "_fix_1_b"], "only the affected branches are repaired");
+        let c: (String, Option<String>) = db.query_row("SELECT status,assignment_ref FROM runtime_nodes WHERE task_id='xbranch' AND node_id='c' AND stage='execution'", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        assert_eq!(c.0, "completed");
+        assert_eq!(c.1.as_deref(), finished.get("c").map(String::as_str), "C keeps its original assignment");
+        Ok(())
+    }).unwrap();
+    fix_nodes.sort();
+    assert!(fix_nodes.iter().all(|n| n.starts_with("_fix_1_") && n != "_fix_1_c"), "{fix_nodes:?}");
+    // Both repairs run (possibly across more than one advance).
+    let mut repaired = 0;
+    let mut current = fixing;
+    while repaired < 2 {
+        let list = current["assignments"].as_array().cloned().unwrap_or_default();
+        assert!(!list.is_empty(), "repairs stalled: {current}");
+        for item in list {
+            let node = item["node"].as_str().unwrap().to_owned();
+            let assignment = item["assignment_ref"].as_str().unwrap().to_owned();
+            let worker = h.dispatch("xbranch".into(), o.clone(), SessionRole::Worker { assignment: assignment.clone() }, p.route()).await.unwrap();
+            let file = if node.ends_with('a') { "a.txt" } else { "b.txt" };
+            std::fs::write(p.0.join(file), "aligned").unwrap();
+            submit_result(&h, &worker, "xbranch", &o, &assignment, json!({
+                "report":format!("# Repair {node}\n\n## Evidence and work\n\nAligned the file."),"summary":"Repaired.","checks":[],"request_key":format!("repair-{node}")
+            })).await;
+            worker.shutdown().await.unwrap();
+            repaired += 1;
+        }
+        current = h.advance("xbranch".into(), o.clone()).await.unwrap();
+    }
+    // A fresh independent review: a different assignment than the first.
+    assert_eq!(current["state"], "REVIEWING", "{current}");
+    let second_review = current["assignments"][0]["assignment_ref"].as_str().unwrap().to_owned();
+    assert_ne!(second_review, first_review);
+    let review = h.dispatch("xbranch".into(), o.clone(), SessionRole::Worker { assignment: second_review.clone() }, p.route()).await.unwrap();
+    review_reads(&p, &review, "xbranch", &second_review).await;
+    submit_result(&h, &review, "xbranch", &o, &second_review, json!({"report":"# Fresh review\n\nThe repaired branches agree.","summary":"Approved.",
+        "checks":[],"verdict":"APPROVE","request_key":"review-fresh","findings":[]})).await;
+    review.shutdown().await.unwrap();
+    let mut last = h.advance("xbranch".into(), o.clone()).await.unwrap();
+    if last["state"] == "RECONCILING" {
+        let coordinator = h.dispatch("xbranch".into(), o.clone(), SessionRole::Coordinator, p.route()).await.unwrap();
+        coordinator.prompt(&call("synthesis_submit", json!({"text":"Repaired work and runtime verification reconciled."}))).await.unwrap();
+        coordinator.shutdown().await.unwrap();
+        last = h.advance("xbranch".into(), o.clone()).await.unwrap();
+    }
+    assert_eq!(last["state"], "COMPLETED", "{last}");
+    p.store().read(|db| {
+        assert_eq!(db.query_row("SELECT count(DISTINCT json_extract(payload_json,'$.assignment_ref')) FROM runtime_events WHERE task_id='xbranch' AND type='REVIEW_PACKET'", [], |r| r.get::<_, i64>(0))?, 2);
+        assert_eq!(db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='xbranch' AND type='VERIFICATION_PASSED'", [], |r| r.get::<_, i64>(0))?, 1);
+        Ok(())
+    }).unwrap();
+    close(h).await;
+    true
+}
+
+/// A reviewer may correct a misbound finding once. The second identical refusal in
+/// the same review assignment is the limit: the review is recorded with its exact
+/// findings, the limit is disclosed (`LOOP_BROKEN`) and the runtime conservatively
+/// schedules a fix for every branch instead of refusing a third time.
+async fn native_review_second_misbinding_falls_back_to_every_branch() -> bool {
+    let p = Project::new();
+    if !release_journey_verification_available(&p.0) {
+        println!("native verification unavailable: review rebinding limit journey NOT RUN");
+        return false;
+    }
+    let h = p.host().await;
+    let (o, _finished, first_review, review) = xbranch_to_first_review(&p, &h, "rebind").await;
+    let result = |key: &str| json!({"report":"# Independent review\n\nA and B disagree.","summary":"Changes requested.",
+        "checks":[],"verdict":"REQUEST_CHANGES","request_key":key,
+        "findings":[{"node":"no-such-node","cross_cutting":true,"files":["a.txt","b.txt"],"fix":"Keep a.txt and b.txt aligned."}]});
+    review.prompt(&format!("call:{}", json!({
+        "name":"result_submit","arguments":with_sections(result("review-misbound-1")),
+        "__fixture_expect":{"/result/isError":true,"/result/structuredContent/code":"review_findings_scope","/result/structuredContent/recorded":false}
+    }))).await.unwrap();
+    p.store().read(|db| {
+        assert_eq!(db.query_row("SELECT count(*) FROM runtime_nodes WHERE task_id='rebind' AND node_id LIKE '\\_fix\\_%' ESCAPE '\\'", [], |r| r.get::<_, i64>(0))?, 0,
+            "the first refusal must schedule nothing");
+        Ok(())
+    }).unwrap();
+    // The same misbinding again is the limit: recorded, not refused a second time.
+    submit_result(&h, &review, "rebind", &o, &first_review, result("review-misbound-2")).await;
+    review.shutdown().await.unwrap();
+    let fixing = h.advance("rebind".into(), o.clone()).await.unwrap();
+    assert_eq!(fixing["state"], "EXECUTING", "{fixing}");
+    p.store().read(|db| {
+        let all: Vec<String> = db.prepare("SELECT node_id FROM runtime_nodes WHERE task_id='rebind' AND node_id LIKE '\\_fix\\_%' ESCAPE '\\' ORDER BY node_id")?
+            .query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        assert_eq!(all, ["_fix_1_a", "_fix_1_b", "_fix_1_c"], "the conservative fallback repairs every branch");
+        assert_eq!(db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='rebind' AND type='LOOP_BROKEN' AND json_extract(payload_json,'$.code')='review_findings_scope'", [], |r| r.get::<_, i64>(0))?, 1,
+            "the limit must be disclosed once");
+        let fallback: String = db.query_row("SELECT json_extract(payload_json,'$.fallback') FROM runtime_events WHERE task_id='rebind' AND type='REVIEW_CHANGES_REQUESTED' ORDER BY id DESC LIMIT 1", [], |r| r.get(0))?;
+        assert_eq!(fallback, "unknown_node");
+        Ok(())
+    }).unwrap();
+    close(h).await;
+    true
+}
+
 /// Two tasks sharing one checkout cannot let the second task mutate the tree while
 /// the first task is moving from execution into independent review. Releasing the
 /// sibling writer lets both tasks finish their own review and verification paths.
@@ -6267,6 +6811,7 @@ async fn legacy_task_admission_and_session_lifetime_fence() {
 /// file path; escapes and unknown names are precise tool errors, not authority refusals.
 async fn project_skills_read_through_the_channel() {
     let p = Project::new();
+    std::fs::write(p.0.join("record-prompts"), "").unwrap();
     std::fs::create_dir_all(p.0.join(".agents/skills/topic-research")).unwrap();
     std::fs::write(
         p.0.join(".agents/skills/topic-research/SKILL.md"),
@@ -6279,6 +6824,11 @@ async fn project_skills_read_through_the_channel() {
         "PROJECT COPY",
     )
     .unwrap();
+    for i in 0..64 {
+        let directory = p.0.join(format!(".agents/skills/z-fixture-{i:02}"));
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join("SKILL.md"), format!("# Fixture {i}\n")).unwrap();
+    }
     let h = p.host().await;
     let o = h
         .create("t".into(), "Project skill fixture".into(), "owner".into())
@@ -6311,6 +6861,50 @@ async fn project_skills_read_through_the_channel() {
             "/result/structuredContent/path":".agents/skills/topic-research/SKILL.md"}),
     )
     .await;
+    let rows = std::fs::read_to_string(p.0.join("prompt-log.jsonl")).unwrap();
+    let first: Value = serde_json::from_str(rows.lines().next().unwrap()).unwrap();
+    let first = first["prompt"][0]["text"].as_str().unwrap();
+    assert!(first.contains("Startup catalogue for this execution checkout"));
+    assert!(first.contains(".agents/skills/topic-research/SKILL.md"));
+    let cursor = first.lines().find_map(|line| {
+        line.strip_prefix('`').and_then(|line| line.strip_suffix('`'))
+            .filter(|cursor| cursor.starts_with("64:"))
+    }).expect("startup catalogue continuation");
+    assert!(!first.contains("z-fixture-63"));
+    std::fs::create_dir_all(p.0.join(".agents/skills/added-later")).unwrap();
+    std::fs::write(p.0.join(".agents/skills/added-later/SKILL.md"), "# Added later\n").unwrap();
+    checked(&d, "added-later", json!({
+        "/result/isError":true,"/result/structuredContent/code":"project_skill_unlisted"
+    })).await;
+    checked(&d, "z-fixture-63", json!({
+        "/result/isError":true,"/result/structuredContent/code":"project_skill_unlisted"
+    })).await;
+    let page = format!("call:{}", json!({
+        "name":"list_project_skills","arguments":{"cursor":cursor},
+        "__fixture_expect":{
+            "/result/isError":false,
+            "/result/structuredContent/total":66,
+            "/result/structuredContent/next_cursor":null,
+            "/result/structuredContent/entries/0/selector":"z-fixture-62",
+            "/result/structuredContent/entries/1/selector":"z-fixture-63"
+        }
+    }));
+    assert_eq!(d.prompt(&page).await.unwrap().stop_reason, "end_turn");
+    checked(&d, "z-fixture-63", json!({
+        "/result/isError":false,"/result/structuredContent/path":".agents/skills/z-fixture-63/SKILL.md",
+        "/result/structuredContent/body":"# Fixture 63\n"
+    })).await;
+    let batch = format!("call:{}", json!({
+        "name":"read_batch","arguments":{"calls":[
+            {"id":"listed","tool":"read_skill","arguments":{"skill":"topic-research"}},
+            {"id":"later","tool":"read_skill","arguments":{"skill":"added-later"}}
+        ]},
+        "__fixture_expect":{
+            "/result/structuredContent/results/0/status":"ok",
+            "/result/structuredContent/results/1/error/code":"project_skill_unlisted"
+        }
+    }));
+    assert_eq!(d.prompt(&batch).await.unwrap().stop_reason, "end_turn");
     d.shutdown().await.unwrap();
     s.write(|db| {
         db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1,plan_json=? WHERE task_id='t'",
@@ -6329,6 +6923,14 @@ async fn project_skills_read_through_the_channel() {
         )
         .await
         .unwrap();
+    let foreign_page = format!("call:{}", json!({
+        "name":"list_project_skills","arguments":{"cursor":cursor},
+        "__fixture_expect":{
+            "/result/isError":true,
+            "/result/structuredContent/code":"invalid_skill_cursor"
+        }
+    }));
+    assert_eq!(w.prompt(&foreign_page).await.unwrap().stop_reason, "end_turn");
     for form in [
         "topic-research",
         ".agents/skills/topic-research",
@@ -6375,7 +6977,7 @@ async fn project_skills_read_through_the_channel() {
         ("../outside/SKILL.md", "project_skill_path_refused"),
         (".cortex-dev/t/SKILL.md", "project_skill_path_refused"),
         ("/etc/passwd", "project_skill_outside_project"),
-        ("unknown-skill", "skill_unknown"),
+        ("unknown-skill", "project_skill_unlisted"),
         ("coordinator-communication", "skill_not_for_role"),
     ] {
         checked(
@@ -7068,7 +7670,10 @@ async fn configured_external_worker_grants() {
                 "review discovery must identify the Cortex-only tool by its Claude name"
             );
             assert!(boundary.contains("exact name advertised by the engine"));
-            assert!(boundary.contains("If the external tool is not advertised"));
+            assert!(boundary.contains("use the engine's tool list or search if offered"));
+            assert!(boundary.contains("search the task checkout with rg or grep through command_run where available"));
+            assert!(boundary.contains("use authorized project reads where available"));
+            assert!(boundary.contains("Do not guess a tool name"));
             assert!(!boundary.contains("mcp__fixture__"));
             assert!(!boundary.contains("# Cortex tool cheat sheet"));
             // A plain string replaces the Claude Code preset (claude-agent-acp 0.107.0
@@ -7809,6 +8414,7 @@ async fn reopened_synthesis_feedback() -> bool {
                 // The old name is valid JSON/schema but does not disclose this revision's gap.
                 let stale = json!({"text":"Rechecked the fixture.",
                     "not_verified":[{"item":old,"blocker":"pytest is not installed"}]});
+                d.prompt("native-chunked-next").await.unwrap();
                 s.write(|db| {
                     assert!(matches!(
                         cortex_core::lifecycle::reconciliation::submit_synthesis_tx(
@@ -7839,6 +8445,16 @@ async fn reopened_synthesis_feedback() -> bool {
                     .await
                     .unwrap();
                 }
+                d.prompt("native-chunked-next").await.unwrap();
+                s.read(|db| {
+                    let drafts: i64 = db.query_row(
+                        "SELECT count(*) FROM host_transcript h JOIN acp_host_sessions s USING(session_id)
+                         WHERE s.task_id='retry' AND h.kind='agent_message' AND h.text='Next turn.'",
+                        [], |r| r.get(0),
+                    )?;
+                    assert_eq!(drafts, 0, "a refused synthesis exposed coordinator drafts");
+                    Ok(())
+                }).unwrap();
                 // A duplicate authored disclosure is a different correction, not an access refusal.
                 d.prompt(&format!(
                     "call:{}",
@@ -8977,15 +9593,23 @@ async fn recovery_project_operations_and_structured_tool_errors() {
         "replacement\n"
     );
 
-    // A multimodal item is refused in a batch and contributes no coverage.
+    // A multimodal item defers just the image, contributes no coverage, and keeps text.
     let image = b"\x89PNG\r\n\x1a\n";
     let image_path = "src/batch-coverage.png";
     std::fs::write(p.0.join(image_path), image).unwrap();
     checked(
         &w,
         "read_batch",
-        json!({"calls":[{"id":"image","tool":"project_read","arguments":{"path":image_path}}]}),
-        json!({"/result/isError":true,"/result/structuredContent/results/0/error/code":"batch_multimodal_unsupported"}),
+        json!({"calls":[{"id":"image","tool":"project_read","arguments":{"path":image_path}},
+            {"id":"text","tool":"project_read","arguments":{"path":large_path}}]}),
+        json!({"/result/isError":false,"/result/structuredContent/deferred_count":1,
+            "/result/structuredContent/results/0/status":"deferred",
+            "/result/structuredContent/results/0/reason":"image_requires_individual_read",
+            "/result/structuredContent/results/0/result/mime":"image/png",
+            "/result/structuredContent/results/0/result/size_bytes":image.len(),
+            "/result/structuredContent/results/0/result/sha256":
+                format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(image)),
+            "/result/structuredContent/results/1/status":"ok"}),
         "end_turn",
     )
     .await;
@@ -8999,6 +9623,15 @@ async fn recovery_project_operations_and_structured_tool_errors() {
     )
     .await;
     assert_eq!(std::fs::read(p.0.join(image_path)).unwrap(), image);
+    checked(
+        &w,
+        "project_read",
+        json!({"path":image_path}),
+        json!({"/result/isError":false,"/result/content/1/type":"image",
+            "/result/structuredContent/read_coverage_complete":true}),
+        "end_turn",
+    )
+    .await;
 
     // A coordinator-only tool stays a named authority refusal for a worker.
     checked(
@@ -9763,6 +10396,18 @@ fn main() {
             .expect("review journey exceeded deadline");
             return;
         }
+        // The Release journeys report their own pass. One that could not run (the
+        // verification sandbox is unavailable) is a non-pass in every invocation: the
+        // explicit modes and the aggregate suite share `release_journeys`.
+        if matches!(mode.as_str(), "local-handoff" | "review-cross-branch" | "review-rebind-limit" | "release-journeys") {
+            let not_passed = release_journeys(Some(mode.as_str())).await;
+            if !not_passed.is_empty() {
+                eprintln!("release journeys NOT PASSED (native verification unavailable): {not_passed:?}");
+                std::process::exit(3);
+            }
+            println!("{mode} journey passed");
+            return;
+        }
         if mode == "shared-checkout" {
             tokio::time::timeout(
                 Duration::from_secs(90),
@@ -9909,6 +10554,7 @@ fn main() {
         }
         // Keep groups sequential. The aggregate suite is intentionally split so a
         // slow but healthy group cannot consume the deadline for later cases.
+        let mut not_passed: Vec<&'static str> = Vec::new();
         tokio::time::timeout(Duration::from_secs(900), async {
             run_group!("project-basics", {
             run_case!(channel_source_project_and_commands(), 90);
@@ -9963,12 +10609,18 @@ fn main() {
             });
             run_group!("completion", {
             run_case!(plain_folder_task_runs_its_whole_lifecycle());
+            not_passed.extend(release_journeys(None).await);
             run_case!(shared_checkout_writer_waits_until_review_and_both_verify());
             run_case!(verification_drift_blocks_the_pass());
             });
         })
         .await
         .expect("native session scenario groups exceeded deadline");
+        if !not_passed.is_empty() {
+            // The aggregate suite never reports success for a journey that did not run.
+            eprintln!("release journeys NOT PASSED (native verification unavailable): {not_passed:?}");
+            std::process::exit(3);
+        }
     });
     if ![
         "prompt-usage",

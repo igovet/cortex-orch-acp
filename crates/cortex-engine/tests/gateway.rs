@@ -197,7 +197,13 @@ fn result_submit_advertises_rejection_and_verbatim_receipts_for_each_variant() {
         assert_eq!(input["additionalProperties"], false);
         assert!(input["properties"].get("artifacts").is_none());
         let checks = &input["properties"]["checks"]["items"]["properties"];
+        let inline_guidance = "cite the original failure as failed, not the exit-0 rerun as passed";
+        assert_eq!(
+            tool["description"].as_str().unwrap().contains(inline_guidance),
+            has_receipts
+        );
         if has_receipts {
+            assert!(checks["outcome"]["description"].as_str().unwrap().contains(inline_guidance));
             let description = checks["tool_call_ref"]["description"].as_str().unwrap();
             assert!(description.contains("copy the exact tool_call_ref field"));
             assert!(description.contains("do not add, replace or guess a prefix"));

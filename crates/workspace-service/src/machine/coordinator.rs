@@ -476,7 +476,7 @@ fn make_item(
         "sequence":sequence.to_string(),"revision":"1","kind":kind,"text":body,"toolStatus":if status.is_string(){status.clone()}else{Value::Null},
         "recordedAt":row["created_at"],"availability":if body.is_some(){"available"}else{"unavailable"}});
     if let Some(body) = body {
-        if body.chars().count() > 32000 {
+        if body.chars().count() > workspace_protocol::TEXT_CHARACTERS {
             item["text"] = Value::Null;
             item["availability"] = json!("unavailable");
             item["reason"] = json!("content_exceeds_wire_limit");

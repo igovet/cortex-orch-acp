@@ -200,8 +200,9 @@ pub(super) async fn record_failure(
     }) { let _ = receiver.await; }
 }
 pub(super) async fn check_digest(root: PathBuf, argv: &[String]) -> Option<String> {
-    // Reads/no-ops cannot verify a check: avoid a worktree scan for them.
-    if cortex_core::lifecycle::completion::trivial_command(argv) {
+    // Reads/no-ops need no binding. An unproved inline shell can only use it
+    // to close its own failed history.
+    if !cortex_core::lifecycle::completion::observes_check_revision(argv) {
         return None;
     }
     // The project digest alone: the same value `observe` returns, without listing
@@ -512,7 +513,7 @@ pub(super) async fn outside_capture(
     let wait_supported = waiting.is_some();
     let confirmed_mode_auto = confirmed_mode == "auto";
     let c = credential.clone();
-    let (task, dir, project_root, worker, goal) = recv(executor.publication(move |store| {
+    let (identity, dir, project_root, worker, goal) = recv(executor.publication(move |store| {
         let i = store.read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true))?;
         if writing_assignment && !confirmed_mode_auto {
             store.write(|db| writable(db, &i, None))?;
@@ -530,12 +531,19 @@ pub(super) async fn outside_capture(
         let dir = store.key().directory().join(&i.task).join(".native-output");
         cortex_core::store::locks::private_directory(&store.key().directory().join(&i.task), true)?;
         cortex_core::store::locks::private_directory(&dir, true)?;
-        Ok((i.task, dir, store.key().checkout_root().to_path_buf(), worker, goal))
+        Ok((i, dir, store.key().checkout_root().to_path_buf(), worker, goal))
     })?)
     .await?;
     let argv: Vec<String> = serde_json::from_value(args["argv"].clone())?;
     if !confirmed_mode_auto && seals_live_store(&argv) {
         return Err(CoreError::Refused("cortex_live_store"));
+    }
+    let task = identity.task.clone();
+    let _permit = crate::native_resources::channel(
+        &executor, &credential, &identity, confirmed_mode, crate::native_resources::Work::command(&argv),
+    ).await?;
+    if *cancel.borrow() {
+        return Err(CoreError::Refused("channel_or_access_changed"));
     }
     let reference = format!(
         "native-command:{}",
@@ -599,6 +607,7 @@ pub(super) async fn outside_capture(
         reference.clone(),
         crate::native_owner_controls::RunningCommand {
             task: task.clone(),
+            channel: credential.channel_id.clone(),
             cancel: stop,
             done: finished,
         },
@@ -702,7 +711,11 @@ pub(super) async fn outside_capture(
             child.wait().await
         };
         let status=tokio::select!{
-            result=tokio::time::timeout(deadline,wait)=>match result{Ok(Ok(s))=>Some(s),_=>{failure=Some("interrupted_or_timeout");None}},
+            result=tokio::time::timeout(deadline,wait)=>match result {
+                Ok(Ok(status)) => Some(status),
+                Ok(Err(_)) => { failure = Some("wait_failed"); None },
+                Err(_) => { failure = Some("timeout"); None },
+            },
             _=cancel.changed()=>{failure=Some("authority_changed");None},
             _=stopped.changed()=>{failure=Some("owner_stopped");None},
         };
@@ -731,8 +744,8 @@ pub(super) async fn outside_capture(
         use std::os::unix::process::ExitStatusExt;
         let code = status.and_then(|s| s.code());
         let signal = status.and_then(|s| s.signal());
-        if wait_supported && signal.is_some() && failure.is_none() {
-            failure=Some("process_signalled");
+        if signal.is_some() && failure.is_none() {
+            failure = Some("process_signalled");
         }
         Ok::<_,CoreError>((code,signal,failure,output_complete,late_join))
     }.await;
@@ -760,7 +773,7 @@ pub(super) async fn outside_capture(
         let mut value=json!({"revision_digest":revision_digest,"tool_call_ref":reference,"argv":argv,"cwd":root,"profile":"outside_confirmed","exit_code":code,"complete":failure.is_none()&&code.is_some(),
             "settled":true,"failure":failure,"output_complete":output_complete,"output":String::from_utf8_lossy(&prefix),"output_truncated":size>65536,"byte_count":size,"large_output_id":id});
         if late_expected { value["late_output_id"] = json!(late_id); }
-        if wait_supported {value["signal"]=json!(signal);}
+        value["signal"] = json!(signal);
         // Why the runtime ran a command_run here, and how each sudo password prompt
         // ended (answered, cancelled, expired, refused): outcomes only, never an answer.
         if let Some(note)=&rerouted {value["rerouted"]=note.clone();}
@@ -786,7 +799,7 @@ pub(super) async fn outside_capture(
             }
             db.execute("INSERT INTO large_outputs VALUES (?,?,?,'terminal',?,?,?,?,?,?,?,?)",
                 rusqlite::params![id,task,c.channel_id,hash,filename,size as i64,0,code,
-                    signal.filter(|_|wait_supported).map(|s| s.to_string()),failure,cortex_core::now()])?;
+                    signal.map(|s| s.to_string()),failure,cortex_core::now()])?;
             if late_expected {
                 db.execute("INSERT INTO large_outputs VALUES (?,?,?,'terminal',?,?,?,?,?,?,?,?)",
                     rusqlite::params![late_id,task,c.channel_id,format!("late_pending:{}", process_identity(std::process::id()).unwrap_or(Value::Null)),late_filename,0,1,Option::<i64>::None,Option::<String>::None,"late_output_pending",cortex_core::now()])?;
@@ -1728,6 +1741,13 @@ pub(super) async fn execute(
     } else {
         serde_json::from_value(args["argv"].clone())?
     };
+    let git_permit = if name == "project_git" {
+        Some(crate::native_resources::channel(
+            &executor, &credential, &i, &mode, crate::native_resources::Work::Light,
+        ).await?)
+    } else {
+        None
+    };
     if name == "project_git" {
         let mut probe = Command::new("/usr/bin/git");
         probe
@@ -1889,6 +1909,12 @@ pub(super) async fn execute(
     if name == "command_run" && mode != "auto" && seals_live_store(&argv) {
         return Err(CoreError::Refused("cortex_live_store"));
     }
+    let permit = match git_permit {
+        Some(permit) => permit,
+        None => crate::native_resources::channel(
+            &executor, &credential, &i, &mode, crate::native_resources::Work::command(&argv),
+        ).await?,
+    };
     let reference = format!(
         "native-command:{}",
         &crate::native_effects::identity()?[..24]
@@ -1912,7 +1938,7 @@ pub(super) async fn execute(
     // The managed and linked read-only profiles execute at the real checkout
     // with private output directories, so their project inputs can be bound.
     let checks_work = name == "command_run"
-        && !cortex_core::lifecycle::completion::trivial_command(&argv);
+        && cortex_core::lifecycle::completion::observes_check_revision(&argv);
     let writes = if !linked && !scoped && !readonly && name == "command_run" {
         vec![root.clone()]
     } else {
@@ -2018,6 +2044,7 @@ pub(super) async fn execute(
             name.clone(),
             checkout.clone(),
             work_set,
+            permit,
         )
         .await;
         // Never inspect a command reply's output or exit status for routing.
@@ -2072,6 +2099,7 @@ pub(super) async fn execute(
         reference.clone(),
         crate::native_owner_controls::RunningCommand {
             task: i.task.clone(),
+            channel: credential.channel_id.clone(),
             cancel: cancel.clone(),
             done: finished,
         },

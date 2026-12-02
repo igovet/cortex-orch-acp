@@ -1,5 +1,7 @@
 # ACP orchestration
 
+Workers receive recent question and answer pairs in their assignment constraints. Clipped previews are marked incomplete. When verification requires an observation only the owner can make, request it through a structured question. A localized final answer can identify each retained check by its exact name and supply a translated display label.
+
 > Runtime ownership, tool admission and synthesis are grounded in the Rust sources linked below. Detailed behavior without a Rust source or versioned observation remains unverified.
 
 
@@ -25,6 +27,38 @@ nodes select Deep. Depth sets review and verification expectations. A consultati
 separate escalation for an unresolved decision or a dedicated recovery step.
 The coordinator proposes
 executable checks for the affected surfaces.
+
+## Bounded recovery and typed ownership
+
+When a worker reports a failure that belongs to another role, the runtime records
+the failed node, assignment and plan revision and opens a dedicated, authenticated
+handoff-coordinator turn. The turn receives only the failed node's original scope;
+independent ready or running nodes are not cancelled. A handoff can retry that
+assignment at most once. An unsupported or repeatedly unsuccessful handoff returns
+to the ordinary coordinator recovery path rather than retrying indefinitely. A
+handoff turn that ends without the required runtime action is treated as
+unsettled, not as success.
+
+Plan outputs are typed and have one owner execution node. Legacy plans with one
+producer remain readable through inferred ownership; plans with missing, duplicate
+or unknown owners are refused before dispatch. The owning node's assignment brief
+contains only its declared output obligations, so a later consumer can depend on a
+specific published version rather than on an ambiguous worker report.
+
+Review findings are checked against the task's current nodes and recorded scopes.
+Unknown nodes, empty file sets and paths outside those scopes are correctable
+review findings with actionable scope information. Cross-cutting findings are
+allocated to every affected branch; an unassignable finding keeps the task on the
+coordinator recovery path with the original verdict retained.
+
+Runtime waits are durable, typed projections (node, plan revision, assignment,
+reason, next actor, resume condition and recheck time). They are derived from the
+store for capacity, provider limits, owner decisions/questions, file conflicts and
+external outages. A restart rereads the projection; it does not replay an unknown
+effect or make an unobserved wait look complete.
+Workspace presents the detailed wait projection in Work details; the conversation
+keeps actionable owner questions and decisions visible without a persistent
+technical wait list.
 
 `PLAN_ACCEPTED` and `PLAN_AMENDED` record the selected depth. An amended
 graph, a replacement plan or newly observed high review risk can raise it.
@@ -63,7 +97,11 @@ recorded argv and working directory from `command_status` or the original
 `outside_command` receipt before rerunning it. A bounded shell setup followed by a single check can establish a
 passing receipt, including a PATH export followed by `exec` of the check.
 Closure still requires the same command identity and a passing run bound to
-the submitted checkout or unchanged work set. Status 1 from a printing grep
+the submitted checkout or unchanged work set. For an inline shell the runtime
+cannot verify as a check, submit the original receipt as failed and describe the
+exact exit-zero rerun in the report instead of citing it as passed. The runtime
+can close that failure's history, but a separate direct check is needed to
+prove the result. Status 1 from a printing grep
 or Git grep, ordinary diff, or `git diff --no-index --check` is an
 observation. It is neither a pass nor a worker failure that needs repair.
 Quiet searches and explicit Git diff assertions keep their exit-status checks.
@@ -760,6 +798,8 @@ When either allowance is exhausted, the return is refused. A worker failure or a
 
 An owner-stopped worker or reviewer (its node is `cancelled` and a `WORKER_STOPPED_BY_OWNER` event follows the latest return to the coordinator) does not end the task. Cancellations the runtime makes itself when it returns to the coordinator carry no such event, so they never trigger another return. The stopped worker's open question is cancelled with it. Independent siblings keep running. Once no node is running and none is runnable, the runtime returns the task to the coordinator with the reason `worker_stopped_by_owner`, so it can replan or finish. Dependents of the stopped node never start silently: the return cancels them with the other unfinished nodes. When the return allowance is exhausted, the stop question says in plain words that a worker was stopped and the remaining planned work depends on it or has nothing left to run; it never shows an internal code.
 
+An explicit [coordinator stop](../steering-and-questions/index.md#stop-a-worker-to-replan) pauses new claims and returns to ordinary planning after the running siblings and the stopped attempt's managed effects settle. It is not a worker failure or an accepted result, and it uses the same bounded coordinator return.
+
 For a worker failure, the controller first waits for every running or pending independent sibling to finish, so the coordinator or the user sees all results before the decision. Repeated returns without a new boundary stay bounded. Several accepted revisions can still follow one another over a task's lifetime, but only up to the autonomous bound between user inputs.
 
 ### Targeted review fixes
@@ -1162,6 +1202,18 @@ holds, so a cross-task breakage still fails there.
   unrecorded. The closed check then carries `closed_by` with the closing
   `tool_call_ref`, in the node result, the `worker_result` event and the
   receipt.
+- **An unproved inline shell can close its failed history, not verify a check.**
+  Cite the original receipt as `failed`. Describe the rerun in the report; do
+  not cite it as `passed`. The latest exact rerun must have a unique receipt
+  with exit zero and intact complete output, and it must bind to the submitted
+  checkout or an unchanged work set. An unknown later command still blocks
+  closure when only a work-set binding is available. The runtime derives
+  `closed_by`, `closed_as: "runtime_observed_inline_rerun"` and the rerun binding;
+  it keeps the original check failed in history and creates no passed check.
+  `rerun_trivial_command` points to this citation route when the inline rerun
+  was cited as a pass, and `inline_rerun_unbound` asks for a newly bound rerun
+  when closure could not be established. Use a direct command to verify the
+  real check. Review and final verification are unchanged.
 - **A mistyped command line is not a failed check.** When a run's own output
   shows the check never started because its command line was mistyped (a usage,
   unknown-option or file-not-found error for the command itself), the worker does
@@ -1456,6 +1508,22 @@ when the task has no other runnable node.
 Scheduling can deliver a check later than its deadline; there is no catch-up
 busy loop. A successful check grants transactionally and continues the same
 healthy session. A queued request can yield priority to a worker whose existing reservations must be released for it to proceed. Every live file reservation still applies. If workers hold files that each other needs, the runtime returns an `access_deadlock` decision to a worker so it can change course.
+An access request blocked by a live writer can name the holding task, assignment
+and requested paths that overlap. The holder sees the waiting assignment when
+it reads the first page of that exact text file through its own channel.
+Both views require a shared checkout, project binding and owner. They carry
+reservation metadata only and never add write authority. The waiter resumes
+through the existing access decision once the holder releases the file and
+the request clears the policy checks again. The owner can open the holding
+task from the file wait and see which step holds the path.
+
+Through `shared_file_coordination`, the waiting worker can ask the exact holder
+whether the file interface will change or when to recheck. The holder can pull
+its inbox and select a structured reply, which the waiter can read from its own
+inbox. Cortex binds both sides to their current attempts and keeps the exchange
+with the waiting task. The tool carries no arbitrary text, starts no model turn
+and never releases a reservation. The existing access decision still controls
+when the worker can write.
 Private/non-canonical/unsafe paths, owner deny-write policy and read-only roles
 return runtime denials immediately, without retries. Authority loss cancels or
 orphans the continuation.
@@ -1585,3 +1653,5 @@ output, the consumer needs a fresh execution plan to adopt the new binding.
 At a planning continuation, the coordinator can deliver an evidenced Direct answer for an eligible informational request or assign collection of missing observations. Recovery guidance asks the coordinator to check an earlier worker's prerequisites against current owner decisions and provider requirements. An unavailable verification sandbox is reported as an infrastructure failure.
 
 For an ordinary task awaiting its first plan, the first coordinator turn that ends without recording a plan, answer or question gets one corrective continuation. If the second turn also ends without a result, the runtime opens a single question. Reconnecting to the conversation and automatic session replacement preserve the count. New owner input can resume the same task.
+
+During final reconciliation the coordinator submits its result through the synthesis tool. The native session withholds its ordinary draft chat text while keeping tool activity, owner questions and replies to active steering visible. The runtime publishes the accepted result once. Recorded check names retain their original wording, and the coordinator supplies the explanation in the selected chat language.

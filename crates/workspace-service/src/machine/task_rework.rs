@@ -20,7 +20,7 @@ pub(crate) fn error(code: &'static str) -> Refused {
         "stale_version" | "stale_epoch" => "The task changed. Refresh it before sending.",
         "merge_in_progress" => "Finish or abort the current merge first.",
         "rework_pending" => "A task returned for rework is not closed yet.",
-        "invalid_message" => "Write a rework message first, up to 32000 characters.",
+        "invalid_message" => "Write a rework message first, within the message size limit.",
         "invalid_attachments" | "invalid_attachment" => "The attachments could not be read.",
         "write_rule_conflict" => "One message cannot both allow and deny writes to the same path.",
         "rework_target_unavailable" => "The task's target branch is unavailable.",
@@ -512,6 +512,13 @@ pub(crate) fn admit(
     let root = store.key().checkout_root().to_string_lossy();
     let task = string(request, "taskId")?;
     let actor = crate::actor();
+    let at = store.key().checkout_root();
+    if super::pull_handoff::active(&super::pull_handoff::read(state, project, at)?)
+        && !cortex_core::workspace::draft_worktree_selected(store, project, &actor, task)
+            .map_err(|e| error(e.code()))?
+    {
+        return Err(super::pull_handoff::busy());
+    }
     settings::idle(state, project, task, &lock)?;
     let binding = if request["executionId"].is_null() {
         None

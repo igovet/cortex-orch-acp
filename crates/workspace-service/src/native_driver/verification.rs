@@ -111,7 +111,7 @@ impl NativeHost {
             let cargo_revision = (mode != CargoMode::Ordinary).then_some(intent_revision);
             let key = format!("{run}:{index}");
             let (mut receipt, mut environment, mut stale) = self
-                .verification_run(task, owner, &run, &key, &argv, &bound, &digest, mode, cargo_revision)
+                .verification_run(task, owner, &run, index, &key, &argv, &bound, &digest, mode, cargo_revision)
                 .await?;
             let mut key = key;
             let mut receipts = vec![receipt["tool_call_ref"].clone()];
@@ -132,7 +132,7 @@ impl NativeHost {
                 .await?;
                 key = format!("{run}:{index}:rerun");
                 (receipt, environment, stale) = self
-                    .verification_run(task, owner, &run, &key, &argv, &bound, &digest, mode, cargo_revision)
+                    .verification_run(task, owner, &run, index, &key, &argv, &bound, &digest, mode, cargo_revision)
                     .await?;
                 receipts.push(receipt["tool_call_ref"].clone());
             }
@@ -168,7 +168,7 @@ impl NativeHost {
                 })?).await?;
                 key = format!("{run}:{index}:cargo-rebuild");
                 (receipt, environment, _) = self
-                    .verification_run(task, owner, &run, &key, &argv, &bound, &digest, CargoMode::Rebuild, revision)
+                    .verification_run(task, owner, &run, index, &key, &argv, &bound, &digest, CargoMode::Rebuild, revision)
                     .await?;
                 receipts.push(receipt["tool_call_ref"].clone());
             }
@@ -282,6 +282,7 @@ impl NativeHost {
         task: &str,
         owner: &OwnerEpoch,
         run: &str,
+        index: usize,
         key: &str,
         argv: &[String],
         bound: &str,
@@ -289,13 +290,23 @@ impl NativeHost {
         mode: CargoMode,
         expected_revision: Option<i64>,
     ) -> CoreResult<(Value, Option<&'static str>, Option<String>)> {
-        let mut receipt = match self.owner_verify_mode(task, owner, argv, mode, expected_revision).await {
+        let mut receipt = match self.owner_verify_mode(task, owner, argv, mode, expected_revision, Some((run, index))).await {
             Ok(r) => r,
             Err(err) => {
                 json!({"tool_call_ref":key,"argv":argv,"profile":"native-readonly-landlock-seccomp",
                 "observation":{"complete":false,"failure":err.code(),"exit_code":null}})
             }
         };
+        // A container's immutable bytes must match this task's reviewed source,
+        // even if the live checkout changed and was restored while it ran.
+        if argv.first().map(String::as_str) == Some("cortex-verify-container")
+            && (digest.as_ref().is_none_or(|d|
+                receipt["shared_verification"]["source_digest"] != *d)
+                || receipt["shared_verification"]["cleanup_confirmed"] != true)
+        {
+            receipt["observation"]["complete"] = json!(false);
+            receipt["observation"]["failure"] = json!("shared_verification_snapshot_mismatch");
+        }
         // The owner verifier observes the bytes again immediately after the
         // selected command. An absent or changed source witness cannot bind Cargo.
         if digest.as_ref().is_none_or(|d| receipt["cargo_artifact"]["source_digest"] != *d)

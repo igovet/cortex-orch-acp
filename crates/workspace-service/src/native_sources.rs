@@ -220,17 +220,22 @@ pub(super) fn execute(store: &Store, i: &Identity, channel: &str, name: &str, ar
     }
     // A constraint omitted from a recovery capsule stays readable in full.
     if let Some(id) = reference.strip_suffix(":constraint") {
-        let id = id
-            .parse::<i64>()
+        // Capsule IDs namespace runtime steering events separately from task events.
+        let steering = id.strip_prefix("steering:");
+        let event_id = steering.unwrap_or(id).parse::<i64>()
             .map_err(|_| CoreError::Refused("invalid_source_ref"))?;
+        let query = if steering.is_some() {
+            "SELECT 'owner_steering',json_object('text',json_extract(payload_json,'$.text')),
+                    created_at,'owner' FROM runtime_events
+             WHERE task_id=? AND id=? AND type='USER_STEERING'"
+        } else {
+            "SELECT event_type,payload_json,created_at,origin FROM task_events
+             WHERE task_id=? AND id=?
+             AND event_type IN ('user_message','coordinator_clarification','coordinator_decision')"
+        };
         let row: Option<(String, String, String, String)> = store.read(|db| {
-            Ok(db
-                .query_row(
-                    "SELECT event_type,payload_json,created_at,origin FROM task_events WHERE task_id=? AND id=?
-                    AND event_type IN ('user_message','coordinator_clarification','coordinator_decision')",
-                    (&i.task, id),
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
+            Ok(db.query_row(query, (&i.task, event_id),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
                 .optional()?)
         })?;
         let (kind, payload, created, origin) =
@@ -241,10 +246,10 @@ pub(super) fn execute(store: &Store, i: &Identity, channel: &str, name: &str, ar
             None => payload.to_string().into_bytes(),
         };
         let meta = json!({"source_ref":reference,"block_index":null,"kind":"constraint","event_type":kind,
-            "event_id":id,"origin":origin,"created_at":created,
-            "trust_label":if kind=="user_message"{"user_direct"}else{"runtime_recorded"},
+            "event_id":if steering.is_some(){json!(id)}else{json!(event_id)},"origin":origin,"created_at":created,
+            "trust_label":if matches!(kind.as_str(),"user_message" | "owner_steering"){"user_direct"}else{"runtime_recorded"},
             "availability":"stored","reason":null,"sha256":hash(&bytes)});
-        return Ok(reply(page(meta, &bytes, offset, limit, true)));
+        return Ok(reply(page(meta, &bytes, offset, limit, false)));
     }
     let (report, index) = reference
         .rsplit_once(':')
@@ -332,6 +337,10 @@ pub(super) fn execute(store: &Store, i: &Identity, channel: &str, name: &str, ar
             .as_str()
             .is_some_and(|s| s.starts_with("image/"))
     {
+        if batched {
+            meta["image_deferred"] = json!(true);
+            return Ok(reply(meta));
+        }
         meta["encoding"] = json!("base64");
         meta["image_in_content"] = json!(true);
         let mut result = reply(meta.clone());

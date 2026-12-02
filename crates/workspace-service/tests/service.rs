@@ -796,6 +796,18 @@ async fn native_history_follow_is_private_bounded_and_reopens_only_from_its_boun
     }
     assert!(tokio::time::timeout(Duration::from_millis(100), read_frame(&mut follow)).await.is_err());
 
+    // The desktop takes its first window through the query route, then
+    // starts following from that snapshot. Commit a reply in between.
+    let queried = service.native_query(json!({
+        "protocol": {"major": 2, "mapping": 2}, "projectId": project,
+        "requestId": "history-follow-bootstrap", "operation": "history.earlier",
+        "payload": {"target": "head-draft", "cursor": null, "limit": 1}
+    })).await.unwrap();
+    let queried_page = &queried["data"]["value"];
+    assert_eq!(queried_page["items"], json!([]));
+    assert_eq!(queried_page["tailCursor"], initial_cursor);
+    assert_eq!(queried["generation"], initial["generation"]);
+
     store.write(|db| {
         db.execute("UPDATE runtime_tasks SET state='WAITING_USER' WHERE task_id='head-task'", [])?;
         db.execute("INSERT INTO pending_questions(id,task_id,dedup_key,text,created_at)
@@ -824,8 +836,8 @@ async fn native_history_follow_is_private_bounded_and_reopens_only_from_its_boun
 
     drop(follow);
     let mut resume = params.clone();
-    resume["generation"] = initial["generation"].clone();
-    resume["cursor"] = initial_cursor;
+    resume["generation"] = queried["generation"].clone();
+    resume["cursor"] = queried_page["tailCursor"].clone();
     let (mut replay, ack) = open_history_socket(&service, resume.clone()).await;
     assert_eq!(ack["result"]["subscribed"], true);
     let replayed = socket_value(&mut replay).await["params"].clone();

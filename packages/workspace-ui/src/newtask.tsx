@@ -12,6 +12,7 @@ import { ActionBar, Toolbar } from "./layout";
 import { sessionOptions } from "./port/real";
 import type { Route } from "./router";
 import { sprintModeDescription, projectsOn, readyStep, sprintTitle } from "./selectors";
+import { InitialTaskTitle } from "./task-edit";
 import { TaskWorkspaceDock, TaskWorkspacePanel } from "./task-workspace";
 
 /** A branch-safe name, cut at a word so a long title never ends mid-word. */
@@ -24,7 +25,7 @@ function slug(text: string) {
 const NAMING_DELAY = 500;
 type TitleState = "empty" | "naming" | "named" | "failed";
 
-/** New task or sprint. The description is the only required field; Cortex writes the title, and the owner can always rename it. */
+/** New task or sprint. The description is required; new tasks can also be named before saving. */
 export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
   const ws = useWs();
   const request = createRequestFeedback();
@@ -38,15 +39,15 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
   const chooseCheckout = (value: "worktree" | "main") => { checkoutPicked = true; setCheckout(value); };
   // A folder without Git has no branches: the task works in the folder itself, and nothing offers a branch choice.
   const noGit = () => summary()?.project.hasGit === false;
-  const noWorktree = () => noGit() ? ws.t("worktreeNeedsGit") : !ws.can(FEATURES.taskWorktrees) ? ws.t("noTaskWorktrees")
-    : kind() !== "sprint" && pickedSprint()?.runMode === "automatic" && pickedSprint()?.checkout?.shared !== true ? ws.t("worktreeNeedsManualOrHybrid") : undefined;
+  const noWorktree = () => noGit() ? ws.t("worktreeNeedsGit") : !ws.can(FEATURES.taskWorktrees) ? ws.t("noTaskWorktrees") : undefined;
   const separate = () => !noWorktree();
   const checkout = () => pickedSprint()?.checkout?.kind ?? (separate() ? chosen() : "main");
   const [runMode, setRunMode] = createSignal<SprintRunMode>("manual");
-  // A worktree sprint shares one worktree by default; the owner can ask for one per task, which runs in Manual only.
+  // A worktree sprint shares one worktree by default; separate task worktrees support
+  // Manual and Automatic. Automatic leaves each completed branch for owner integration.
   const [scope, setScope] = createSignal<"sprint" | "task">("sprint");
   const perTask = () => kind() === "sprint" && checkout() === "worktree" && scope() === "task";
-  createEffect(() => { if (perTask() && runMode() !== "manual") setRunMode("manual"); });
+  createEffect(() => { if (perTask() && runMode() === "hybrid") setRunMode("manual"); });
   const [chosenRoute, setSettings] = createSignal<TaskSettings>(defaults.settings);
   let routePicked = false;
   // With no choice per task, this is the machine's own, which may arrive after the page opens.
@@ -59,6 +60,7 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
   const [otherBranch, setOtherBranch] = createSignal<string | null>(null);
   const [titleState, setTitleState] = createSignal<TitleState>("empty");
   const [renamed, setRenamed] = createSignal<string | null>(null);
+  const [manualTitle, setManualTitle] = createSignal("");
   const projects = createMemo(() => projectsOn(ws.store.index(), ws.machine().id).filter(s => s.project.activated !== false));
   const [picked, setPicked] = createSignal<string | null>(props.route.project);
   const summary = () => projects().find(p => p.project.id === picked()) ?? projects().find(p => !p.offline) ?? projects()[0];
@@ -81,7 +83,7 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
     : (pickedSprint()?.checkout?.kind === "worktree" ? noWorktree() ?? null : null);
   const empty = () => !text().trim();
   const draftTitle = () => ws.demo?.title.draft(text()) ?? "";
-  const title = () => renamed() ?? draftTitle();
+  const title = () => ws.demo ? renamed() ?? draftTitle() : manualTitle().trim();
   const branch = () => `cw/${slug(title())}`;
   const kind = () => props.route.kind;
   const defaultBranch = () => summary()?.project.defaultBranch ?? "";
@@ -96,7 +98,7 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
   const swap = (next: "task" | "sprint") => ws.go({ ...props.route, kind: next }, { replace: true });
   const mic = createDictation();
   const files = createAttachments();
-  createUnsent(() => !empty() || files.files().length > 0);
+  createUnsent(() => !empty() || !!manualTitle().trim() || files.files().length > 0);
   let naming: ReturnType<typeof setTimeout> | undefined;
   const generate = () => {
     clearTimeout(naming);
@@ -125,17 +127,21 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
     if (saving() || files.busy()) return;
     const s = summary();
     if (empty() || blocked() || !s) return;
+    const prepared = files.prepare(text());
+    if (!prepared) return;
     setSaving(true);
     try {
     if (kind() === "sprint") {
-      const receipt = await request.run({ type: "create_sprint", projectId: s.project.id, description: text(), attachments: files.files(), runMode: runMode(), checkout: checkout() === "worktree" ? { kind: "worktree", shared: scope() === "sprint" } : { kind: "main" }, settings: settings(), targetBranch: target(), taskRoute: routePicked ? "sprint" : "automatic" });
+      const receipt = await request.run({ type: "create_sprint", projectId: s.project.id, description: prepared.text, attachments: prepared.attachments, runMode: runMode(), checkout: checkout() === "worktree" ? { kind: "worktree", shared: scope() === "sprint" } : { kind: "main" }, settings: settings(), targetBranch: target(), taskRoute: "automatic" });
       if (!receipt.ok || !receipt.entityId) return;
       // Route and target are recorded before the planning start.
       ws.go({ name: "sprint", machine: s.machine.id, project: s.project.id, sprint: receipt.entityId, tab: "planning" });
       return;
     }
+    const initialTitle = manualTitle().trim();
     const receipt = await request.run({
-      type: "create_task", projectId: s.project.id, description: text(), attachments:files.files(), settings: settings(), sprintId: pickedSprint()?.id,
+      ...(initialTitle ? { draftTitle: initialTitle } : {}),
+      type: "create_task", projectId: s.project.id, description: prepared.text, attachments: prepared.attachments, settings: settings(), sprintId: pickedSprint()?.id,
       checkout: checkout() === "main" ? { kind: "main" } : { kind: "worktree", branch: branch(), path: `worktrees/${slug(title())}-${ws.unique()}` },
     });
     if (!receipt.ok || !receipt.entityId) {
@@ -146,7 +152,7 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
     // The task exists now: a refused target must not keep the owner on this form, where saving again would make a second task.
     if (target() && ws.can(capabilityOf("set_target"))) { const saved = await ws.run({ type: "set_target", taskId, branch: target() }); if (!saved.ok) { ws.go({ name: "task", machine: s.machine.id, task: taskId }); return; } }
     if (renamed() !== null) { if (ws.can(capabilityOf("rename_task"))) void ws.run({ type: "rename_task", taskId, title: renamed()! }); }
-    else if (ws.can(capabilityOf("generate_title"))) void ws.run({ type: "generate_title", taskId, fail: titleState() === "failed" });
+    else if (!initialTitle && ws.can(capabilityOf("generate_title"))) void ws.run({ type: "generate_title", taskId, fail: titleState() === "failed" });
     if (start) {
       const started = await request.run({ type: "start_task", taskId, now: ws.store.clock() });
       if (started.ok) { ws.go({ name: "task", machine: s.machine.id, task: taskId }); return; }
@@ -184,7 +190,7 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
     </div>
     <Show when={kind() === "sprint" && checkout() === "worktree" && !pickedSprint()}><div class="two" role="radiogroup" aria-label="Worktree scope">
       <label class="rc"><input type="radio" name="worktree-scope" checked={scope() === "sprint"} onChange={() => setScope("sprint")} /><span><span class="t">One worktree for the whole sprint</span><span class="d">Every task works in the same worktree and branch. Finishing a task commits its own files there.</span></span></label>
-      <label class="rc"><input type="radio" name="worktree-scope" checked={scope() === "task"} onChange={() => setScope("task")} /><span><span class="t">Separate worktree per task</span><span class="d">Each task gets its own branch and worktree. Runs in Manual mode only.</span></span></label>
+      <label class="rc"><input type="radio" name="worktree-scope" checked={scope() === "task"} onChange={() => setScope("task")} /><span><span class="t">Separate worktree per task</span><span class="d">Each task gets its own branch and worktree. Manual and Automatic are available; Automatic leaves each finished branch for you to review and merge.</span></span></label>
     </div></Show>
     <Show when={checkout() === "main" && !p.panel}><div class="note-box"><I n="alert" s={14} class="st-warn" /><span>{kind() === "sprint" ? "All tasks edit" : "The task edits"} the same files you have open, and your uncommitted changes count as part of the work. Rules for two tasks writing here at once are not settled yet.</span></div></Show>
   </div>;
@@ -226,6 +232,9 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
       <For each={projects()}>{s => <MenuItem label={s.project.name} sub={s.offline ? "Offline" : undefined} check={s === summary()} onSelect={() => setPicked(s.project.id)} />}</For>
     </Pop>
 
+    <Show when={kind() === "task" && !ws.demo && ws.can(FEATURES.initialTaskTitle)}>
+      <InitialTaskTitle value={manualTitle()} onInput={setManualTitle} disabled={saving()} />
+    </Show>
     {/* The plane saves a draft, or for a sprint starts planning. Saving never starts the task: Start now below is its own explicit choice. */}
     <div ref={form}><MessageComposer label={kind() === "sprint" ? "Describe the sprint" : "Describe the task"} placeholder={kind() === "sprint" ? "Describe the sprint. Tag @files, use /skills, paste images and logs, or attach files." : "Describe the task. Tag @files, use /skills, paste images and logs, or attach files."}
       suggest={projectId() ? { projectId: projectId()!, skills: true } : undefined}
@@ -242,14 +251,14 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
         <div class="two">
           <label class="rc"><input type="radio" name="sprint-run" checked={runMode() === "manual"} onChange={() => setRunMode("manual")} /><span><span class="t">Manual</span><span class="d">{sprintModeDescription.manual}</span></span></label>
           <label class={`rc${perTask() ? " ws-rc-off" : ""}`} data-why={perTask() ? ws.t("separateWorktreesManualOnly") : undefined}><input type="radio" name="sprint-run" disabled={perTask()} checked={runMode() === "hybrid"} onChange={() => setRunMode("hybrid")} /><span><span class="t">Hybrid</span><span class="d">{sprintModeDescription.hybrid}</span></span></label>
-          <label class={`rc${perTask() ? " ws-rc-off" : ""}`} data-why={perTask() ? ws.t("separateWorktreesManualOnly") : undefined}><input type="radio" name="sprint-run" disabled={perTask()} checked={runMode() === "automatic"} onChange={() => setRunMode("automatic")} /><span><span class="t">Automatic</span><span class="d">{sprintModeDescription.automatic}</span></span></label>
+          <label class="rc"><input type="radio" name="sprint-run" checked={runMode() === "automatic"} onChange={() => setRunMode("automatic")} /><span><span class="t">Automatic</span><span class="d">{sprintModeDescription.automatic}{perTask() ? " Finished task branches wait for your review and merge." : ""}</span></span></label>
         </div>
       </div>
       <Checkout />
       <Target hint="Git default branch for this sprint. Each task can override it." />
     </div>}>
       <div style={{ display: "grid", gap: "14px" }}>
-        <Show when={!ws.demo}><div class="note-box plain">The task gets its title after saving. Until then, its description is shown. Click the title to change it.</div></Show>
+        <Show when={!ws.demo && !ws.can(FEATURES.initialTaskTitle)}><div class="note-box plain">The task gets its title after saving. Until then, its description is shown. Click the title to change it.</div></Show>
         <Show when={ws.demo}><dl class="title-prev">
           <dt>Title</dt>
           <Show when={titleState() === "empty"}><dd><span class="muted">Written from your description. Click the title to change it.</span></dd></Show>

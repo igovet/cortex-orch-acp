@@ -1,5 +1,11 @@
 import type { McpServer, ConnectResult } from "./index";
-import type { Activity, CommandOutput, CommandOutputRead, Decision, EngineWeeklyUsage, LiveSprintGraph, Machine, Message, Project, ProjectRepo, SessionOptions, Sprint, Task, TaskChanges, TaskSession, TimelineEntry, Worker, WorkspaceCommand, WorkspaceState } from "./types";
+import type { Acceptance, Activity, CommandOutput, CommandOutputRead, Decision, EngineWeeklyUsage, LiveSprintGraph, Machine, Message, Project, ProjectRepo, SessionOptions, Sprint, Task, TaskChanges, TaskSession, TimelineEntry, Worker, WorkspaceCommand, WorkspaceState } from "./types";
+
+/** A label only. An opaque saved result version must not be printed as an ordinal. */
+export const acceptedVersionSuffix = (acceptance?: Acceptance | null): string => {
+  const number = acceptance?.displayVersion ?? (typeof acceptance?.version === "number" ? acceptance.version : undefined);
+  return number === undefined ? "" : ` v${number}`;
+};
 
 /**
  * The one seam between the presentation and any backend. A screen sends intents and reads projections; it never changes
@@ -54,7 +60,10 @@ export type ConversationUpdate = { kind: "conversation"; projectId: string; exec
     conversationRead?: {state:"ready"} | TaskSession["historyRead"]; orderedConversation?: boolean;
   };
 };
-export type PortUpdate = { kind: "preview"; slice: ProjectSlice; facts: ProjectFacts } | { kind: "enrichment"; update: ProjectionUpdate } | { kind: "project_state"; project: Project; issue: string | null; cause?: string | null } | { kind: "project_migration"; projectId: string; active: boolean } | { kind: "delta"; update: ProjectionUpdate } | { kind: "registry"; projectIds: string[] } | ProjectionUpdate | { kind: "connection"; connection: PortConnection } | { kind: "facts"; facts: ProjectFacts } | { kind: "machine"; facts: MachineFacts }
+export type RepositoryReadState = { status: "loading" } | { status: "error"; message: string }
+  | { status: "loaded" | "not-a-repository"; repo: ProjectRepo; openBranch: string; defaultBranch: string };
+export type RepositoryUpdate = { kind: "repository"; projectId: string; read: RepositoryReadState };
+export type PortUpdate = RepositoryUpdate | { kind: "preview"; slice: ProjectSlice; facts: ProjectFacts } | { kind: "enrichment"; update: ProjectionUpdate } | { kind: "project_state"; project: Project; issue: string | null; cause?: string | null } | { kind: "project_migration"; projectId: string; active: boolean } | { kind: "delta"; update: ProjectionUpdate } | { kind: "registry"; projectIds: string[] } | ProjectionUpdate | { kind: "connection"; connection: PortConnection } | { kind: "facts"; facts: ProjectFacts } | { kind: "machine"; facts: MachineFacts }
   /** With `projectId`: that project's events arrived, so its tasks and facts are read again. Without: what the machine can
    *  do changed (a resubscribe, a registry change), so everything is read again. */
   | { kind: "refresh"; projectId?: string } | ConversationUpdate;
@@ -102,10 +111,14 @@ export interface WorkspacePort {
   /** With a project, a stored environment value is kept from that project's registry instead of the machine's. */
   discoverMcp?(server: McpServer, projectId?: string | null): Promise<ConnectResult>;
   takeDroppedFiles?(): Promise<import("./types").Attachment[]>;
+  /** Complete saved text, read only for the open detail or editor. An expected version binds a draft read to its edit base. */
+  readTaskDescription?(projectId: string, taskId: string, expectedVersion?: string): Promise<string>;
   /** A saved task's files, fetched on demand rather than duplicated in every board snapshot. */
   readTaskAttachments?(taskId: string): Promise<import("./types").AttachmentInput[]>;
   /** Uploads files the owner just attached, once; every later command carries the references it answers. */
   uploadAttachments?(files: import("./types").Attachment[]): Promise<import("./types").AttachmentRef[]>;
+  /** Writes confirmed pasted text to the selected local checkout and returns its relative path. */
+  savePastedProjectFile?(projectId: string, checkoutId: string, taskId: string | undefined, text: string): Promise<{path: string; size: number; sha256: string}>;
   /** One saved file's bytes, read only to show or save it. */
   readAttachment?(file: import("./types").AttachmentRef): Promise<import("./types").Attachment>;
   readClipboardImage?(): Promise<import("./types").Attachment[]>;
@@ -118,6 +131,8 @@ export interface WorkspacePort {
   cancelDirectorySearch?(machineId: string, session: string): Promise<void>;
   readWorkerActivity?(taskId: string, workerId: string, cursor?: string): Promise<Pick<Worker, "activity" | "activityCursor" | "messages">>;
   readReport?(taskId: string, reportId: string, cursor?: string): Promise<import("@cortex/workspace-contract").ReportPage>;
+  /** Retry a Git snapshot without rereading the board. The answer arrives as a project-scoped update. */
+  retryRepository?(projectId: string): void;
   /** Reads one task's retained conversation again now, after a read that did not complete. The result arrives as an update. */
   retryHistory?(taskId: string): void;
   /** Reads the next older part of a task's conversation, when only its latest part is held (`historyEarlier`). The rows
@@ -311,9 +326,10 @@ export function overlayTask(task: Task, overlay: TaskOverlay | undefined, branch
     next.observedPhase = task.observedPhase;
     if (ownerPaused) next.integration = null;
   }
-  // Acceptance stores the wire source version; screens label the result sequence.
-  if (next.acceptance && next.result && String(next.acceptance.version) === next.result.sourceVersion && next.acceptance.digest === next.result.digest) {
-    next.acceptance = { ...next.acceptance, version: next.result.version };
+  // A fallback read can derive the display ordinal only from the same result.
+  if (next.acceptance && next.acceptance.displayVersion === undefined && next.result?.sourceVersion &&
+      next.acceptance.version === next.result.sourceVersion && next.acceptance.digest === next.result.digest) {
+    next.acceptance = { ...next.acceptance, displayVersion: next.result.version };
   }
   if (status && !reopened) next.observedPhase = undefined;
   // A recorded automatic finish is settled even if the native read is still catching up.
@@ -358,7 +374,7 @@ function withFactEntries(session: TaskSession, facts: ProjectFacts): TaskSession
     ...(facts.overlays[session.taskId]?.acceptance?.automatic ? [{
       id: `${FACT_ENTRY}automatic-acceptance`,
       kind: "line" as const, icon: "check-circle",
-      text: `Automatically accepted v${facts.overlays[session.taskId]!.acceptance!.version}`,
+      text: `Automatically accepted${acceptedVersionSuffix(facts.overlays[session.taskId]!.acceptance)}`,
       at: facts.overlays[session.taskId]!.acceptance!.at ?? null, rule: false,
     }] : []),
     ...said.map(m => ({ id: `${FACT_ENTRY}message:${m.id}`, kind: "message" as const, messageId: m.id })),

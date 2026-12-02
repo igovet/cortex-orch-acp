@@ -1,6 +1,6 @@
 import { createSignal, onCleanup, onMount, Show } from "solid-js";
 import type { Attachment } from "@cortex/workspace-domain";
-import { attachmentPreview } from "./attachments";
+import { attachmentPreview, attachmentText } from "./attachments";
 import { useWs } from "./ctx";
 import { I, placeFocus } from "./kit";
 
@@ -11,6 +11,8 @@ const clamp = (n: number, limit: number) => Math.min(limit, Math.max(-limit, n))
 export function AttachmentViewer(props: { file: Attachment; onClose: () => void }) {
   const ws = useWs();
   const source = attachmentPreview(props.file);
+  // A text file reads as its text; its first 20,000 characters are shown and the rest stays in the file.
+  const text = source ? null : attachmentText(props.file);
   const [view, setView] = createSignal(fit);
   const [broken, setBroken] = createSignal(false), [dragging, setDragging] = createSignal(false);
   const [saved, setSaved] = createSignal(""), [failure, setFailure] = createSignal(""), [saving, setSaving] = createSignal(false);
@@ -93,8 +95,12 @@ export function AttachmentViewer(props: { file: Attachment; onClose: () => void 
         drag = { id: e.pointerId, x: e.clientX, y: e.clientY };
       }}
       on:pointerup={endDrag} on:pointercancel={endDrag} on:lostpointercapture={endDrag}>
-      <Show when={preview()} fallback={
-        <div class="ws-attachment-empty"><strong>{props.file.name}</strong>
+      <Show when={preview()} fallback={text
+        ? <div class="ws-attachment-empty"><strong>{props.file.name}</strong>
+          <pre class="ws-attachment-text" tabIndex={0} aria-label={`Text of ${props.file.name}`}>{text.text}</pre>
+          <Show when={text.truncated}><p class="ws-attachment-note">Showing the first 20,000 characters. The whole file is sent.</p></Show>
+        </div>
+        : <div class="ws-attachment-empty"><strong>{props.file.name}</strong>
           <p role={broken() ? "alert" : undefined}>{broken() ? "This image could not be displayed." : "There is no preview for this kind of file."}</p>
         </div>
       }>

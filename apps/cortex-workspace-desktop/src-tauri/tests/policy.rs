@@ -195,6 +195,7 @@ fn the_main_window_has_only_the_declared_workspace_commands() {
             "allow-workspace-notify",
             "allow-workspace-open-result-target",
             "allow-workspace-close",
+            "allow-workspace-edit-key",
         ]
     );
 }

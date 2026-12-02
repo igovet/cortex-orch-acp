@@ -1500,6 +1500,42 @@ async fn battery(
             format!("reviews {reviews}, running {running}"),
         );
     }
+    // Review findings are corrected in the same authenticated session when the
+    // coordinator target is malformed. The runtime must reject the unsafe
+    // mapping without publishing a review or starting a repair, then accept the
+    // exact valid finding on the next turn.
+    if verdict.as_ref().is_some_and(|(v, _)| *v == "REQUEST_CHANGES") {
+        let mut malformed = args.clone();
+        malformed["request_key"] = json!(format!("invalid-findings-{}", w.node));
+        malformed["findings"] = json!([{
+            "node":"unknown-review-node",
+            "files":["area/work/out.txt"],
+            "fix":"Correct the fixture output.",
+            "cross_cutting":false
+        }]);
+        let refused = turn(&d, &home, &[call("result_submit", malformed)]).await;
+        match refused.replies.first() {
+            Some(reply) => {
+                let sc = &reply["result"]["structuredContent"];
+                ledger.check(
+                    role,
+                    "malformed review target is correctable in place",
+                    reply["result"]["isError"] == true
+                        && sc["code"] == "review_findings_scope"
+                        && sc["recorded"] == false,
+                    compact(reply),
+                );
+            }
+            None => {
+                ledger.check(
+                    role,
+                    "malformed review target is correctable in place",
+                    false,
+                    format!("no reply ({})", refused.stop),
+                );
+            }
+        }
+    }
     let key = args["request_key"].as_str().unwrap().to_owned();
     // A report missing a required section is a correctable error naming exactly that
     // heading; the corrected report with the same request_key is then recorded.

@@ -1,10 +1,10 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://cortex.local/workspace/wire-1.16.schema.json",
+  "$id": "https://cortex.local/workspace/wire-1.19.schema.json",
   "title": "Cortex Workspace wire subset",
   "x-wire-version": {
     "major": 1,
-    "minor": 16
+    "minor": 19
   },
   "x-mapping-version": "1",
   "x-limits": {
@@ -15,7 +15,7 @@
     "frameBytes": 8388608,
     "attachmentBytes": 4194304,
     "attachmentFiles": 8,
-    "textCharacters": 32000,
+    "textCharacters": 500000,
     "requestIdCharacters": 128
   },
   "x-operations": [
@@ -765,7 +765,7 @@
     },
     "Text": {
       "type": "string",
-      "maxLength": 32000
+      "maxLength": 500000
     },
     "Protocol": {
       "type": "object",
@@ -806,7 +806,7 @@
           "type": "integer", "minimum": 1048576, "maximum": 8388608
         },
         "textCharacters": {
-          "const": 32000
+          "type": "integer", "minimum": 32000, "maximum": 500000
         },
         "requestIdCharacters": {
           "const": 128
@@ -1044,10 +1044,11 @@
       "type": "object",
       "properties": {
         "attachments": {"$ref": "#/$defs/Attachments"},
+        "draftTitle": {"type": "string", "minLength": 1, "maxLength": 200},
         "description": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 32000
+          "maxLength": 500000
         },
         "settings": {
           "type": "object",
@@ -1349,6 +1350,20 @@
       ],
       "additionalProperties": false
     },
+    "OrchestrationWait": {
+      "type": "object",
+      "properties": {
+        "node": {"anyOf": [{"$ref": "#/$defs/Identity"}, {"type": "null"}]},
+        "revision": {"$ref": "#/$defs/PositiveDecimal"},
+        "assignmentRef": {"anyOf": [{"$ref": "#/$defs/Identity"}, {"type": "null"}]},
+        "reason": {"$ref": "#/$defs/Text"},
+        "nextActor": {"$ref": "#/$defs/Text"},
+        "resumeWhen": {"$ref": "#/$defs/Text"},
+        "recheckAt": {"anyOf": [{"type": "string", "maxLength": 64}, {"type": "null"}]}
+      },
+      "required": ["node", "revision", "assignmentRef", "reason", "nextActor", "resumeWhen"],
+      "additionalProperties": false
+    },
     "Activity": {
       "type": "object",
       "properties": {
@@ -1550,6 +1565,11 @@
             "releaseTarget": {"$ref": "#/$defs/Text"}
           },
           "required": ["holderTaskId", "releaseTarget"]
+        },
+        "orchestrationWaits": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/OrchestrationWait"},
+          "maxItems": 64
         },
         "waitReason": {
           "anyOf": [
@@ -2409,7 +2429,7 @@
           "historyPerPage": 100,
           "pageContentBytes": 65536,
           "frameBytes": 8388608,
-          "textCharacters": 32000,
+          "textCharacters": 500000,
           "requestIdCharacters": 128
         },
         "generation": "9007199254740993",
@@ -3685,7 +3705,7 @@
           "historyPerPage": 100,
           "pageContentBytes": 65536,
           "frameBytes": 8388608,
-          "textCharacters": 32000,
+          "textCharacters": 500000,
           "requestIdCharacters": 128
         },
         "generation": "9007199254740993",

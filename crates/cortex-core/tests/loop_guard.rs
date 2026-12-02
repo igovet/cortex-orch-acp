@@ -81,6 +81,66 @@ fn latest(s: &Store, task: &str, kind: &str) -> Value {
     .unwrap()
 }
 
+#[test]
+fn undelivered_goal_replans_use_the_ladder_without_waiving_delivery() {
+    let (_p, store, task) = start();
+    let mut next = support::with_goal(&test_plan());
+    next["outcomes"] = json!([
+        {"id":"prepare","statement":"The changes are prepared"},
+        {"id":"deliver","statement":"The changes are delivered"}
+    ]);
+    next["tasks"][0]["delivers"] = json!(["prepare", "deliver"]);
+    for (round, strategy) in [
+        None,
+        None,
+        Some("repair"),
+        Some("escalate_route"),
+        Some("consult"),
+        Some("reassign"),
+        None,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        store.write(|db| {
+            plan::accept_tx(db, &task, "coordinator", &format!("plan-{round}"), &next)?;
+            let revision = domain::task_tx(db, &task)?.1;
+            db.execute(
+                "INSERT INTO runtime_nodes (task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status,result_json)
+                 VALUES (?,?,'_review_1','code-reviewer','Review','[]','[]','review','completed',?)",
+                (&task, revision, json!({
+                    "verdict":"APPROVE","report_ref":format!("review-{round}"),
+                    "goal_coverage":[{"id":"prepare","delivered":round > 0 && round != 2},
+                        {"id":"deliver","delivered":round == 2}]
+                }).to_string()),
+            )?;
+            db.execute("UPDATE runtime_tasks SET state='REVIEWING' WHERE task_id=?", [&task])?;
+            lifecycle::review::advance_tx(db, &task)?;
+            if round < 2 {
+                assert!(automatic::owed(db, &task)?.is_none());
+                domain::settle_recovery_tx(db, &task, TaskState::Planning)?;
+            } else if let Some(strategy) = strategy {
+                let owed = automatic::owed(db, &task)?.expect("owed goal recovery");
+                assert_eq!(owed.evidence["strategy"], strategy);
+                assert_eq!(owed.evidence["reason"], "goal_not_met");
+                automatic::resume_tx(db, &task, owed.event)?.expect("resume goal recovery");
+            } else {
+                assert_eq!(domain::task_tx(db, &task)?.0, TaskState::WaitingUser);
+                assert!(automatic::owed(db, &task)?.is_none());
+            }
+            Ok(())
+        }).unwrap();
+    }
+    assert_eq!(count(&store, &task, "RETURNED_TO_COORDINATOR"), 2);
+    assert_eq!(count(&store, &task, "VERIFICATION_PASSED"), 0);
+    let question = latest(&store, &task, "USER_QUESTION_REQUESTED");
+    assert_eq!(question["option_ids"], json!(["retry_now", "other_approach", "retry_later"]));
+    assert!(question["question"].as_str().unwrap().contains("The changes are delivered"));
+    let owed = answer(&store, &task, question["question_id"].as_str().unwrap(), "accept_unverified");
+    assert_eq!(owed.evidence["owner_choice"], "other_approach");
+    assert_eq!(latest(&store, &task, "LOOP_BROKEN")["action"], "ask_owner");
+}
+
 /// The real failed-verification shape (cortex store, `VERIFICATION_FAILED`), with a
 /// checkout digest that changes on every attempt.
 fn verification_failed(db: &Transaction<'_>, task: &str, attempt: i64) {
@@ -865,7 +925,7 @@ fn an_incomplete_review_with_a_cross_cutting_finding_is_fixed_never_verified() {
     })
     .unwrap();
     let requested = latest(&s, &task, "REVIEW_CHANGES_REQUESTED");
-    assert_eq!(requested["fallback"], "cross_cutting");
+    assert_eq!(requested["fallback"], "cross_cutting_unassigned");
     assert_eq!(requested["fixes"], json!(["_fix_1_work"]));
     assert_eq!(count(&s, &task, "REVIEW_DEAD_END_ROUTED"), 0);
     assert_eq!(count(&s, &task, "REVIEW_LIMIT_DISCLOSED"), 0);

@@ -84,10 +84,10 @@ fn deltas_use_entity_versions_and_reject_conflicting_upserts() {
 #[test]
 fn decoder_enforces_text_frame_utf8_and_page_bounds_before_dispatch() {
     let mut v = json!({"protocol":{"major":2,"mapping":2},"requestId":"k","operation":"tasks.create",
-        "payload":{"taskId":"t","description":"界".repeat(32000)}});
+        "payload":{"taskId":"t","description":"界".repeat(workspace_protocol::TEXT_CHARACTERS)}});
     let bytes = serde_json::to_vec(&v).unwrap();
     decode_native_command(&bytes).unwrap();
-    v["payload"]["description"] = json!("界".repeat(32001));
+    v["payload"]["description"] = json!("界".repeat(workspace_protocol::TEXT_CHARACTERS + 1));
     assert_eq!(
         decode_native_command(&serde_json::to_vec(&v).unwrap()).unwrap_err(),
         "text_too_large"

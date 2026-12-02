@@ -448,6 +448,87 @@ fn access_conflict_wait_rechecks_once_per_deadline_and_resumes_same_attempt() {
     })
     .unwrap();
 }
+#[test]
+fn shared_file_waiters_are_visible_to_the_exact_same_owner_holder() {
+    let (_p, store, _) = setup();
+    TaskMachine::new(&store).create("u", "other task", "owner").unwrap();
+    TaskMachine::new(&store).create("v", "private task", "other-owner").unwrap();
+    store.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1", [])?;
+        node(db, "t", "hold", "worker-backend-dev", &["scripts"], &[])?;
+        node(db, "u", "wait", "worker-backend-dev", &["src"], &[])?;
+        node(db, "v", "private", "worker-backend-dev", &["private"], &[])?;
+        bind(db, "t", "hold", "a", "xa", "ca")?;
+        bind(db, "u", "wait", "b", "xb", "cb")?;
+        bind(db, "v", "private", "d", "xd", "cd")?;
+        let path = "scripts/check.sh";
+        let paths = [path.into(), "unrelated/new.rs".into()];
+        let pending = request_access_tx(db, "u", "cb", "shared", &paths)?;
+        assert_eq!(pending["status"], "pending");
+        assert_eq!(pending["shared_file_holders"], json!([{
+            "paths":[path],"holder_task":"t","holder_assignment":"a",
+            "holder_node":"hold","holder_role":"worker-backend-dev"
+        }]));
+        let unrelated = request_access_tx(db, "v", "cd", "private", &[path.into()])?;
+        assert_eq!(unrelated["status"], "pending");
+        assert!(unrelated.get("shared_file_holders").is_none());
+        let notices = |path| cortex_core::scheduler::policy::shared_file_waiters(db, "t", "a", path);
+        assert_eq!(notices(path)?, vec![json!({"task_id":"u","assignment_ref":"b","path":path})]);
+        assert!(notices("scripts/other.sh")?.is_empty());
+        assert!(cortex_core::scheduler::policy::shared_file_waiters(db, "t", "other", path)?.is_empty());
+        db.execute("UPDATE trusted_channels SET revoked_at='now' WHERE channel_id='cb'", [])?;
+        assert!(notices(path)?.is_empty());
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn shared_file_clarification_is_exact_idempotent_and_private() {
+    use cortex_core::{channels::Identity, scheduler::policy::shared_file_coordination};
+    let (_p, store, _) = setup();
+    TaskMachine::new(&store).create("u", "waiting", "owner").unwrap();
+    TaskMachine::new(&store).create("v", "different owner", "private").unwrap();
+    let worker = |task: &str, assignment: &str, attempt: &str| Identity {
+        task: task.into(), assignment: Some(assignment.into()), attempt: attempt.into(),
+        principal: "thread".into(), role: "worker".into(), epoch: 1, read_only: false,
+        profile: Some("worker-backend-dev".into()), stage: Some("execution".into()),
+        session: Some(format!("es-{attempt}")),
+    };
+    let (holder, asker, stranger) = (worker("t", "a", "xa"), worker("u", "b", "xb"), worker("v", "c", "xc"));
+    store.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1", [])?;
+        node(db, "t", "hold", "worker-backend-dev", &["scripts"], &[])?;
+        node(db, "u", "wait", "worker-backend-dev", &["src"], &[])?;
+        node(db, "v", "other", "worker-backend-dev", &["other"], &[])?;
+        bind(db, "t", "hold", "a", "xa", "ca")?;
+        bind(db, "u", "wait", "b", "xb", "cb")?;
+        bind(db, "v", "other", "c", "xc", "cc")?;
+        let path = "scripts/check.sh";
+        assert_eq!(request_access_tx(db, "u", "cb", "shared", &[path.into()])?["status"], "pending");
+        let ask = json!({"action":"ask","request_key":"ask","path":path,
+            "peer_task_id":"t","peer_assignment_ref":"a","question":"interface_change"});
+        let first = shared_file_coordination(db, &asker, "cb", &ask)?;
+        assert_eq!(first, shared_file_coordination(db, &asker, "cb", &ask)?);
+        assert!(first["response"].is_null());
+        let id = first["exchange_id"].clone();
+        let inbox = json!({"action":"inbox"});
+        let incoming = shared_file_coordination(db, &holder, "ca", &inbox)?;
+        assert_eq!(incoming["exchanges"][0]["exchange_id"], id);
+        assert_eq!(incoming["exchanges"][0]["peer_assignment_ref"], "b");
+        assert!(incoming["exchanges"][0].get("channel_id").is_none());
+        assert_eq!(shared_file_coordination(db, &stranger, "cc", &inbox)?["exchanges"], json!([]));
+        let respond = json!({"action":"respond","request_key":"answer","exchange_id":id,"response":"changing"});
+        assert_eq!(shared_file_coordination(db, &stranger, "cc", &respond).unwrap_err().code(), "shared_file_exchange_not_found");
+        assert_eq!(shared_file_coordination(db, &holder, "ca", &respond)?["response"], "changing");
+        assert_eq!(shared_file_coordination(db, &asker, "cb", &inbox)?["exchanges"][0]["response"], "changing");
+        assert_eq!(projection_tx(db, "u")?[0]["status"], "open");
+        assert_eq!(db.query_row("SELECT count(*) FROM runtime_events WHERE type='ACCESS_GRANTED'", [], |r| r.get::<_, u32>(0))?, 0);
+        db.execute("UPDATE trusted_channels SET revoked_at='now' WHERE channel_id='ca'", [])?;
+        assert_eq!(shared_file_coordination(db, &holder, "ca", &inbox).unwrap_err().code(), "channel_authority_refused");
+        Ok(())
+    }).unwrap();
+}
+
 // Mirrors tests/test_worker_access_requests.py::test_exhaustion_is_bounded_persisted_runtime_denial.
 #[test]
 fn conflict_stays_queued_past_the_old_retry_limit_and_survives_restart() {
@@ -825,6 +906,8 @@ fn finished_deleted_or_settled_work_holds_no_files_for_other_tasks() {
     // The possibly live worker of the unfinished task queues the other task's writer.
     let held = conflict(&s).expect("held by the unfinished task");
     assert_eq!(held["holder_task"], "u");
+    assert_eq!(held["holder_assignment"], "ua");
+    assert_eq!(held["holder_node"], "formatAll");
     assert_eq!(held["node"], "reset");
     assert!(
         held["paths"][0]

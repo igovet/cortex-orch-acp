@@ -170,6 +170,9 @@ it("Refresh result keeps Active work on confirmed rows while older product facts
 it("a project without Git says so calmly and offers an empty repository", async () => {
   const s = world(); s.projects[0].hasGit = false;
   const p = await mount(s, `/m/${LOCAL_MACHINE_ID}/p/p/git`);
+  expect(text()).toContain("Loading repository…");
+  p.emit({ kind: "repository", projectId: "p", read: { status: "not-a-repository", repo: repo({ hasGit: false, checkouts: [] }), openBranch: "main", defaultBranch: "main" } });
+  await settle();
   expect(text()).toContain("This project has no Git repository");
   expect(text()).not.toMatch(/No Git record/);
   button("Create empty repository")!.click(); await settle();

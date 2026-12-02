@@ -740,6 +740,7 @@ pub fn validate(plan: &Value) -> CoreResult<Value> {
                 "work_kind",
                 "read_only",
                 "delivers",
+                "typed_outputs",
                 "competencies",
                 "base_sufficiency_reason",
                 "required_reports",
@@ -750,6 +751,13 @@ pub fn validate(plan: &Value) -> CoreResult<Value> {
         }
         if n.get("read_only").is_some_and(|v| !v.is_boolean()) {
             return refuse("invalid_plan_node");
+        }
+        if let Some(outputs) = n.get("typed_outputs") {
+            let values: Vec<crate::deliverables::Output> = serde_json::from_value(outputs.clone())
+                .map_err(|_| CoreError::Refused("invalid_typed_outputs"))?;
+            if values.len() > crate::deliverables::MAX_ITEMS {
+                return refuse("invalid_typed_outputs");
+            }
         }
         if let Some(model) = n.get("model") {
             let model = model
@@ -1004,10 +1012,22 @@ fn overlay_active_changes(stored: &Value, changes: &Value) -> CoreResult<Value> 
         if runtime_ids.contains(id) {
             return refuse("active_plan_node_already_claimed");
         }
+        let mut next = node.clone();
         if let Some(previous) = tasks.iter_mut().find(|n| n["id"] == id) {
-            *previous = node.clone();
+            // Omitted routing is retained; explicit routing changes are refused below.
+            for field in ROUTING_FIELDS {
+                if next.get(field).is_none() {
+                    if let Some(value) = previous.get(field) {
+                        next[field] = value.clone();
+                    }
+                }
+            }
+            *previous = next;
         } else {
-            tasks.push(node.clone());
+            if next.get("model").is_none() {
+                next["model"] = json!("auto");
+            }
+            tasks.push(next);
         }
     }
     let deliveries: BTreeSet<String> = tasks.iter()
@@ -1062,6 +1082,12 @@ pub fn amend_active_tx(
     };
     let carried = carry_outcomes(Some(&old), &proposal)?;
     let mut next = super::sprint_planning::validate_plan(db, task, &carried, validate)?;
+    if next.get("typed_output_bindings").is_none() {
+        if let Some(previous) = old.get("typed_output_bindings") {
+            next["typed_output_bindings"] = previous.clone();
+        }
+    }
+    crate::deliverables::bind_plan_outputs(db, task, &mut next)?;
     crate::required_reports::validate_existing(db, task, &next)?;
     if old["verification"] != next["verification"] {
         return refuse("active_plan_verification_locked");
@@ -1069,9 +1095,28 @@ pub fn amend_active_tx(
     require_kept_outcomes(&old, &next)?;
     super::sprint_planning::require_read_only_plan(db, task, &next)?;
     let prior = plan_nodes(&old)?;
+    let locked = locked_execution_nodes(db, task, revision)?;
+    // A claimed producer owns its output for the whole revision.  An amendment
+    // cannot move that output to another node, even when the new plan supplies
+    // an otherwise valid explicit binding.
+    if let (Some(previous), Some(current)) = (
+        old.get("typed_output_bindings").and_then(Value::as_array),
+        next.get("typed_output_bindings").and_then(Value::as_array),
+    ) {
+        for binding in previous {
+            let Some(node) = binding["node"].as_str() else { continue };
+            if !locked.contains(node) { continue }
+            let same = current.iter().any(|candidate| {
+                candidate["name"] == binding["name"]
+                    && candidate["version"] == binding["version"]
+                    && candidate["kind"] == binding["kind"]
+                    && candidate["node"] == node
+            });
+            if !same { return refuse("active_plan_node_already_claimed"); }
+        }
+    }
     let supplied = next["tasks"].as_array_mut().unwrap();
     restore_runtime_nodes(prior, supplied)?;
-    let locked = locked_execution_nodes(db, task, revision)?;
     let cancelled: Vec<_> = prior.iter()
         .filter(|n| !supplied.iter().any(|s| s["id"] == n["id"]))
         .filter_map(|n| n["id"].as_str())
@@ -1132,6 +1177,9 @@ pub fn amend_active_tx(
     }
     old["tasks"] = next["tasks"].take();
     old["outcomes"] = next["outcomes"].take();
+    if let Some(bindings) = next.get("typed_output_bindings") {
+        old["typed_output_bindings"] = bindings.clone();
+    }
     let updated = old.to_string();
     let digest = crate::digest(updated.as_bytes());
     if updated != raw {
@@ -1312,6 +1360,10 @@ pub fn accept_routed_tx(
         // Required verification commands (failed checks, an approved stage that missed the
         // goal) are runtime-owned: a plan that leaves one out gets it appended, never refused.
         let mut canonical = canonical.clone();
+        // A producer's typed sprint outputs are runtime-owned deliverables.
+        // Bind them to one execution node before the graph is persisted so a
+        // multi-node plan cannot publish an ambiguous artifact.
+        crate::deliverables::bind_plan_outputs(db, task, &mut canonical)?;
         let kept_verification = keep_required_verification(db, task, &mut canonical)?;
         // The goal outcomes of the plan in force survive the replan, and a plan whose
         // approved work missed the goal keeps that plan's verification commands.

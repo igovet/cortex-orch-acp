@@ -1,0 +1,26 @@
+import { render } from "solid-js/web";
+import { emptySession, emptyWorkspace, LOCAL_MACHINE_ID } from "@cortex/workspace-domain";
+import { Workspace } from "../../src";
+import { projection, scriptedPort, withTask } from "../support";
+import "../../src/fonts.css";
+import "../../src/mockup-styles.css";
+import "../../src/workspace.css";
+import "../../src/layout.css";
+const text = "13:20 | 13:20:05 | 16/9:1 | 3/4.5:6 | TCP/IP | 1.0.6 | 127.0.0.1:8080 | example.com/docs | src/app.ts:42 | https://example.com/x | justfile:12";
+const resultMode = new URLSearchParams(location.search).has("result");
+const s = withTask(emptyWorkspace(), "Link fixture");
+Object.assign(s.tasks[0], { status: "working", process: "live", executionId: "e" });
+s.machines[0].connection = "connected";
+s.projects[0].repository = "/fixture";
+const session = emptySession("t");
+session.timeline = resultMode ? [] : [{ id: "reply", kind: "cortex", text }];
+if (resultMode) Object.assign(s.tasks[0], { status: "review", process: "stopped", workspaceDigest: "d", result: { version: 1, digest: "d", summary: text, checks: [] } });
+s.sessions = [session];
+s.repos = [{ projectId: "p", remote: "", tree: ["src/app.ts", "justfile"], sources: { "src/app.ts": "fixture file\n" }, commits: [], branches: [], fetchedAt: null,
+  checkouts: [{ id: "p:main", projectId: "p", kind: "main", path: "/fixture", branch: "main", files: [], sources: {}, taskId: null, label: null, base: "main", ahead: 0, behind: 0, behindOf: {}, draft: "", updateConflict: null }] }];
+const port = scriptedPort();
+port.port.readFile = async () => ({text: "fixture file\n", revision: "r"});
+port.port.sideChat = {history: async () => [{id:"answer", question:"Question", at:1, state:"done", answer:text}], ask: async () => ({ok:false, code:"fixture", message:"Unavailable"}), poll: async () => null, clear: async () => true};
+history.replaceState(null, "", `/m/${LOCAL_MACHINE_ID}/t/t`);
+render(() => <Workspace port={port.port} />, document.getElementById("root")!);
+setTimeout(() => port.emit(projection("1", s)), 50);

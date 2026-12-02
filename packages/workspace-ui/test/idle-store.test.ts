@@ -1,6 +1,6 @@
 import { createRoot } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createRealPort, FOCUS_STALE_MS, GIT_VISIBLE_REFRESH_MS, MACHINE_POLL_MS, type ProjectLocator } from "../src/port/real";
+import { createRealPort, FOCUS_STALE_MS, GIT_VISIBLE_REFRESH_MS, MACHINE_POLL_MS, REPO_RETRY_MS, type ProjectLocator } from "../src/port/real";
 import { createWorkspaceStore, HIDDEN_PUSH_GAP_MS, PUSH_GAP_MS } from "../src/store";
 import { capabilitiesWire, scriptedPort, scriptedTransport, snapshot, wireTask } from "./support";
 
@@ -108,7 +108,7 @@ describe("the machine poll", () => {
     return s;
   };
   const opened = async (s: ReturnType<typeof machine>) => {
-    const port = createRealPort({ transport: s.transport, actorId: "a", registry: true, projects: [project] });
+    const port = createRealPort({ transport: s.transport, actorId: "a", registry: true, localCode: true, projects: [project] });
     await port.query("capabilities.get", {});
     return port;
   };
@@ -119,6 +119,7 @@ describe("the machine poll", () => {
   it("reads nothing while the window is hidden, even with a Git screen on view", async () => {
     Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
     const s = machine();
+    s.answers["service.capabilities"] = () => ({ methods:["machine.call"], machine:true, backgroundGitFetch:true });
     const port = await opened(s);
     const stop = port.subscribe(() => {});
     const release = port.interest!("p", "git");
@@ -127,6 +128,28 @@ describe("the machine poll", () => {
     expect(repoReads(s)).toBe(0);
     expect(vi.getTimerCount()).toBe(0);
     release(); stop();
+  });
+
+  it("pauses a failed Git snapshot retry while hidden and resumes on return", async () => {
+    let hidden = false;
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+    const s = machine();
+    const port = await opened(s);
+    const stop = port.subscribe(() => {});
+    const release = port.interest!("p", "git");
+    try {
+      await settled(GIT_VISIBLE_REFRESH_MS);
+      expect(repoReads(s)).toBe(1);
+      hidden = true;
+      document.dispatchEvent(new Event("visibilitychange"));
+      await settled(REPO_RETRY_MS * 10);
+      expect(repoReads(s)).toBe(1);
+      expect(vi.getTimerCount()).toBe(0);
+      hidden = false;
+      document.dispatchEvent(new Event("visibilitychange"));
+      await settled(REPO_RETRY_MS);
+      expect(repoReads(s)).toBe(2);
+    } finally { release(); stop(); }
   });
 
   it("reads no project on a timer while no screen shows it, nor its facts while one does", async () => {
@@ -146,6 +169,13 @@ describe("the machine poll", () => {
 
   it("refreshes a Git screen on view every interval while the window is focused, and on return after a while", async () => {
     const s = machine();
+    const answer = s.answers["machine.call"]!;
+    s.answers["machine.call"] = message => {
+      const { op } = message as { op: string };
+      if (op === "repo.snapshot") return {ok:true,result:{projectId:"p",hasGit:false,checkouts:[],openBranch:"",defaultBranch:""}};
+      if (op === "product.facts") return {ok:true,result:{product:{tasks:{},sprints:[]},workers:[]}};
+      return answer(message);
+    };
     const port = await opened(s);
     const stop = port.subscribe(() => {});
     const release = port.interest!("p", "git");

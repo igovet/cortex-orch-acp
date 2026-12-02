@@ -49,6 +49,7 @@ fn worker_plan(plan: &Value, revision: i64, assignments: &std::collections::Hash
 
 pub(super) struct RunningCommand {
     pub(super) task: String,
+    pub(super) channel: String,
     pub(super) cancel: watch::Sender<bool>,
     pub(super) done: watch::Receiver<bool>,
 }
@@ -62,7 +63,7 @@ async fn recv<T>(r: tokio::sync::oneshot::Receiver<CoreResult<T>>) -> CoreResult
 fn text<'a>(r: &'a Value, key: &str) -> CoreResult<&'a str> {
     r[key]
         .as_str()
-        .filter(|s| !s.trim().is_empty() && s.chars().count() <= 32_000)
+        .filter(|s| !s.trim().is_empty() && s.chars().count() <= workspace_protocol::TEXT_CHARACTERS)
         .ok_or(CoreError::Refused("invalid_request"))
 }
 /// The stop dialogs offer the reason as optional: absent is fine, present must be text.
@@ -164,13 +165,21 @@ async fn preempt_guidance(
     (result, reached.load(std::sync::atomic::Ordering::SeqCst))
 }
 
+const RUNTIME_SETTINGS: &str =
+    "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='NATIVE_TASK_SETTINGS' ORDER BY id DESC LIMIT 1";
+
+fn runtime_settings_on(query: &mut rusqlite::Statement<'_>, task: &str) -> CoreResult<Option<Value>> {
+    let raw: Option<String> = query.query_row([task], |row| row.get(0)).optional()?;
+    Ok(raw
+        .map(|raw| serde_json::from_str::<Value>(&raw).map(|event| event["settings"].clone()))
+        .transpose()?)
+}
+
 impl Runtime {
     pub(super) async fn task_settings(&self, task: &str) -> CoreResult<Value> {
         let task = task.to_owned();
         recv(self.host.executor.read(move |db| {
-            let raw:Option<String>=db.query_row("SELECT payload_json FROM runtime_events WHERE task_id=? AND type='NATIVE_TASK_SETTINGS' ORDER BY id DESC LIMIT 1",
-                [&task],|r|r.get(0)).optional()?;
-            Ok(raw.map(|s|serde_json::from_str::<Value>(&s)).transpose()?.unwrap_or(Value::Null)["settings"].clone())
+            Ok(runtime_settings_on(&mut db.prepare(RUNTIME_SETTINGS)?, &task)?.unwrap_or(Value::Null))
         })?).await
     }
     pub(super) async fn guided_prompt(
@@ -338,7 +347,7 @@ impl Runtime {
         };
         let worker_stop = if r["action"] == "worker_stop" {
             Some(
-                self.worker_stops
+                self.host.worker_stops
                     .lock()
                     .await
                     .get(worker.as_ref().unwrap())
@@ -945,6 +954,91 @@ fn completed_result_count(
     )?;
     Ok(completed as u64)
 }
+
+fn accepted_result_number(db: &rusqlite::Connection, task: &str, record: &Value) -> CoreResult<Option<u64>> {
+    let version = &record["acceptance"]["version"];
+    let event = version.as_str().and_then(|value| value.parse::<i64>().ok()).or_else(|| version.as_i64());
+    event.map(|event| completed_result_count(db, task, Some(event)).map(|count| count.max(1))).transpose()
+}
+
+/// Cheap owner-facing fields on the fast board. Use the same records as the
+/// full facts read without asking for workers, reviews, or a folder observation.
+/// Add a display ordinal on this presentation copy only; keep `version` and
+/// `digest` as the saved identity used to validate actions.
+pub(crate) fn project_board_owner_fields(store: &cortex_core::Store, project: &str, product: &mut Value) -> CoreResult<()> {
+    let root = store.key().checkout_root().to_string_lossy();
+    let ordinals = store.read(|db| project_owner_fields_on(db, project, &root, product))?;
+    apply_accepted_result_numbers(product, ordinals);
+    Ok(())
+}
+
+fn project_owner_fields_on(
+    db: &rusqlite::Connection,
+    project: &str,
+    root: &str,
+    product: &mut Value,
+) -> CoreResult<Vec<(String, u64)>> {
+    if !product["tasks"].is_object() {
+        return Err(CoreError::Refused("state_unreadable"));
+    }
+    let mut ordinals = Vec::new();
+    let mut query = db.prepare(
+            "SELECT t.task_id, e.runtime_task_id,
+                    o.options_json -> '$.settings', json_extract(o.options_json, '$.draftTitle')
+             FROM workspace_tasks t JOIN workspace_projects p USING(project_id)
+             LEFT JOIN workspace_task_options o USING(task_id)
+             LEFT JOIN workspace_executions e ON e.execution_id=t.execution_id AND e.task_id=t.task_id
+             WHERE t.project_id=? AND p.project_root=? AND p.activated_by=?
+             ORDER BY t.sequence LIMIT 10001",
+        )?;
+    let rows = query.query_map((project, root, actor()), |row| Ok((
+        row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?,
+        row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?,
+    )))?;
+    let mut latest_settings = db.prepare(RUNTIME_SETTINGS)?;
+    for (index, row) in rows.enumerate() {
+        if index == 10000 {
+            return Err(CoreError::Refused("machine_reply_too_large"));
+        }
+        let (draft, runtime, saved_settings, title) = row?;
+        let settings = match runtime.as_deref() {
+            Some(task) => runtime_settings_on(&mut latest_settings, task)?,
+            None => None,
+        };
+        let settings = match (settings, saved_settings) {
+            (Some(settings), _) => Some(settings),
+            (None, Some(saved)) => Some(serde_json::from_str::<Value>(&saved)?),
+            (None, None) => None,
+        };
+        if settings.is_some() || title.is_some() {
+            let record = &mut product["tasks"][&draft];
+            if !record.is_object() {
+                *record = json!({});
+            }
+            if let Some(settings) = settings {
+                record["settings"] = settings;
+            }
+            if let Some(title) = title {
+                record["title"] = json!(title);
+                record["titleState"] = json!("user");
+            }
+        }
+        if let Some(task) = runtime {
+            if let Some(ordinal) = accepted_result_number(db, &task, &product["tasks"][&draft])? {
+                ordinals.push((draft, ordinal));
+            }
+        }
+    }
+    Ok(ordinals)
+}
+
+fn apply_accepted_result_numbers(product: &mut Value, ordinals: Vec<(String, u64)>) {
+    for (draft, ordinal) in ordinals {
+        if let Some(acceptance) = product["tasks"][&draft]["acceptance"].as_object_mut() {
+            acceptance.insert("displayVersion".into(), json!(ordinal));
+        }
+    }
+}
 /// A node's worker status for the owner. A node the runtime still records as running is
 /// working while its channel is starting or ready; only a recorded end state is failed.
 /// Lines one worker-page edit shows. A Cortex write records its diff as the
@@ -1263,7 +1357,7 @@ impl Runtime {
         let mut observing = Started(observing);
         let registered = project.to_owned();
         let root = self.host.root.clone();
-        let (mut facts, completed, accepted_ordinals) = recv(self.host.executor.read(move |db| {
+        let (mut facts, completed) = recv(self.host.executor.read(move |db| {
             let tasks=db.prepare("SELECT t.task_id,e.execution_id,e.runtime_task_id,r.state,r.synthesis FROM workspace_tasks t
                 JOIN workspace_projects p ON p.project_id=t.project_id
                 JOIN workspace_executions e ON e.execution_id=t.execution_id AND e.task_id=t.task_id
@@ -1284,7 +1378,10 @@ impl Runtime {
             let (cursor,msg_cursor)=(cursors.map(|c|c.0),cursors.map(|c|c.1));
             let mut workers=Vec::new();
             let mut completed=Vec::new();
-            let mut accepted_ordinals=Vec::new();
+            let accepted_ordinals = if workers_only { Vec::new() } else {
+                // Even tasks outside the bounded worker/result detail window have these board fields.
+                project_owner_fields_on(db, &registered, &root.to_string_lossy(), &mut product)?
+            };
             // Edit lines share one bound per read, well inside the frame; beyond it an edit shows its counts only.
             let mut diff_budget:usize=1_000_000;
             let mut step_budget:usize=2_000_000;
@@ -1297,14 +1394,6 @@ impl Runtime {
                 let finished=completed_result_count(db,&task,None)?;
                 let ordinal=if state=="COMPLETED" {finished.max(1)} else {finished+1};
                 if state=="COMPLETED" { completed.push((draft.clone(),execution.clone(),synthesis.clone(),ordinal)); }
-                // Keep the event id for freshness validation; only the DTO gets the result number.
-                if let Some(event)=product["tasks"][&draft]["acceptance"]["version"].as_str().and_then(|s|s.parse::<i64>().ok())
-                    .or_else(||product["tasks"][&draft]["acceptance"]["version"].as_i64()) {
-                    accepted_ordinals.push((draft.clone(),completed_result_count(db,&task,Some(event))?.max(1)));
-                }
-                let settings:Option<String>=db.query_row("SELECT payload_json FROM runtime_events WHERE task_id=? AND type='NATIVE_TASK_SETTINGS' ORDER BY id DESC LIMIT 1",
-                    [&task],|r|r.get(0)).optional()?;
-                if let Some(raw)=settings {product["tasks"][&draft]["settings"]=serde_json::from_str::<Value>(&raw)?["settings"].clone();}
                 owner_steering(db,&task,&draft,wanted,&mut product)?;
                 // Only this result's host checks: a reopened task shows none until its next run records them.
                 let mut result=checks(db,&task)?;
@@ -1640,7 +1729,17 @@ impl Runtime {
                     if worker["result"].is_null() && (status=="cancelled" || status=="failed") {
                         let stopped:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='WORKER_STOPPED_BY_OWNER' AND json_extract(payload_json,'$.assignment_ref')=?)",(&task,&id),|r|r.get(0))?;
                         let lost:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='ASSIGNMENT_RETRIED' AND json_extract(payload_json,'$.previous_assignment')=? AND json_extract(payload_json,'$.failure_class')='worker_lost')",(&task,&id),|r|r.get(0))?;
-                        let ended=if stopped {Some("stopped_by_owner")} else if status=="cancelled" {Some("cancelled_by_coordinator")} else if lost {Some("worker_lost")} else {None};
+                        let coordinator_reason: Option<String> = db.query_row(
+                            "SELECT json_extract(payload_json,'$.reason') FROM runtime_events
+                             WHERE task_id=? AND type='WORKER_STOPPED_BY_COORDINATOR'
+                             AND json_extract(payload_json,'$.assignment_ref')=? ORDER BY id DESC LIMIT 1",
+                            (&task, &id), |r| r.get(0),
+                        ).optional()?;
+                        let ended=if let Some(reason) = coordinator_reason {
+                            worker["stopReason"]=json!(reason);
+                            if process=="ambiguous" {worker["stopUnconfirmed"]=json!(true);}
+                            Some("stopped_by_coordinator")
+                        } else if stopped {Some("stopped_by_owner")} else if status=="cancelled" {Some("cancelled_by_coordinator")} else if lost {Some("worker_lost")} else {None};
                         if let Some(ended) = ended {worker["endedReason"]=json!(ended);}
                     }
                     if !refusals.is_null() {
@@ -1659,24 +1758,21 @@ impl Runtime {
                     }
                 }
             }
+            apply_accepted_result_numbers(&mut product, accepted_ordinals);
             let mut value=json!({"product":product,"workers":workers});
             // Over the frame, the oldest rows of the largest worker pages wait for their cursor; only a read
             // that cannot be brought under the frame by that is refused.
             if fit_frame(&mut value)? {partial.insert("size".into(),json!(true));}
             if !partial.is_empty() {value["partial"]=Value::Object(partial);}
-            Ok((value,completed,accepted_ordinals))
+            Ok((value,completed))
         })?).await?;
-        // Review the saved acceptance before translating its event id to a display
-        // ordinal. These are different identities even for the same result.
+        // Review uses the saved acceptance identity, not its display ordinal.
         let records = completed
             .iter()
             .map(|(draft, execution, _, _)| {
                 (execution.clone(), facts["product"]["tasks"][draft].clone())
             })
             .collect();
-        for (draft, ordinal) in accepted_ordinals {
-            facts["product"]["tasks"][&draft]["acceptance"]["version"] = json!(ordinal);
-        }
         // Native check receipts and Git presentation facts use different digest
         // domains. Compare native results with a fresh native observation only.
         if !completed.is_empty()
@@ -1847,10 +1943,10 @@ fn present_worker_commands(
         let reference = if running { &v["ref"] } else { &v["receipt"]["tool_call_ref"] };
         let key = reference.as_str().unwrap_or_default();
         if running {
-            started.insert(key, (assignment.as_deref(), *on_channel, stamp, attempt.as_deref()));
+            started.insert(key, (assignment.as_deref(), *on_channel, stamp, attempt.as_deref(), v["verificationRun"].as_str(), v["verificationIndex"].as_u64(), v["revision"].as_i64()));
         }
-        let (owner, on_channel, started_at, attempt) = started.get(key).copied()
-            .unwrap_or((None, false, stamp, None));
+        let (owner, on_channel, started_at, attempt, run, index, revision) = started.get(key).copied()
+            .unwrap_or((None, false, stamp, None, None, None, None));
         // Coordinator calls are not worker activity. Unowned host verification
         // retains its existing worker and never gets a broker-output reference.
         let own = worker.is_some() && owner == worker;
@@ -1884,6 +1980,11 @@ fn present_worker_commands(
         let mut item = json!({"sequence":event,"kind":"command","text":text,"at":started_at.or(*stamp),
             "toolCallRef":reference,"command":{"state":state,"exit":observation["exit_code"],
                 "took":null,"tail":"","reason":observation["failure"]}});
+        if let Some(run) = run {
+            item["verificationRun"] = json!(run);
+            item["verificationIndex"] = json!(index);
+            item["verificationRevision"] = json!(revision);
+        }
         if let (true, Some(attempt)) = (own, attempt) {
             item["commandOutputRef"] = json!({"attemptId":attempt,"toolCallRef":reference});
         }
@@ -1913,6 +2014,26 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn verification_command_run_identity_survives_completion_and_legacy() {
+        let row = |id, kind: &str, payload| (id, kind.to_owned(), payload, None, Some(id), false, None);
+        let rows = vec![
+            row(1, "NATIVE_COMMAND_STARTED", json!({"ref":"a","argv":["one"],"verificationRun":"run-a","verificationIndex":0,"revision":7})),
+            row(2, "NATIVE_COMMAND_FINISHED", json!({"receipt":{"tool_call_ref":"a","argv":["one"],"observation":{"complete":true,"exit_code":0}}})),
+            row(3, "NATIVE_COMMAND_STARTED", json!({"ref":"b","argv":["two"],"verificationRun":"run-b"})),
+            row(4, "NATIVE_COMMAND_STARTED", json!({"ref":"c","argv":["old"]})),
+        ];
+        let result = present_worker_commands(&rows, None);
+        assert_eq!(result.len(), 3);
+        assert_eq!(result[0]["verificationRun"], "run-a");
+        assert_eq!(result[0]["verificationIndex"], 0);
+        assert_eq!(result[0]["verificationRevision"], 7);
+        assert_eq!(result[0]["command"]["state"], "passed");
+        assert_eq!(result[1]["verificationRun"], "run-b");
+        assert_eq!(result[1]["command"]["state"], "running");
+        assert!(result[2].get("verificationRun").is_none());
+    }
 
     #[test]
     fn worker_labels_use_recorded_plan_and_exact_delivery() {
@@ -2303,7 +2424,7 @@ impl NativeHost {
         owner: &ownership::OwnerEpoch,
         argv: &[String],
     ) -> CoreResult<Value> {
-        self.owner_verify_mode(task, owner, argv, crate::native_cargo::Mode::Ordinary, None).await
+        self.owner_verify_mode(task, owner, argv, crate::native_cargo::Mode::Ordinary, None, None).await
     }
     pub(super) async fn owner_verify_mode(
         &self,
@@ -2312,7 +2433,10 @@ impl NativeHost {
         argv: &[String],
         mode: crate::native_cargo::Mode,
         expected_revision: Option<i64>,
+        run: Option<(&str, usize)>,
     ) -> CoreResult<Value> {
+        let run = run.map(|(id, index)| (id.to_owned(), index));
+        let shared = crate::native_shared_verification::selection(argv)?;
         let checkout = self.execution_checkout(task, owner).await?;
         let root = checkout.path().to_owned();
         let reference = format!("native-command:{}", native_effects::identity()?);
@@ -2326,39 +2450,84 @@ impl NativeHost {
             reference.clone(),
             RunningCommand {
                 task: task.into(),
+                channel: String::new(), // Runtime-owned verification has no model channel.
                 cancel: cancel.clone(),
                 done: finished,
             },
         );
         let prepared = async {
-            recv(self.executor.write(move |db| {
+            let (initial_task, initial_owner) = (t.clone(), o.clone());
+            let initial = recv(self.executor.write(move |db| {
+                ownership::check_tx(db, &initial_task, &initial_owner)?;
+                domain::task_tx(db, &initial_task)
+            })?).await?;
+            let permit = crate::native_resources::admit(
+                &self.executor, task, None, owner.epoch,
+                if shared.is_some() { crate::native_resources::Work::Light }
+                else { crate::native_resources::Work::command(argv) },
+                || async {
+                    if *cancel.borrow() {
+                        return Err(CoreError::Refused("owner_stopped"));
+                    }
+                    let (task, owner) = (task.to_owned(), owner.clone());
+                    recv(self.executor.write(move |db| {
+                        ownership::check_tx(db, &task, &owner)?;
+                        if domain::task_tx(db, &task)? != initial
+                            || expected_revision.is_some_and(|expected|
+                                initial != (cortex_core::TaskState::Verifying, expected))
+                        {
+                            return Err(CoreError::Refused("verification_intent_missing"));
+                        }
+                        Ok(())
+                    })?).await
+                },
+            ).await?;
+            let revision = recv(self.executor.write(move |db| {
                 ownership::check_tx(db, &t, &o)?;
                 let (state, revision) = domain::task_tx(db, &t)?;
-                if expected_revision.is_some_and(|expected| {
-                    revision != expected || state != cortex_core::TaskState::Verifying
-                }) {
+                if (state, revision) != initial {
                     return Err(CoreError::Refused("verification_intent_missing"));
                 }
                 lifecycle::event_tx(
                     db,
                     &t,
                     "NATIVE_COMMAND_STARTED",
-                    json!({"ref":reference_copy,"argv":a,"revision":revision}),
+                    json!({"ref":reference_copy,"argv":a,"revision":revision,"verificationRun":run.as_ref().map(|r| &r.0),"verificationIndex":run.as_ref().map(|r| r.1)}),
                 )?;
                 Ok(revision)
-            })?)
-            .await
+            })?).await?;
+            Ok::<_, CoreError>((revision, permit))
         }
         .await;
-        let revision = match prepared {
-            Ok(revision) => revision,
+        let (revision, _permit) = match prepared {
+            Ok(admitted) => admitted,
             Err(error) => {
                 done.send_replace(true);
                 self.commands.lock().await.remove(&reference);
                 return Err(error);
             }
         };
-        let result = if let Some(selection) = crate::native_cargo::selection(argv)
+        let result = if let Some(spec) = shared {
+            let pending = crate::native_shared_verification::verify(root.clone(), spec, receiver);
+            tokio::pin!(pending);
+            loop {
+                tokio::select! {
+                    result = &mut pending => break result,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {
+                        let (task, owner) = (task.to_owned(), owner.clone());
+                        let current = self.executor.write(move |db| {
+                            ownership::check_tx(db, &task, &owner)?;
+                            if domain::task_tx(db, &task)? != (cortex_core::TaskState::Verifying, revision) {
+                                return Err(CoreError::Refused("verification_intent_missing"));
+                            }
+                            Ok(())
+                        });
+                        let current = match current { Ok(wait) => recv(wait).await, Err(error) => Err(error) };
+                        if let Err(error) = current { break Err(error); }
+                    }
+                }
+            }
+        } else if let Some(selection) = crate::native_cargo::selection(argv)
             .filter(|_| mode != crate::native_cargo::Mode::Ordinary)
         {
             native_effects::verify_cargo(

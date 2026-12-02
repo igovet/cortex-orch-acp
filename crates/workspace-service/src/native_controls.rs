@@ -2090,11 +2090,18 @@ struct MergeDispatch<'a> {
     owner_request: &'a Value,
     handoff: bool,
     initial_goal: Option<String>,
+    pull_merge: Option<Value>,
 }
 
 fn err(e: CoreError) -> io::Error {
     failure(e.code())
 }
+
+pub(super) fn pull_resolver(db: &rusqlite::Connection, task: &str) -> CoreResult<bool> {
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_events
+        WHERE task_id=? AND type='WORKSPACE_PULL_RESOLVER')", [task], |row| row.get(0))?)
+}
+
 impl Runtime {
     pub(crate) async fn rework(
         self: &Arc<Self>,
@@ -2387,6 +2394,33 @@ impl Runtime {
         } else {
             None
         };
+        if merge.is_none() {
+            if let (Some(task), Some(state)) = (&relaunch_task, &self.host.workspace_state) {
+                let task = task.clone();
+                let project = project.clone();
+                let state = state.clone();
+                self.host.executor.publication(move |store| {
+                    let root = store.key().checkout_root();
+                    let pull = crate::machine::pull_handoff::read(&state, &project, root)
+                        .map_err(|e| CoreError::Refused(e.code))?;
+                    store.read(|db| {
+                        if pull_resolver(db, &task)? {
+                            return Err(CoreError::Refused("pull_resolution_one_shot"));
+                        }
+                        if crate::machine::pull_handoff::active(&pull) {
+                            let path: String = db.query_row("SELECT project_root FROM tasks WHERE id=?", [&task], |row| row.get(0))?;
+                            let worktree: bool = db.query_row("SELECT coalesce(json_extract(o.options_json,'$.checkout.kind')='worktree',0)
+                                FROM workspace_executions e JOIN workspace_task_options o USING(task_id)
+                                WHERE e.runtime_task_id=?", [&task], |row| row.get(0))?;
+                            if std::path::Path::new(&path) == root && !worktree {
+                                return Err(CoreError::Refused("pull_resolution_active"));
+                            }
+                        }
+                        Ok(())
+                    })
+                }).map_err(err)?.await.map_err(|_| failure("native_host_closed"))?.map_err(err)?;
+            }
+        }
         let archive_hold = match relaunch_task.as_deref() {
             Some(task) => self.prepare_archive_hold(task).await.map_err(err)?,
             None => None,
@@ -2548,7 +2582,9 @@ impl Runtime {
             };
             let handoff = merge.filter(|m| m.handoff)
                 .and_then(|_| request["requestId"].as_str()).map(str::to_owned);
-            self.continue_with_handoff(b.task, b.owner, prompt, route, handoff)
+            let pull = merge.and_then(|m| m.pull_merge.as_ref()
+                .map(|witness| (project.clone(), m.task.execution.to_owned(), witness.clone())));
+            self.continue_with_handoff(b.task, b.owner, prompt, route, handoff, pull)
                 .await
                 .map_err(err)?;
         } else if resume {
@@ -2561,6 +2597,106 @@ impl Runtime {
             }
             None => result,
         })
+    }
+
+    pub(crate) async fn resolve_pull(
+        self: &Arc<Self>, project: String, root: PathBuf, params: Value, auto: bool,
+    ) -> crate::machine::native::Result<Value> {
+        use crate::machine::{native::refuse, pull_handoff as pull};
+        use cortex_core::workspace::{self, NativeExecutionPolicy};
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            let _controls = runtime.controls.lock().await;
+            if *runtime.stop.borrow() {
+                return Err(refuse("service_stopping", "Workspace is stopping."));
+            }
+            let state = runtime.host.workspace_state.clone().ok_or_else(pull::stale)?;
+            let _maintenance = crate::machine::maintenance::admission(&state)?;
+            if root != runtime.host.root {
+                return Err(pull::stale());
+            }
+            let (claim, fresh) = pull::claim(&state, &project, &root, &params, auto).await?;
+            if !fresh { return Ok(pull::summary(&claim)); }
+            let id = claim["conflictId"].as_str().ok_or_else(pull::stale)?.to_owned();
+            let result = async {
+                let (p, key, s, checkout) = (project.clone(), id.clone(), state.clone(), root.clone());
+                let (execution, draft) = runtime.host.executor.owner_publication(move |store| {
+                    if store.key().checkout_root() != checkout {
+                        return Err(CoreError::Refused("stale_pull_conflict"));
+                    }
+                    let actor = actor();
+                    let draft = workspace::create_draft(store, &p, &actor, &json!({
+                        "protocol":{"major":workspace_protocol::WIRE_MAJOR,"minor":workspace_protocol::WIRE_MINOR},
+                        "projectId":p,"actorId":actor,
+                        "operation":"tasks.create","target":p,"expectedVersion":"0","ownerEpoch":null,
+                        "requestId":format!("pull-draft-{key}"),"payload":{
+                            "draftTitle":"Resolve pull conflicts",
+                            "description":"Resolve the project Pull only when Cortex supplies a current, owner-approved merge manifest. Do not start a new merge or replay an earlier handoff.",
+                            "checkout":{"kind":"main"}
+                        }
+                    }))?.receipt;
+                    let draft_id = draft["target"].as_str().ok_or(CoreError::Refused("invalid_task"))?;
+                    pull::bind(store, &s, &p, &key, draft_id)?;
+                    let admitted = workspace::start_native_input_with_policy(store, &p, &actor, &json!({
+                        "protocol":{"major":workspace_protocol::WIRE_MAJOR,"minor":workspace_protocol::WIRE_MINOR},
+                        "projectId":p,"actorId":actor,
+                        "operation":"tasks.start","target":draft_id,"expectedVersion":draft["entityVersion"],
+                        "ownerEpoch":null,"requestId":format!("pull-start-{key}"),"payload":{}
+                    }), None, None, Some(NativeExecutionPolicy::PausedPullResolver))?;
+                    let execution = admitted["receipt"]["target"].as_str().ok_or(CoreError::Refused("invalid_execution"))?;
+                    Ok((execution.to_owned(), draft_id.to_owned()))
+                }).await.map_err(err)?;
+                let request = json!({"projectId":project,"executionId":execution,
+                    "action":"handoff_merge","requestId":format!("pull-handoff-{id}"),"conflictId":id});
+                let outcome = runtime.merge_control(&project, &request, None).await?;
+                if outcome["conflict"] != "resolving" { return Err(failure("merge_dispatch_unconfirmed")); }
+                Ok::<_, io::Error>(draft)
+            }.await;
+            match result {
+                Ok(_) => pull::mark(&state, &project, &root, &id, "resolving", None),
+                Err(error) => {
+                    let reason = error.to_string();
+                    let stale = matches!(reason.as_str(), "stale_pull_conflict" | "unsafe_conflict");
+                    pull::mark(&state, &project, &root, &id,
+                        if stale { "cancelled" } else { "failed" }, Some(pull::failed(&reason)))
+                }
+            }
+        }).await.map_err(|_| refuse("native_control_outcome_unknown", "Check Git before trying again; the outcome is unknown."))?
+    }
+
+    /// A recovered service owns no in-memory Pull driver. Settle the
+    /// abandoned claim only if the existing recovery observed all effects.
+    pub(crate) async fn recover_pull_resolution(&self, project: &str) -> CoreResult<()> {
+        use crate::machine::pull_handoff as pull;
+        let Some(state) = self.host.workspace_state.clone() else { return Ok(()); };
+        let project = project.to_owned();
+        self.host.executor.owner_publication(move |store| {
+            let root = store.key().checkout_root();
+            let as_core = |e: crate::machine::native::Refused| CoreError::Refused(e.code);
+            let record = pull::read(&state, &project, root).map_err(as_core)?;
+            if !pull::active(&record) { return Ok(()); }
+            let draft = record["taskId"].as_str().unwrap_or("");
+            let confirmed = store.write(|db| {
+                let task: Option<String> = db.query_row(
+                    "SELECT e.runtime_task_id FROM workspace_tasks w JOIN workspace_executions e
+                     ON w.execution_id=e.execution_id AND w.task_id=e.task_id WHERE w.project_id=? AND w.task_id=?",
+                    (&project, draft), |row| row.get(0),
+                ).optional()?;
+                if let Some(task) = task {
+                    if !pull_resolver(db, &task)? || lifecycle::automatic::require_settled_execution(db, &task).is_err() {
+                        return Ok(false);
+                    }
+                    domain::cancel_task_tx(db, &task, "pull_resolution_interrupted")?;
+                }
+                Ok(true)
+            })?;
+            if confirmed {
+                let id = record["conflictId"].as_str().ok_or(CoreError::Refused("stale_pull_conflict"))?;
+                pull::mark(&state, &project, root, id, "failed",
+                    Some("Cortex was interrupted. Inspect Git before continuing or aborting the merge.")).map_err(as_core)?;
+            }
+            Ok(())
+        }).await
     }
 
     async fn bound_merge(&self, project: &str, execution: &str) -> CoreResult<BoundMerge> {
@@ -2671,7 +2807,9 @@ impl Runtime {
         };
         let input = json!({"projectId":project,"executionId":execution,"requestId":runtime_key,
             "action":"incoming_prompt","text":text,"attachments":[]});
-        let dispatch = MergeDispatch { task, owner_request: request, handoff, initial_goal };
+        let retained = task.retained().map_err(|e| failure(e.code))?;
+        let pull_merge = (handoff && retained["pull"] == true).then_some(retained);
+        let dispatch = MergeDispatch { task, owner_request: request, handoff, initial_goal, pull_merge };
         let result = self.apply_runtime_control(project.to_owned(), input, capture, Some(&dispatch), None, None).await;
         if result.is_err() {
             // A route/admission refusal need not strand the owner. A recorded but

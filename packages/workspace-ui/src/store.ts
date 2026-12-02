@@ -1,8 +1,8 @@
 import { CODE_LANGUAGE, type LocalCodePort } from "./code-support";
 import { batch, createMemo, createSignal, onCleanup } from "solid-js";
-import { applyConversation, applyFacts, applyMachineFacts, applyProjection, applySprintDeletion, capabilityOf, compareVersions, emptyWorkspace, FEATURES, hasCapability, noCapabilities, projectionKey } from "@cortex/workspace-domain";
+import { applyConversation, applyFacts, applyMachineFacts, applyProjection, applySprintDeletion, capabilityOf, compareVersions, emptyWorkspace, engineSetupUnderWay, FEATURES, hasCapability, noCapabilities, projectionKey } from "@cortex/workspace-domain";
 import type { ConversationUpdate } from "@cortex/workspace-domain";
-import type { Attachment, AttachmentInput, AttachmentRef, CommandEnvelope, CommandReceipt, FileRead, GitInterest, FolderListing, FolderListRequest, IntegrationText, IntegrationTextRequest, LiveSprintGraph, MachineFacts, RemoteOperation, RemoteRequests, RemoteStatus, PortCapabilities, PortConnection, PortUpdate, ProjectFacts, ProjectionUpdate, ProjectSkills, SprintGraphEdit, SprintGraphWrite, SprintOrder, WorkspaceCommand, WorkspacePort, WorkspaceState } from "@cortex/workspace-domain";
+import type { Attachment, AttachmentInput, AttachmentRef, CommandEnvelope, CommandReceipt, FileRead, GitInterest, FolderListing, FolderListRequest, IntegrationText, IntegrationTextRequest, LiveSprintGraph, MachineFacts, RemoteOperation, RemoteRequests, RemoteStatus, PortCapabilities, PortConnection, PortUpdate, ProjectFacts, RepositoryReadState, ProjectRepo, ProjectionUpdate, ProjectSkills, SprintGraphEdit, SprintGraphWrite, SprintOrder, WorkspaceCommand, WorkspacePort, WorkspaceState } from "@cortex/workspace-domain";
 import type { OwnerActionVerb } from "@cortex/workspace-domain";
 import { downloadAttachment } from "./attachments";
 import { COPY, REQUESTING } from "./copy";
@@ -82,17 +82,28 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
   // Only what really changed reaches the screens: an unchanged read leaves every record the same object.
   const deletions = new Map<string, Set<string>>();
   const projectIssues = new Map<string, string | null>(), projectCauses = new Map<string, string | null>();
+  const [repositoryReads, setRepositoryReads] = createSignal<ReadonlyMap<string, RepositoryReadState>>(new Map());
+  // Task/board reads may carry older Git data. Keep the last confirmed snapshot independently of their order.
+  const repositories = new Map<string, Extract<RepositoryReadState, { repo: ProjectRepo }>>();
   const [movingHistory, setMovingHistory] = createSignal<ReadonlySet<string>>(new Set());
   const setProjected = (change: (current: WorkspaceState) => WorkspaceState) => setHeld(current => {
     let next = change(current);
     // An older in-flight read cannot resurrect an acknowledged deletion.
     for (const [sprintId, taskIds] of deletions) next = applySprintDeletion(next, sprintId, taskIds);
     next = { ...next, projects: next.projects.map(p => {
+      const repository = repositories.get(p.id);
+      if (repository) p = { ...p, hasGit: repository.status === "loaded", openBranch: repository.openBranch, defaultBranch: repository.defaultBranch };
       if (!projectIssues.has(p.id)) return p;
       // The precise cause stays beside the owner's words while the port's read issue stands, and goes with it.
       const { issueCause: _old, ...rest } = p, cause = projectIssues.get(p.id) ? projectCauses.get(p.id) : null;
       return {...rest, issue: projectIssues.get(p.id) ?? p.issue ?? null, ...(cause ? {issueCause: cause} : {})};
     }) };
+    if (repositories.size) {
+      next = { ...next, repos: [
+        ...next.repos.filter(r => !repositories.has(r.projectId)),
+        ...next.projects.flatMap(p => { const r = repositories.get(p.id); return r ? [withRepoSources(r.repo)] : []; }),
+      ] };
+    }
     return share(current, next);
   });
   const track = options.track ?? (<T,>(work: Promise<T>) => work);
@@ -209,7 +220,18 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
   const facts = new Map<string, ProjectFacts>();
   const sources = new Map<string, string>();
   const checkoutDrafts = new Map<string, string>();
-  const withSources = (held: ProjectFacts): ProjectFacts => !held.repo ? held : { ...held, repo: { ...held.repo, checkouts: held.repo.checkouts.map(c => ({ ...c, draft: checkoutDrafts.get(c.id) ?? c.draft, sources: Object.fromEntries([...sources].flatMap(([key, text]) => key.startsWith(`${c.id}|`) ? [[key.slice(c.id.length + 1), text]] : [])) })) } };
+  let repoPresentations = new WeakMap<ProjectRepo, ProjectRepo>();
+  const withRepoSources = (repo: ProjectRepo): ProjectRepo => {
+    const cached = repoPresentations.get(repo);
+    if (cached) return cached;
+    const decorated = { ...repo, checkouts: repo.checkouts.map(c => ({
+      ...c, draft: checkoutDrafts.get(c.id) ?? c.draft,
+      sources: Object.fromEntries([...sources].flatMap(([key, text]) => key.startsWith(`${c.id}|`) ? [[key.slice(c.id.length + 1), text]] : [])),
+    })) };
+    repoPresentations.set(repo, decorated);
+    return decorated;
+  };
+  const withSources = (held: ProjectFacts): ProjectFacts => !held.repo ? held : { ...held, repo: withRepoSources(held.repo) };
   // A port that numbers its facts reads (`readOrder`, in the order they began) lets a read that began earlier never replace
   // facts from one that began later, however their replies cross.
   const factsOrder = new Map<string, number>();
@@ -298,26 +320,35 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
     modelsGaveUp = true;
     batch(() => { setModelsPending(false); setModelsIssue("slow"); setMachineSettled(true); });
   };
-  let failedReads = 0;
+  let failedReads = 0, idleReads = 0;
   /**
    * What any settings read (the store's own or the port's machine poll) said about the engines' model lists: whether the
    * first screen waits, what the composer says, and when to read again. The options themselves were installed with the read.
    */
   const followCatalogue = (updates: readonly MachineFacts[]) => {
     const catalogue = updates.map(u => u.catalogue).find(Boolean);
-    const withOptions = updates.filter(u => u.options), offered = withOptions.length ? withOptions.some(u => u.options!.models.length > 0) : state().options.models.length > 0, running = catalogue?.running === true;
-    const waiting = running && !offered && !modelsGaveUp;
+    const withOptions = updates.filter(u => u.options), offered = withOptions.length ? withOptions.some(u => u.options!.models.length > 0) : state().options.models.length > 0;
+    // A model list is on its way while the machine refreshes it (the catalogue report) or while its automatic first-run setup
+    // (adapter, native-account connection, first list) runs: the report does not see that setup, and until it ends no model is
+    // offered. An empty list then is no answer.
+    const fetching = catalogue?.running === true || updates.some(u => engineSetupUnderWay(u.patch.config?.setup));
+    const waiting = fetching && !offered && !modelsGaveUp;
     setModelsPending(waiting);
-    setModelsIssue(offered ? null : running ? (modelsGaveUp ? "slow" : null) : catalogue?.failed.length ? "failed" : null);
+    setModelsIssue(offered ? null : fetching ? (modelsGaveUp ? "slow" : null) : catalogue?.failed.length ? "failed" : null);
     if (waiting && modelsTimer === undefined) modelsTimer = setTimeout(giveUpOnModels, MODELS_WAIT_MS);
     if (!waiting) { clearTimeout(modelsTimer); modelsTimer = undefined; setMachineSettled(true); }
     clearTimeout(modelsPoll); modelsPoll = undefined;
     // Still fetching: ask again soon, so the lists appear as soon as they are saved, without anyone pressing anything.
-    if (running) { failedReads = 0; modelsPoll = setTimeout(() => readMachine(), modelsGaveUp ? RETRY_MS : MODELS_POLL_MS); return; }
+    if (fetching) { failedReads = 0; idleReads = 0; modelsPoll = setTimeout(() => readMachine(), modelsGaveUp ? RETRY_MS : MODELS_POLL_MS); return; }
     // An engine's list failed (other engines' may be offered). The machine tries it again soon after a later read, so keep
     // reading, less and less often: its models then reach the composer without a relaunch.
-    if (catalogue?.failed.length) { modelsPoll = setTimeout(() => readMachine(), Math.min(CATALOGUE_RETRY_MS * 2 ** failedReads, CATALOGUE_RETRY_MAX_MS)); failedReads++; }
-    else if (catalogue) failedReads = 0;
+    if (catalogue?.failed.length) { idleReads = 0; modelsPoll = setTimeout(() => readMachine(), Math.min(CATALOGUE_RETRY_MS * 2 ** failedReads, CATALOGUE_RETRY_MAX_MS)); failedReads++; return; }
+    failedReads = 0;
+    // Nothing is offered and nothing says why or that anything is coming (a setup that has not begun, a connection made a moment
+    // after this read): the answer so far stands, but the settings are read again, less and less often, so models that arrive
+    // later reach the composer without a relaunch, reopening the task or pressing Start.
+    if (catalogue && !offered) { modelsPoll = setTimeout(() => readMachine(), Math.min(RETRY_MS * 2 ** idleReads, CATALOGUE_RETRY_MAX_MS)); idleReads++; }
+    else idleReads = 0;
   };
   /** `overview`: this is a refresh after the service answered or a command, so an overview a screen asked for is read again too. */
   const readMachine = (overview = false) => {
@@ -535,6 +566,17 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
       });
       return;
     }
+    if (update.kind === "repository") {
+      if (registered && !registered.has(update.projectId)) return;
+      batch(() => {
+        if ("repo" in update.read) {
+          repositories.set(update.projectId, update.read);
+          setProjected(current => current);
+        }
+        setRepositoryReads(previous => new Map(previous).set(update.projectId, update.read));
+      });
+      return;
+    }
     if (update.kind === "project_migration") {
       setMovingHistory(previous => {
         const next = new Set(previous);
@@ -570,6 +612,8 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
       const keep = new Set(update.projectIds);
       setMovingHistory(previous => new Set([...previous].filter(id => keep.has(id))));
       registered = keep;
+      for (const id of repositories.keys()) if (!keep.has(id)) repositories.delete(id);
+      setRepositoryReads(previous => new Map([...previous].filter(([id]) => keep.has(id))));
       if ([...readProjects()].some(id => !keep.has(id))) setReadProjects(held => new Set([...held].filter(id => keep.has(id))));
       for (const [taskId, cached] of initialFiles) if (!keep.has(cached.projectId)) initialFiles.delete(taskId);
       // Re-adding a detached project may legitimately return its unchanged projection.
@@ -617,8 +661,9 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
   const can = (capability: string) => connection().state === "connected" && !withheld.has(capability) && hasCapability(capabilities(), capability);
   const rememberSource = (projectId: string, checkoutId: string, file: string, text: string) => {
     sources.set(`${checkoutId}|${file}`, text);
+    repoPresentations = new WeakMap();
     const held = facts.get(projectId);
-    if (held) installFacts(held);
+    if (held) installFacts(held); else if (repositories.has(projectId)) setProjected(current => current);
   };
   // A refused message is sent again through the store's own dispatch, as one press would.
   const sends = createSends(state, (command: WorkspaceCommand): Promise<CommandReceipt> => self.dispatch(command));
@@ -670,6 +715,8 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
       freshReviewProjects.add(projectId);
       void track(refresh(projectId, true));
     },
+    repositoryRead: (projectId: string) => repositoryReads().get(projectId),
+    retryRepository: (projectId: string) => port.retryRepository?.(projectId),
     movingProjectHistory: (projectId: string) => movingHistory().has(projectId),
     /** Opening a project's screen, or its manual refresh, keeps the confirmed display and asks only for this project's moving
      *  facts; with `git`, its repository too, read afresh. */
@@ -699,6 +746,8 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
     lastRead: () => lastRead,
     takeDroppedFiles: () => port.takeDroppedFiles?.() ?? Promise.resolve([]),
     readClipboardImage: () => port.readClipboardImage?.() ?? Promise.resolve([]),
+    readTaskDescription: (projectId: string, taskId: string, expectedVersion?: string) =>
+      port.readTaskDescription?.(projectId, taskId, expectedVersion) ?? Promise.reject(new Error("Full descriptions are unavailable.")),
     /** The files of a saved task, read when its page opens. Nothing here when this backend keeps none. */
     async readTaskAttachments(taskId: string) {
       const task = index().byId.get(taskId)?.task;
@@ -715,6 +764,11 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
     },
     /** Files just attached go to the machine once and come back as references. A backend with no machine keeps the bytes in the draft. */
     uploadAttachments: (files: Attachment[]): Promise<AttachmentInput[]> => port.uploadAttachments ? port.uploadAttachments(files) : Promise.resolve(files),
+    canSavePastedProjectFile: () => !!port.savePastedProjectFile && can("workspace.paste_project_file"),
+    savePastedProjectFile: (projectId: string, checkoutId: string, taskId: string | undefined, text: string) =>
+      port.savePastedProjectFile && can("workspace.paste_project_file")
+        ? port.savePastedProjectFile(projectId, checkoutId, taskId, text)
+        : Promise.reject(new Error("Saving pasted text to a checkout needs the local Workspace app.")),
     /** One saved file's bytes, read only when it is opened. */
     readAttachment: (file: AttachmentRef) => port.readAttachment ? port.readAttachment(file) : Promise.reject(new Error("This file can only be opened on the machine that keeps it.")),
     /** Whether this shell can save a copy of an attachment at all. */
@@ -835,8 +889,9 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
       // Owner text is local, not a machine projection. Publish it before a same-tick Commit.
       if (command.type === "git_draft") {
         checkoutDrafts.set(command.checkoutId, command.message);
+        repoPresentations = new WeakMap();
         const held = [...facts.values()].find(f => f.repo?.checkouts.some(c => c.id === command.checkoutId));
-        if (held) installFacts(held);
+        if (held) installFacts(held); else setProjected(current => current);
       }
       const envelope: CommandEnvelope = { requestId: id, operation: command.type, expectedVersion: latest, payload: command };
       const runFromHold = command.type === "run_sprint"
@@ -865,7 +920,10 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
           }),
         }));
         if (result.ok && command.type === "create_sprint" && result.entityId && !projected().sprints.some(s => s.id === result.entityId)) setAwaitingSprints(held => new Map(held).set(result.entityId!, command.projectId));
-        if (result.ok && command.type === "git_commit" && checkoutDrafts.get(command.checkoutId) === command.message) checkoutDrafts.delete(command.checkoutId);
+        if (result.ok && command.type === "git_commit" && checkoutDrafts.get(command.checkoutId) === command.message) {
+          checkoutDrafts.delete(command.checkoutId);
+          repoPresentations = new WeakMap();
+        }
         if (command.type === "delete_sprint" && result.ok) {
           // This is the service's confirmed deletion, not an optimistic project refresh.
           deletions.set(command.sprintId, new Set(result.deletedTaskIds ?? []));

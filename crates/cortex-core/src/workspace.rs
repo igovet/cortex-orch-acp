@@ -203,7 +203,7 @@ pub fn draft_attachments(
 /// validated with the same `CreatePayload` contract as Python `control.apply_settings`.
 fn saved_settings(options: &Value) -> CoreResult<Option<Value>> {
     let Some(settings) = options.get("settings") else {
-        return Ok(None);
+        return sprint_member_defaults(options).map(|defaults| defaults.cloned());
     };
     workspace_protocol::validate(
         "CreatePayload",
@@ -211,6 +211,21 @@ fn saved_settings(options: &Value) -> CoreResult<Option<Value>> {
     )
     .map_err(|_| CoreError::Refused("native_task_settings_invalid"))?;
     Ok(Some(settings.clone()))
+}
+
+/// Batch-created sprint members can inherit mode and language even when no
+/// model was selected. Owner draft settings still use the full wire schema.
+fn sprint_member_defaults(options: &Value) -> CoreResult<Option<&Value>> {
+    let Some(settings) = options.get("sprintMemberDefaults") else {
+        return Ok(None);
+    };
+    if !settings.as_object().is_some_and(|fields| fields.len() == 2)
+        || !matches!(settings["mode"].as_str(), Some("development" | "guarded" | "auto"))
+        || !matches!(settings["language"].as_str(), Some("auto" | "en" | "ru"))
+    {
+        return refuse("native_task_settings_invalid");
+    }
+    Ok(Some(settings))
 }
 
 /// Read a draft's saved settings from the same activated project/task options as
@@ -262,6 +277,8 @@ pub enum NativeExecutionPolicy {
     AutomaticContinuation,
     /// A read-only sprint planning task (see `lifecycle::sprint_planning`).
     SprintPlanning,
+    /// A project Pull resolver is held with no process until its bound handoff is admitted.
+    PausedPullResolver,
 }
 
 fn start_digest(
@@ -281,6 +298,9 @@ fn start_digest(
     }
     if policy == Some(NativeExecutionPolicy::SprintPlanning) {
         input = json!({"start":input, "policy":crate::lifecycle::sprint_planning::POLICY});
+    }
+    if policy == Some(NativeExecutionPolicy::PausedPullResolver) {
+        input = json!({"start":input,"policy":"workspace_pull_resolver"});
     }
     Ok(crate::digest(&serde_json::to_vec(&input)?))
 }
@@ -395,8 +415,8 @@ pub fn start_native_rework(
 
 /// Provision a saved worktree draft before admitting it. Only a checkout-aware
 /// desktop host may call this entry point. It must hold its logical repository
-/// Git lock through the whole call. Incoming ACP and automatic Sprint starts
-/// must continue to use the non-provisioning entry point.
+/// Git lock through the whole call. Incoming ACP uses the non-provisioning
+/// entry point.
 pub fn start_native_worktree(
     store: &Store,
     project: &str,
@@ -416,8 +436,9 @@ pub fn start_native_worktree_with_policy(
     command: &Value,
     machine_root: &std::path::Path,
     policy: Option<NativeExecutionPolicy>,
+    isolated_sprint: bool,
 ) -> CoreResult<Value> {
-    start_worktree_with(store, project, actor, command, machine_root, None, policy)
+    start_worktree_with(store, project, actor, command, machine_root, None, policy, isolated_sprint)
 }
 
 fn start_worktree(
@@ -428,7 +449,7 @@ fn start_worktree(
     machine_root: &std::path::Path,
     rework: Option<StartRework<'_>>,
 ) -> CoreResult<Value> {
-    start_worktree_with(store, project, actor, command, machine_root, rework, None)
+    start_worktree_with(store, project, actor, command, machine_root, rework, None, false)
 }
 
 fn start_worktree_with(
@@ -439,6 +460,7 @@ fn start_worktree_with(
     machine_root: &std::path::Path,
     rework: Option<StartRework<'_>>,
     policy: Option<NativeExecutionPolicy>,
+    isolated_sprint: bool,
 ) -> CoreResult<Value> {
     workspace_protocol::validate("Command", command)
         .map_err(|_| CoreError::Refused("invalid_workspace_request"))?;
@@ -496,8 +518,7 @@ fn start_worktree_with(
             // Members of a sprint that shares one worktree reuse the first member's
             // checkout; the first member provisions it, named after the sprint.
             let shared = worktrees::shared_marker(store, project, draft)?;
-            if policy == Some(NativeExecutionPolicy::AutomaticContinuation) && shared.is_none() {
-                // Automatic runs only in the project folder or in a sprint's one shared worktree.
+            if policy == Some(NativeExecutionPolicy::AutomaticContinuation) && shared.is_none() && !isolated_sprint {
                 worktrees::mark(store, project, actor, request, "failed-known", "worktree_git_failed")?;
                 return refuse("native_worktree_unavailable");
             }
@@ -672,6 +693,13 @@ fn admit_native_start(
             }
         }
         let execution = bind_native_execution_tx(db,store,project,actor,draft,&task,&owner)?;
+        if policy == Some(NativeExecutionPolicy::PausedPullResolver) {
+            if client.is_some() || worktree.is_some() || rework.is_some() {
+                return refuse("invalid_pull_resolver");
+            }
+            crate::lifecycle::event_tx(db, &task, "WORKSPACE_PULL_RESOLVER", json!({"request":request}))?;
+            crate::lifecycle::domain::owner_pause_tx(db, &task, &owner, request, false, 0)?;
+        }
         if let Some(settings) = &saved {
             let session: String = db.query_row("SELECT acp_session_id FROM workspace_executions WHERE execution_id=?",
                 [&execution], |r| r.get(0))?;
@@ -791,6 +819,12 @@ fn create_draft_with_planner(
     if description.trim().is_empty() {
         return refuse("description_required");
     }
+    let draft_title = command["payload"]["draftTitle"].as_str().map(str::trim);
+    if draft_title.is_some_and(str::is_empty)
+        || draft_title.is_some() && command["protocol"]["minor"].as_u64().unwrap_or_default() < 17
+    {
+        return refuse("invalid_workspace_request");
+    }
     let request = command["requestId"]
         .as_str()
         .ok_or(CoreError::Refused("invalid_request"))?;
@@ -834,6 +868,9 @@ fn create_draft_with_planner(
                 (&id,project,description,crate::now()))?;
             let mut options = command["payload"].clone();
             options.as_object_mut().unwrap().remove("description");
+            if let Some(title) = draft_title {
+                options["draftTitle"] = json!(title);
+            }
             if let Some(sprint) = planning_sprint {
                 options["planningSprintId"] = json!(sprint);
             }
@@ -887,6 +924,7 @@ pub fn create_drafts_tx(
         return refuse("unauthorized");
     }
     for draft in drafts {
+        sprint_member_defaults(draft.options)?;
         let mut payload = draft.options.clone();
         let fields = payload
             .as_object_mut()
@@ -905,6 +943,7 @@ pub fn create_drafts_tx(
             fields.remove("sprintWorktree");
             fields.remove("sprintDeliverables");
             fields.remove("sprintChatLanguage");
+            fields.remove("sprintMemberDefaults");
         }
         workspace_protocol::validate("CreatePayload", &payload)
             .map_err(|_| CoreError::Refused("invalid_workspace_request"))?;

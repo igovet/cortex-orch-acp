@@ -316,26 +316,35 @@ fn writer(
     root: &Path,
     checkout: &Path,
     base: Option<&Path>,
+    strict: bool,
 ) -> CoreResult<Option<String>> {
     let mut query = db.prepare(
-        "SELECT t.task_id,o.options_json FROM workspace_tasks t
+        "SELECT t.task_id,o.options_json,p.project_id,p.project_root FROM workspace_tasks t
+        JOIN workspace_projects p USING(project_id)
         LEFT JOIN workspace_task_options o USING(task_id)
         LEFT JOIN workspace_executions e ON e.execution_id=t.execution_id
         LEFT JOIN runtime_tasks r ON r.task_id=e.runtime_task_id
-        WHERE t.project_id=? AND t.execution_id IS NOT NULL
-        AND (r.state IS NULL OR r.state NOT IN ('COMPLETED','FAILED','CANCELLED','PAUSED'))
+        WHERE (t.project_id=?1 OR ?2) AND t.execution_id IS NOT NULL
+        AND (r.state IS NULL OR r.state NOT IN ('COMPLETED','FAILED','CANCELLED','PAUSED')
+            OR (?2 AND (
+                EXISTS(SELECT 1 FROM delegation_provisioning d WHERE d.task_id=r.task_id AND d.status!='terminated')
+                OR EXISTS(SELECT 1 FROM capacity_reservations c WHERE c.task_id=r.task_id AND c.state!='released')
+                OR EXISTS(SELECT 1 FROM runtime_requests q WHERE q.task_id=r.task_id
+                    AND q.operation IN ('outside_command','outside_write','command_run','project_write','project_edit','project_mkdir','project_delete','project_skill_link','draft_write','external_call')
+                    AND json_extract(q.result_json,'$.complete') IS NOT 1 AND json_extract(q.result_json,'$.status') IS NOT 'complete'
+                    AND json_extract(q.result_json,'$.settled') IS NOT 1))))
         ORDER BY t.sequence LIMIT 10001",
     )?;
     let rows = query
-        .query_map([project], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        .query_map((project, strict), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     if rows.len() > 10000 {
         return Err(CoreError::Refused("writer_unconfirmed"));
     }
-    for (task, raw) in rows {
-        if let Some(binding) = cortex_core::workspace::worktrees::owned_on(db, project, &task)? {
+    for (task, raw, owner_project, registered) in rows {
+        if let Some(binding) = cortex_core::workspace::worktrees::owned_on(db, &owner_project, &task)? {
             if binding.path == checkout { return Ok(Some(task)); }
             continue;
         }
@@ -352,7 +361,7 @@ fn writer(
             .as_str()
             .is_none_or(|k| k == "main")
         {
-            root.to_path_buf()
+            if strict { PathBuf::from(registered) } else { root.to_path_buf() }
         } else if let Some(path) = options["checkout"]["path"].as_str() {
             PathBuf::from(path)
         } else {
@@ -372,8 +381,27 @@ fn writer(
 }
 pub(super) fn require_idle_checkout(root: &Path, project: &str, checkout: &Path) -> Result<()> {
     let Some(store) = open(root, OpenMode::LiveReadOnly)? else { return Ok(()); };
-    if store.read(|db| writer(db, project, root, checkout, None)).map_err(core)?.is_some() {
+    if store.read(|db| writer(db, project, root, checkout, None, false)).map_err(core)?.is_some() {
         return Err(refuse("checkout_busy", "A task is still using this checkout. Wait for it to stop before changing it."));
+    }
+    Ok(())
+}
+
+pub(super) fn require_quiet_pull_checkout(root: &Path, project: &str) -> Result<()> {
+    use cortex_core::store::owner_file_leases::{self as leases, Checkout, Coverage};
+    let Some(store) = open(root, OpenMode::LiveReadOnly)? else { return Ok(()); };
+    let blocked = store.read(|db| {
+        if writer(db, project, root, root, None, true)?.is_some() {
+            return Ok(true);
+        }
+        let installed: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='code_owner_file_leases')",
+            [], |row| row.get(0),
+        )?;
+        Ok(installed && leases::writer_blocker(db, &Checkout::identify(root)?, Coverage::Broad)?.is_some())
+    }).map_err(core)?;
+    if blocked {
+        return Err(refuse("checkout_busy", "A task or Code edit is still using this checkout. Stop it before asking Cortex to resolve the pull."));
     }
     Ok(())
 }
@@ -397,6 +425,43 @@ pub(super) async fn file_checkout(
         }
     }
     Ok((wanted, checkout))
+}
+
+pub(super) fn paste_checkout(
+    root: &Path,
+    project: &str,
+    wanted: &str,
+    task: Option<&str>,
+) -> Result<PathBuf> {
+    use cortex_core::workspace::worktrees;
+    let main = format!("{project}:main");
+    let invalid = || refuse("worktree_binding_invalid", "Select the task's current checkout before saving pasted text.");
+    let Some(task) = task else {
+        return (wanted == main).then(|| root.to_path_buf()).ok_or_else(invalid);
+    };
+    let store = open(root, OpenMode::LiveReadOnly)?.ok_or_else(invalid)?;
+    store.read(|db| {
+        let raw: Option<Option<String>> = db.query_row(
+            "SELECT o.options_json FROM workspace_tasks t
+             LEFT JOIN workspace_task_options o USING(task_id)
+             WHERE t.project_id=? AND t.task_id=?",
+            (project, task), |row| row.get(0),
+        ).optional()?;
+        let raw = raw.ok_or(CoreError::Refused("unknown_task"))?;
+        if let Some(bound) = worktrees::desktop_checkout_on(db, store.key(), project, Some(task), None)? {
+            if let Some(worktree) = bound.worktree {
+                if worktree.id == wanted {
+                    return Ok(worktree.path);
+                }
+                return Err(CoreError::Refused("worktree_binding_invalid"));
+            }
+        }
+        let options: Value = raw.as_deref().map(serde_json::from_str).transpose()?.unwrap_or(Value::Null);
+        if wanted == main && options["checkout"]["kind"].as_str().is_none_or(|kind| kind == "main") {
+            return Ok(root.to_path_buf());
+        }
+        Err(CoreError::Refused("worktree_binding_invalid"))
+    }).map_err(checkout_unavailable)
 }
 /// A saved task's files as references: each body is stored privately here first.
 pub fn attachments(root: &Path, state: &Path, project: &str, task: &str) -> Result<Value> {

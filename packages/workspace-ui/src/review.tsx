@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createSignal, createUniqueId, For, Match, on, onCleanup, onMount, Show, Switch } from "solid-js";
-import type { Check, FileDiff, GitFile } from "@cortex/workspace-domain";
+import { acceptedVersionSuffix, type Check, type FileDiff, type GitFile } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
 import { REQUESTING, RequestLabel } from "./request-feedback";
 import { Counts, Diff, GitLetter, type HunkActions } from "./diff";
@@ -193,7 +193,7 @@ export function ReviewBar(props: { m: SessionModel }) {
   const reviewing = () => changesOffered(t());
   // The same step the header names: a project-folder task (or one without Git) is finished in place, never merged.
   const step = () => readyStep(t(), props.m.view.target, props.m.view.project.hasGit);
-  const hint = () => props.m.view.automaticFact?.text ?? (t().status === "ready_to_merge" ? `${t().acceptance ? `${t().acceptance!.automatic ? "Automatically accepted" : "You accepted"} v${t().acceptance!.version}.` : "Checks passed."} ${step() === "Ready to finish" ? "The task waits for your confirmation." : "The task waits in Ready to merge."}`
+  const hint = () => props.m.view.automaticFact?.text ?? (t().status === "ready_to_merge" ? `${t().acceptance ? `${t().acceptance!.automatic ? "Automatically accepted" : "You accepted"}${acceptedVersionSuffix(t().acceptance)}.` : "Checks passed."} ${step() === "Ready to finish" ? "The task waits for your confirmation." : "The task waits in Ready to merge."}`
      : t().status === "closed_unverified" ? "This task was closed without verification." : t().status === "done" ? "This task is closed." : `Accept moves the task to ${step()}. Request changes reopens it.`);
   const describedBy = () => acceptStripShown(props.m) ? why : undefined;
   return <section class="rv-bar" aria-label="Review this result">
@@ -243,7 +243,8 @@ export function ResultCard(props: { m: SessionModel; requestChanges?: () => void
       && task.workspaceDigest === null && !result.warnings?.includes("workspace_drift")
       && task.integration?.method === "squash" && task.integration.worktreeCleanup === "removed"
       && task.integration.digest === result.digest && task.acceptance?.digest === result.digest
-      && task.acceptance.version === result.version;
+      && (result.sourceVersion !== undefined ? task.acceptance.version === result.sourceVersion
+        : ws.store.mode === "demo" && task.acceptance.version === result.version);
   };
   const noteStart = () => t().acceptance?.automatic ? (r().warnings ?? []).findIndex(w => w.startsWith("The runtime's own verification of this version passed.") && w.includes("shown for information")) : -1;
   return <div class="rcard">

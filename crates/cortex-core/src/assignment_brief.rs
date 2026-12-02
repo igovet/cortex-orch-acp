@@ -29,6 +29,8 @@ pub const PAGE_CHARACTERS: i64 = 4000;
 const OWNER_MESSAGES: usize = 10;
 const MESSAGE_CHARS: usize = 1500;
 const DENIAL_CHARS: usize = 4000;
+/// Bound exact owner decisions in the worker brief. Entries are never partially copied.
+const OWNER_DECISION_BRIEF_CHARS: usize = 6000;
 
 /// One `##` section of a report structure.
 pub struct Section {
@@ -714,6 +716,27 @@ pub fn constraints(db: &Connection, task: &str) -> CoreResult<Value> {
     let mut value = json!({"owner_messages":messages,
         "write_denials":{"paths":paths,"complete":paths.len()==all.len(),"total":all.len()},
         "access_mode":crate::access::current(db, task)?});
+    let decisions = crate::recovery_context::owner_answers(db, task)?;
+    let total = decisions.len();
+    let mut retained = Vec::new();
+    let mut used = 0;
+    for answer in decisions.into_iter().filter(|a| a.delivered_completely()) {
+        let mut decision = serde_json::to_value(answer)?;
+        decision["complete"] = json!(true);
+        let chars = decision.to_string().chars().count();
+        if used + chars > OWNER_DECISION_BRIEF_CHARS {
+            continue;
+        }
+        used += chars;
+        retained.push(decision);
+    }
+    if !retained.is_empty() {
+        value["owner_decisions"] = json!(retained);
+    }
+    let retained_count = value["owner_decisions"].as_array().map_or(0, Vec::len);
+    if total > retained_count {
+        value["owner_decisions_omitted"] = json!(total - retained_count);
+    }
     if more {
         value["older_owner_messages"] = json!("retained in the capsule's retained_user_messages");
     }

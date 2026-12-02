@@ -80,6 +80,29 @@ fn setup_with_baseline(baseline: &EvidenceSnapshot) -> (Project, Store, OwnerEpo
     }).unwrap();
     (p, s, o)
 }
+
+#[test]
+fn review_finding_scope_requires_a_real_node_and_accepts_a_corrected_reference() {
+    let (_p, s, _) = setup();
+    s.read(|db| {
+        let invalid = cortex_core::lifecycle::review::finding_scope_errors(
+            db,
+            "t",
+            "a",
+            &[json!({"node":"missing","files":["src/lib.rs"],"fix":"repair"})],
+        )?;
+        assert_eq!(invalid.len(), 1);
+        assert!(invalid[0].contains("unknown node"));
+        let valid = cortex_core::lifecycle::review::finding_scope_errors(
+            db,
+            "t",
+            "a",
+            &[json!({"node":"n","files":["src/lib.rs"],"fix":"repair"})],
+        )?;
+        assert!(valid.is_empty(), "{valid:?}");
+        Ok(())
+    }).unwrap();
+}
 fn bind(db: &Transaction<'_>, node: &str, a: &str, attempt: &str, channel: &str) -> CoreResult<()> {
     db.execute("UPDATE runtime_nodes SET status='running',assignment_ref=? WHERE task_id='t' AND node_id=?",(a,node))?;
     db.execute("INSERT INTO delegation_provisioning(idempotency_key,task_id,attempt_id,role_id,step,status,channel_id,engine_session_ref,owner_epoch,created_at,updated_at)
@@ -1065,6 +1088,37 @@ fn targeted_review_fix_retains_effective_scope_and_only_local_findings() {
         assert!(scope.contains("extra"));assert!(objective.contains("Check the empty value"));assert!(!objective.contains("shared summary"));
         Ok(())
     }).unwrap();
+    assert_eq!(state(&s), "EXECUTING");
+}
+
+#[test]
+fn cross_cutting_review_finding_schedules_only_the_affected_branches() {
+    let (_p, s, _) = setup();
+    let mut e = evidence('b');
+    finish_execution(&s, &mut e);
+    s.write(|db| {
+        db.execute(
+            "INSERT INTO runtime_nodes VALUES ('t',1,'b','worker-backend-dev','Docs branch','[]','[\"docs\"]','execution','completed',NULL,'{}')",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO runtime_nodes VALUES ('t',1,'c','worker-backend-dev','Unrelated branch','[]','[\"tests\"]','execution','completed',NULL,'{}')",
+            [],
+        )?;
+        add_review_tx(db, "t", &e)?;
+        db.execute(
+            "UPDATE runtime_nodes SET status='completed',result_json=? WHERE node_id='_review_1'",
+            [json!({"verdict":"REQUEST_CHANGES","summary":"shared contract","report_ref":"review","findings":[
+                {"node":"n","cross_cutting":true,"files":["src/lib.rs","docs/api.md"],"fix":"Keep implementation and docs aligned"}
+            ]}).to_string()],
+        )?;
+        cortex_core::lifecycle::review::advance_tx(db, "t")?;
+        Ok(())
+    }).unwrap();
+    let fixes: Vec<String> = s.read(|db| Ok(db.prepare(
+        "SELECT node_id FROM runtime_nodes WHERE task_id='t' AND node_id LIKE '_fix_%' ORDER BY node_id"
+    )?.query_map([], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?)).unwrap();
+    assert_eq!(fixes, vec!["_fix_1_b", "_fix_1_n"]);
     assert_eq!(state(&s), "EXECUTING");
 }
 // Mirrors tests/test_worker_wait_continuation.py::test_complete_batch_resumes_same_worker_session_without_blocking_sibling.

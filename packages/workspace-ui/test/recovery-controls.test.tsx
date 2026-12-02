@@ -3,8 +3,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { emptyWorkspace, LOCAL_MACHINE_ID, mapTask, overlayTask, type WorkspaceState } from "@cortex/workspace-domain";
 import type { Task as WireTask } from "@cortex/workspace-contract";
 import { Workspace } from "../src";
-import { buildIndex, cardFact } from "../src/selectors";
-import { resumeState, sessionModel } from "../src/session-model";
+import { buildIndex, cardFact, rowIcon, sideWord } from "../src/selectors";
+import { resumeState, sessionModel, stateChip } from "../src/session-model";
 import { flush, projection, scriptedPort, wireTask, withTask } from "./support";
 
 /**
@@ -135,8 +135,25 @@ describe("the file-wait display", () => {
     expect(cardFact(card())).toMatchObject({
       text: `Waiting for the task “${own.title}” to release ${releaseTarget}`, icon: "hourglass",
     });
+    expect(rowIcon(card())).toBe("hourglass");
+    expect(sideWord(card())).toBe("Waiting");
+    expect(stateChip(sessionModel(buildIndex(s, 0), "t")!)).toMatchObject({ icon: "hourglass" });
     s.tasks = [{ ...world("running").tasks[0], automaticContinuation: retry }, own];
     expect(cardFact(card()).text).toMatch(/^Automatic continuation:/);
+    expect(rowIcon(card())).toBe("loader");
+    expect(sideWord(card())).toBe("Working");
+  });
+
+  it("keeps an automatic recovery file wait live rather than treating it as an interruption", () => {
+    const s = world("recovering");
+    s.tasks = [mapTask(wireTask({ ...WIRE.recovering, taskId: "t", executionId: "e", waitReason: message,
+      filesWait: { holderTaskId: "holder", releaseTarget }, warnings: ["waiting_for_files"] }), { projectId: "p" }), holder()];
+    const view = buildIndex(s, 0).byId.get("t")!;
+    expect(view.task.status).toBe("working");
+    expect(view.task.process).toBe("live");
+    expect(rowIcon(view)).toBe("hourglass");
+    expect(sideWord(view)).toBe("Waiting");
+    expect(stateChip(sessionModel(buildIndex(s, 0), "t")!).icon).toBe("hourglass");
   });
 
   it("shows an unclamped linked wait in the opened task, then removes it on the next confirmed read", async () => {

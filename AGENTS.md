@@ -177,8 +177,13 @@ surface.
   `~/.config/Paseo-dev` Electron profile, a disposable project, and the Cortex
   runtime launched by that daemon from the explicit absolute checkout plugin
   path. Never use production `~/.paseo` or the production Cortex agent.
-- **Standalone Cortex Workspace:** After every task that changes Cortex code,
-  build one fresh **Dev channel** desktop archive (`cortex-workspace-dev`),
+- **Standalone Cortex Workspace:** Check functional changes first in the checkout
+  web loop described in [verification](docs/project/verification.md#fast-workspace-web-loop).
+  As a final step, build one fresh **Dev channel** desktop archive (`cortex-workspace-dev`)
+  only when the change affects packaging and package composition, the Tauri or native
+  desktop shell, installation, service startup or service integration, or the
+  owner asks for it. A service-internal or UI-only change does not by itself
+  trigger the archive; use focused tests and the web loop for it. When triggered,
   pass the no-paid smoke and one short paid scenario on an owner-selected,
   currently supported light-tier model, and install that same archive on the
   owner's computer and leave it installed for inspection. Record the standing

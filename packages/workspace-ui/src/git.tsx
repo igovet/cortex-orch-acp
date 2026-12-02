@@ -3,7 +3,7 @@ import { createMemo, createSignal, createUniqueId, For, onCleanup, Show } from "
 import { draftNotice, WRITING_CHANGES } from "./copy";
 import { GitLetter } from "./diff";
 import type { CheckoutOperation, Commit, GitFile, ProjectRepo, RepoCheckout } from "@cortex/workspace-domain";
-import { operationWord, STOPPED, stoppedPull, updateBlocked } from "./git-actions-model";
+import { DIRTY, operationWord, pullResolving, STOPPED, stoppedPull, trackedChanges, updateBlocked } from "./git-actions-model";
 import { useWs } from "./ctx";
 import { A, Count, I, Keyed, MenuItem, place, Pop, useWantOverview } from "./kit";
 import { ActionBar, revealCutIn, SectionHead, Toolbar } from "./layout";
@@ -41,10 +41,9 @@ function Status(props: { repo: ProjectRepo; c: RepoCheckout; codeAt: (path: stri
   const stagesAll = () => !merge() && group("staged").length === 0 && c().files.length > 0;
   const remote = () => !!props.repo.remote.trim();
   const noUpstream = () => c().upstream !== undefined ? !c().upstream : !props.repo.remote;
-  const diverged = () => !noUpstream() && c().ahead > 0 && c().behind > 0;
-  const pullBlocked = () => stopped() ? STOPPED : noUpstream() ? "No upstream is configured for this checkout" : !c().behind ? "No incoming commits in the last fetched state. Fetch to check the upstream." : undefined;
-  // Diverged histories ask how to bring the remote commits in; otherwise Pull fast-forwards.
-  const pull = () => { if (pullBlocked()) return; if (diverged()) ws.open({ kind: "pull", checkoutId: c().id, ...(c().taskId ? { taskId: c().taskId! } : {}) }); else ws.run({ type: "git_pull", checkoutId: c().id, now: ws.store.clock() }); };
+  const confirmPull = () => c().pullHandoffAvailable === true || (!noUpstream() && c().ahead > 0 && c().behind > 0);
+  const pullBlocked = () => stopped() ? STOPPED : noUpstream() ? "No upstream is configured for this checkout" : !c().branch ? "This checkout is not on a branch (detached HEAD)" : trackedChanges(c()) ? DIRTY : undefined;
+  const pull = () => { if (pullBlocked()) return; if (confirmPull()) ws.open({ kind: "pull", checkoutId: c().id, ...(c().taskId ? { taskId: c().taskId! } : {}) }); else ws.run({ type: "git_pull", checkoutId: c().id, mode: "merge", now: ws.store.clock() }); };
   const [writing, setWriting] = createSignal(false);
   const [notice, setNotice] = createSignal("");
   let generation = 0;
@@ -87,7 +86,7 @@ function Status(props: { repo: ProjectRepo; c: RepoCheckout; codeAt: (path: stri
         <button data-tooltip="Re-read local checkout status" class="btn git-cmd" aria-label="Refresh Git status" ref={refreshButton} onClick={() => void ws.busy(ws.store.refreshProjectFacts(props.repo.projectId, true), refreshButton)}><I n="refresh" /><span>Refresh</span></button>
         <Show when={remote()}>
         <button data-tooltip="Fetch from remote" class="btn git-cmd" aria-label="Fetch" {...ws.needs("git_fetch")} aria-describedby={describe(ws.gate("git_fetch"))} onClick={() => ws.run({ type: "git_fetch", projectId: props.repo.projectId, now: ws.store.clock() })}><I n="cloud" /><span>Fetch</span></button>
-        <button data-tooltip="" class="btn git-cmd" data-why={pullBlocked()} aria-label={diverged() ? "Pull…" : "Pull"} {...ws.needs("git_pull")} aria-disabled={pullBlocked() || !ws.can("workspace.git_pull") ? "true" : undefined} aria-describedby={describe(pullBlocked() || !ws.can("workspace.git_pull"))} onClick={pull}><I n="download" /><span>{diverged() ? "Pull…" : "Pull"}</span></button>
+        <button data-tooltip="" class="btn git-cmd" data-why={pullBlocked()} aria-label={confirmPull() ? "Pull…" : "Pull"} {...ws.needs("git_pull")} aria-disabled={pullBlocked() || !ws.can("workspace.git_pull") ? "true" : undefined} aria-describedby={describe(pullBlocked() || !ws.can("workspace.git_pull"))} onClick={pull}><I n="download" /><span>{confirmPull() ? "Pull…" : "Pull"}</span></button>
         <button data-tooltip="" class="btn git-cmd" aria-label="Push" {...ws.needs("git_push")} aria-describedby={describe(ws.gate("git_push"))} onClick={() => ws.open({ kind: "push", checkoutId: c().id })}><I n="upload" /><span>Push</span></button>
         </Show>
       </>} />
@@ -99,7 +98,16 @@ function Status(props: { repo: ProjectRepo; c: RepoCheckout; codeAt: (path: stri
       <Show when={stopped()?.conflicts.length}>
         <SectionHead class="git-g" title="Conflicts" count={stopped()!.conflicts.length} />
         <For each={stopped()!.conflicts}>{path => <div class="gf"><button class="ws-gf" onClick={() => props.codeAt(path)}><Row path={path} status="C" /></button>
-          <span class="acts on"><button class="btn btn-line btn-sm" {...ws.needs("git_stage")} onClick={() => ws.run({ type: "git_stage", checkoutId: c().id, path, staged: true })}>Mark resolved</button></span></div>}</For>
+          <span class="acts on"><button class="btn btn-line btn-sm" {...ws.needs("git_stage")} disabled={pullResolving(c())} onClick={() => ws.run({ type: "git_stage", checkoutId: c().id, path, staged: true })}>Mark resolved</button></span></div>}</For>
+      </Show>
+      <Show when={!noUpstream() && c().behind > 0}>
+        <SectionHead class="git-g" title="Incoming commits" count={c().behind} />
+        <For each={c().incoming ?? []}>{commit => <div class="gf">
+          <span class="p trunc">{commit.subject}</span><span class="mono cap muted">{commit.sha}</span>
+        </div>}</For>
+        <Show when={c().incoming && c().behind > c().incoming!.length}>
+          <div class="cap muted ws-pad">Showing {c().incoming!.length} of {c().behind} incoming commits.</div>
+        </Show>
       </Show>
       <Show when={staged() > 0}><SectionHead class="git-g" title="Staged" count={staged()} /></Show>
       <For each={merge()?.files.filter(fileResolved) ?? []}>{f => <div class="gf"><Row path={f.path} status="M" /></div>}</For>
@@ -234,6 +242,16 @@ export function StoppedPull(props: { checkout: RepoCheckout; op: CheckoutOperati
   const ws = useWs();
   const word = () => operationWord(props.op);
   const left = () => props.op.conflicts.length;
+  const [requesting, setRequesting] = createSignal(false);
+  const held = () => requesting() || pullResolving(props.checkout);
+  const resolve = async () => {
+    const status = props.checkout.pullResolution;
+    if (held() || status?.state !== "available" || ws.gate("git_pull_resolve")) return;
+    setRequesting(true);
+    try {
+      await ws.run({ type: "git_pull_resolve", checkoutId: props.checkout.id, conflictId: status.conflictId, confirmed: true });
+    } finally { setRequesting(false); }
+  };
   const into = () => props.checkout.branch || props.op.branch || "this checkout";
   const go = () => ws.run({ type: "git_pull_continue", checkoutId: props.checkout.id, now: ws.store.clock() });
   const abort = () => ws.open({ kind: "confirm", title: `Abort the ${word()}?`, action: `Abort ${word()}`, danger: true,
@@ -242,22 +260,52 @@ export function StoppedPull(props: { checkout: RepoCheckout; op: CheckoutOperati
   const why = () => left() ? `Resolve ${left()} conflicting file${left() === 1 ? "" : "s"} and mark ${left() === 1 ? "it" : "them"} resolved first` : undefined;
   return <div class={`strip ${left() ? "bad" : "warn"}`} role="status"><I n="alert" s={14} class={left() ? "st-bad" : "st-warn"} />
     <span>{left() ? <>The {word()} into <span class="mono">{into()}</span> stopped at {left()} conflicting file{left() === 1 ? "" : "s"}. Open each one, keep what should stay, then Mark resolved. Nothing was stashed or reset.</> : <>Every conflict of the {word()} into <span class="mono">{into()}</span> is resolved. Continue to finish it.</>}</span>
-    <span class="acts"><button class="btn btn-primary btn-sm" aria-disabled={why() ? "true" : undefined} data-why={why()} {...(why() ? {} : ws.needs("git_pull_continue"))} onClick={() => { if (!why()) void go(); }}>Continue {word()}</button>
-      <button class="btn btn-line btn-sm" {...ws.needs("git_pull_abort")} onClick={abort}>Abort {word()}…</button></span></div>;
+    <span class="acts">
+      <Show when={props.op.kind === "merge" && left() > 0 && props.checkout.pullResolution?.state === "available" && ws.can("workspace.git_pull_resolve")}>
+        <button class="btn btn-primary btn-sm" disabled={held()} {...ws.needs("git_pull_resolve")} onClick={() => void resolve()}>Resolve conflicts with the configured model</button>
+      </Show>
+      <button class="btn btn-primary btn-sm" disabled={held()} aria-disabled={why() ? "true" : undefined} data-why={why()} {...(why() ? {} : ws.needs("git_pull_continue"))} onClick={() => { if (!why() && !held()) void go(); }}>Continue {word()}</button>
+      <button class="btn btn-line btn-sm" disabled={held()} {...ws.needs("git_pull_abort")} onClick={abort}>Abort {word()}…</button></span></div>;
 }
 
-/** Status of one checkout on the left, history or branches on the right. Everything here changes memory only. */
+function PullResolutionNotice(props: { checkout: RepoCheckout; machine: string }) {
+  const resolved = () => props.checkout.pullResolution;
+  return <Show when={resolved() && resolved()!.state !== "available" && resolved()}>{r =>
+    <div class={r().state === "failed" ? "strip bad" : "strip"} role={r().state === "failed" ? "alert" : "status"}>
+      <span>{pullResolving(props.checkout) ? "Conflict resolution is in progress. Stop the resolving task before continuing or aborting the merge."
+        : r().state === "resolved" ? "Conflicts were resolved and the merge was committed."
+        : r().message || "Conflict resolution did not finish."}</span>
+      <Show when={r().taskId}>{id => <A class="lnk" to={{ name: "task", machine: props.machine, task: id() }}>Open resolving task</A>}</Show>
+    </div>
+  }</Show>;
+}
+
+/** Status of one checkout on the left, history or branches on the right. */
 export function GitView(props: { summary: ProjectSummary; repo: ProjectRepo | null; checkout: RepoCheckout | null; right: "history" | "branches"; onRight: (right: "history" | "branches") => void; onPick: (id: string) => void; codeAt: (path: string) => void }) {
   const ws = useWs();
   const task = createMemo(() => { const id = props.checkout?.taskId; return id ? ws.store.index().byId.get(id) ?? null : null; });
   const stuck = () => { const t = task(); return t?.task.merge && inConflict(t.task) && (ws.store.mode === "real" || t.task.conflict !== "resolving") ? t : null; };
   const stopped = () => stoppedPull(props.checkout, task()?.task);
-  return <Show when={props.summary.project.hasGit !== false} fallback={<NoGit projectId={props.summary.project.id} />}><Show when={props.repo && props.checkout} fallback={<div class="note-panel"><span class="w500">No Git record for this project</span><span>{ws.t("noGitFacts")}</span></div>}>
+  const projectId = () => props.summary.project.id;
+  const read = () => ws.store.repositoryRead(projectId());
+  const error = () => { const current = read(); return current?.status === "error" ? current.message : undefined; };
+  const noGit = () => read()?.status === "not-a-repository" ||
+    (!read() && (props.repo?.hasGit === false || (ws.store.mode === "demo" && props.summary.project.hasGit === false)));
+  const showCheckout = () => !!props.checkout && !!props.repo && props.repo.hasGit !== false;
+  return <Show when={!noGit()} fallback={<NoGit projectId={projectId()} />}>
+    <Show when={error()}>{message => <div class={showCheckout() ? "strip bad" : "note-panel"} role="alert">
+      <span>{message()}{showCheckout() ? " Showing the last known Git details." : ""}</span>
+      <button class="btn btn-line btn-sm" onClick={() => ws.store.retryRepository(projectId())}>Retry</button>
+    </div>}</Show>
+    <Show when={showCheckout()} fallback={<Show when={!error()}><div class="note-panel" role="status">Loading repository…</div></Show>}>
     <Show when={stuck()}>{v => <div class="strip bad"><I n="alert" s={14} class="st-bad" /><span>Merging <span class="mono">{v().task.merge?.source}</span> into <span class="mono">{v().task.merge?.into}</span>: {conflictFacts(v().task.merge!).leftFiles} file{conflictFacts(v().task.merge!).leftFiles === 1 ? "" : "s"} with conflicts.</span>
       <span class="acts"><A class="btn btn-primary btn-sm" to={{ name: "task", machine: v().machine.id, task: v().id, tab: "changes", sub: "conflict" }}>{ws.store.mode === "real" ? "Open the conflict" : "Resolve"}</A><Show when={ws.store.mode !== "real" || mergeControls(v().task).handoff}><button class="btn btn-line btn-sm" {...ws.needs("resolve_with_cortex")} onClick={() => ws.open({ kind: "cortex", taskId: v().id })}>{ws.store.mode === "real" ? "Hand to the app…" : "Resolve automatically…"}</button></Show><Show when={ws.store.mode !== "real" || mergeControls(v().task).abort}><button class="btn btn-line btn-sm" {...ws.needs("abort_merge")} onClick={() => ws.run({ type: "abort_merge", taskId: v().id, now: ws.store.clock() })}>Abort merge</button></Show></span></div>}</Show>
+    <PullResolutionNotice checkout={props.checkout!} machine={props.summary.machine.id} />
     <Show when={stopped()}>{op => <StoppedPull checkout={props.checkout!} op={op()} />}</Show>
     <div class="git-body">
-      <Show when={props.checkout && JSON.stringify([props.checkout.id, props.checkout.branch])} keyed>{_key => <Status repo={props.repo!} c={props.checkout!} codeAt={props.codeAt} />}</Show>
+      <Show when={!props.checkout?.unavailable} fallback={<div class="note-panel" role="status">Worktree unavailable. Restore the original checkout and refresh.</div>}>
+        <Show when={props.checkout && JSON.stringify([props.checkout.id, props.checkout.branch])} keyed>{_key => <Status repo={props.repo!} c={props.checkout!} codeAt={props.codeAt} />}</Show>
+      </Show>
       <section class="git-right" aria-label="History" ref={revealCutIn}>
         <Toolbar small class="chg-tools" start={<div class="seg" role="group" aria-label="Git view">
           <button aria-current={props.right === "history" ? "true" : "false"} onClick={() => props.onRight("history")}>History</button>
@@ -274,7 +322,7 @@ export function CheckoutButton(props: { repo: ProjectRepo; checkout: RepoCheckou
   const ws = useWs();
   const main = () => props.repo.checkouts.filter(c => c.kind === "main");
   const trees = () => props.repo.checkouts.filter(c => c.kind === "worktree");
-  const sub = (c: RepoCheckout) => { const v = c.taskId ? ws.store.index().byId.get(c.taskId) : null; return v ? `${v.task.title}, ${worktreeState(ws.store.state(), c).label.toLowerCase()}` : c.kind === "main" ? `${c.path}, ${c.files.length} uncommitted file${c.files.length === 1 ? "" : "s"}` : "No task"; };
+  const sub = (c: RepoCheckout) => { const v = c.taskId ? ws.store.index().byId.get(c.taskId) : null; return v ? `${v.task.title}, ${worktreeState(ws.store.state(), c).label.toLowerCase()}` : c.kind === "main" ? `${c.path}, ${c.files.length} uncommitted file${c.files.length === 1 ? "" : "s"}` : c.unavailable ? "Unavailable" : "No task"; };
   return <>
     <button class="scope-btn l-scope" popovertarget="m-checkout" aria-label={`Checkout: ${props.checkout.branch}`}><I n="branch" s={14} class="faint" /><span class="faint ws-w400 l-compact-hide">{props.checkout.kind === "main" ? "Project folder" : "Worktree"}</span><span class="mono trunc ws-scope">{props.checkout.branch}</span><I n="chevron-down" s={12} /></button>
     <Pop id="m-checkout" class="pop-anchor" align="left" label="Checkout" style={{ width: "320px" }}>

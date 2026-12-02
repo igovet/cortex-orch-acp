@@ -1,0 +1,10 @@
+{
+  "reopened": [
+    {"assignmentRef":"asg-d","nextActor":"runtime","node":"d","reason":"engine_capacity","resumeWhen":"engine_slot_released","revision":"1"},
+    {"assignmentRef":null,"nextActor":"task","node":"b","reason":"dependency:a","resumeWhen":"dependency_completed","revision":"1"},
+    {"assignmentRef":"asg-a","nextActor":"runtime","node":"a","reason":"handoff","resumeWhen":"coordinator_handoff","revision":"1"}
+  ],
+  "afterEnds": [
+    {"assignmentRef":null,"nextActor":"task","node":"b","reason":"dependency:a","resumeWhen":"dependency_completed","revision":"1"}
+  ]
+}

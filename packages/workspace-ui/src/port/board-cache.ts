@@ -1,4 +1,4 @@
-import { validate } from "@cortex/workspace-contract";
+import { LIMITS, validate } from "@cortex/workspace-contract";
 import type { Task as WireTask } from "@cortex/workspace-contract";
 import { isAutomaticContinuation, isAutomaticQueue, isSprintRunMode, type Sprint, type Task, type TaskOverlay } from "@cortex/workspace-domain";
 import type { ProjectLocator } from "./real";
@@ -11,7 +11,7 @@ const archiveStatuses: readonly ArchiveStatus[] = ["draft", "working", "needs_yo
   "ready_to_merge", "done", "closed_unverified", "failed", "cancelled", "unknown"];
 const isArchiveStatus = (status: unknown): status is ArchiveStatus => archiveStatuses.some(s => s === status);
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
-const text = (v: unknown): v is string => typeof v === "string" && v.length <= 32000;
+const text = (v: unknown): v is string => typeof v === "string" && v.length <= LIMITS.textCharacters * 2; // UTF-16 units: a character may take two
 const idText = (v: unknown): v is string => typeof v === "string" && /^[a-zA-Z0-9_:.-]{1,128}$/.test(v);
 const ids = (v: unknown): v is string[] => Array.isArray(v) && v.length <= 1000 && v.every(idText);
 /** Display only: no credentials, commands, capabilities, results, Git contents or conversation bodies. */

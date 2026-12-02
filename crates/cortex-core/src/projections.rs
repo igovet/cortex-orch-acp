@@ -14,7 +14,7 @@ use std::{
 use workspace_protocol::{
     core::{CoreCommand, CoreQuery, NativeBody, Protocol, Version},
     events::{DeltaBatch, DeltaOperation, EntityChange, EntityKind, PublicEntity, StreamKey},
-    read::{FilesWait, QueryReply, ReadPage, ReadReply, TaskProjection},
+    read::{FilesWait, QueryReply, ReadPage, ReadReply, TaskDescription, TaskProjection},
 };
 
 pub(super) fn row(db: &Connection, sql: &str, params: impl Params) -> CoreResult<Option<Value>> {
@@ -70,6 +70,7 @@ fn lifecycle(state: &str) -> (&'static str, &'static str) {
         _ => ("unknown", "unknown"),
     }
 }
+
 pub(crate) const CLOSE_UNCONFIRMED: &str = "tasks.close_unconfirmed";
 pub(crate) const CLOSED_UNCONFIRMED: &str = "owner_closed_unconfirmed";
 pub(crate) const CONTRADICTORY_EVIDENCE: &str = "contradictory_evidence";
@@ -117,7 +118,193 @@ pub fn task_records(
     root: &str,
     id: &str,
 ) -> CoreResult<Option<TaskProjection>> {
-    task(db, project, root, id)
+    task_with_disposition(db, project, root, id, true, false)
+}
+
+/// The bounded task detail and state reads include the waiting branches.
+pub fn task_detail(
+    db: &Connection,
+    project: &str,
+    root: &str,
+    id: &str,
+) -> CoreResult<Option<TaskProjection>> {
+    task_with_disposition(db, project, root, id, true, true)
+}
+
+fn read_orchestration_waits(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+) -> CoreResult<Vec<workspace_protocol::read::OrchestrationWait>> {
+    use workspace_protocol::read::OrchestrationWait;
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    // A terminal task is historical evidence, not an actionable wait.  Guard
+    // the whole reconstruction so a late event or an unfinished node cannot
+    // leak a stale branch into the detail projection after settlement.
+    let active: bool = db.query_row(
+        "SELECT state NOT IN ('COMPLETED','FAILED','CANCELLED') FROM runtime_tasks WHERE task_id=? AND revision=?",
+        (task, revision),
+        |r| r.get(0),
+    )?;
+    if !active {
+        return Ok(out);
+    }
+    let mut add = |node: Option<String>, assignment: Option<String>, rev: i64, reason: &str,
+                   actor: &str, resume: &str, recheck_at: Option<String>| {
+        // A wait names a branch of an accepted plan. Before the first plan revision there is none, and the wire
+        // schema (`PositiveDecimal`) refuses revision 0: one such row would make the whole board read invalid.
+        if rev < 1 {
+            return;
+        }
+        let key = format!("{}|{}|{}", node.as_deref().unwrap_or(""), assignment.as_deref().unwrap_or(""), reason);
+        if !seen.insert(key) {
+            return;
+        }
+        out.push(OrchestrationWait {
+            node,
+            revision: ver(rev.max(0)).expect("nonnegative revision"),
+            assignment_ref: assignment,
+            reason: reason.into(),
+            next_actor: actor.into(),
+            resume_when: resume.into(),
+            recheck_at,
+        });
+    };
+    let mut stmt = db.prepare(
+        "SELECT json_extract(e.payload_json,'$.node'),json_extract(e.payload_json,'$.assignment_ref')
+         FROM runtime_events e JOIN runtime_nodes n ON n.task_id=e.task_id
+          AND n.revision=?2 AND n.node_id=json_extract(e.payload_json,'$.node')
+         WHERE e.task_id=?1 AND e.type='NATIVE_WRITE_CONFLICT_WAITING' AND n.status='pending'
+         AND (json_extract(e.payload_json,'$.holder_task') IS NULL OR EXISTS (SELECT 1 FROM runtime_tasks h
+           WHERE h.task_id=json_extract(e.payload_json,'$.holder_task') AND h.state NOT IN ('COMPLETED','FAILED','CANCELLED')))
+         AND e.id>coalesce((SELECT max(p.id) FROM runtime_events p WHERE p.task_id=e.task_id
+           AND ((p.type='PLAN_ACCEPTED' AND json_extract(p.payload_json,'$.revision')=?2)
+             OR p.type='NATIVE_WRITE_CONFLICT_WAIT_ENDED')),0)
+         ORDER BY e.id DESC",
+    )?;
+    for row in stmt.query_map((task, revision), |r| {
+        Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+    })? {
+        let (node, assignment) = row?;
+        add(node, assignment, revision, "file_scope", "runtime", "file_holder_releases", None);
+    }
+    let mut stmt = db.prepare(
+        "SELECT json_extract(e.payload_json,'$.node'),json_extract(e.payload_json,'$.assignment_ref')
+         FROM runtime_events e JOIN runtime_nodes n ON n.task_id=e.task_id
+          AND n.revision=?2 AND n.assignment_ref=json_extract(e.payload_json,'$.assignment_ref')
+         WHERE e.task_id=?1 AND e.type='NATIVE_WORKER_CAPACITY_WAITING' AND n.status='running'
+         AND NOT EXISTS(SELECT 1 FROM runtime_events x WHERE x.task_id=e.task_id AND x.id>e.id
+           AND x.type='NATIVE_WORKER_CAPACITY_WAIT_ENDED'
+           AND json_extract(x.payload_json,'$.assignment_ref')=json_extract(e.payload_json,'$.assignment_ref'))
+         ORDER BY e.id DESC",
+    )?;
+    for row in stmt.query_map((task, revision), |r| {
+        Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+    })? {
+        let (node, assignment) = row?;
+        add(node, assignment, revision, "engine_capacity", "runtime", "engine_slot_released", None);
+    }
+    for (node, assignment, reason) in resource_waits(db, task)? {
+        let resume = if reason.starts_with("memory_") { "memory_recovers" } else { "resource_slot_released" };
+        add(node, assignment, revision, &reason, "runtime", resume, None);
+    }
+    // A pending node whose predecessor is not complete is a real graph wait.
+    // Keep the predecessor id in the reason so the detail view names the branch
+    // that will release it. Independent ready/running nodes are never included.
+    let mut stmt = db.prepare(
+        "SELECT n.node_id,dep.value
+         FROM runtime_nodes n JOIN runtime_tasks t ON t.task_id=n.task_id AND t.revision=n.revision
+         JOIN json_each(n.dependencies_json) dep
+         LEFT JOIN runtime_nodes p ON p.task_id=n.task_id AND p.revision=n.revision
+           AND p.node_id=dep.value
+         WHERE n.task_id=?1 AND n.revision=?2 AND n.status='pending'
+           AND (p.node_id IS NULL OR p.status!='completed')
+         ORDER BY n.rowid")?;
+    for row in stmt.query_map((task, revision), |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (node, predecessor) = row?;
+        add(Some(node), None, revision, &format!("dependency:{predecessor}"), "task", "dependency_completed", None);
+    }
+    // A handoff is an open, node-local runtime decision. It disappears after
+    // the exact assignment is retried or after the task reaches a terminal state.
+    let mut stmt = db.prepare(
+        "SELECT json_extract(e.payload_json,'$.node'),json_extract(e.payload_json,'$.assignment_ref')
+         FROM runtime_events e JOIN runtime_tasks t ON t.task_id=e.task_id
+         JOIN runtime_nodes n ON n.task_id=e.task_id AND n.revision=t.revision
+           AND n.node_id=json_extract(e.payload_json,'$.node')
+           AND n.assignment_ref=json_extract(e.payload_json,'$.assignment_ref')
+         WHERE e.task_id=?1 AND t.revision=?2 AND t.state='EXECUTING'
+           AND e.type='HANDOFF_COORDINATOR_REQUIRED' AND n.status='failed'
+           AND NOT EXISTS (SELECT 1 FROM runtime_events x WHERE x.task_id=e.task_id AND x.id>e.id
+             AND x.type='ASSIGNMENT_RETRIED'
+             AND json_extract(x.payload_json,'$.node')=json_extract(e.payload_json,'$.node')
+             AND json_extract(x.payload_json,'$.revision')=?2)
+           AND NOT EXISTS (SELECT 1 FROM runtime_events x WHERE x.task_id=e.task_id AND x.id>e.id
+             AND x.type='HANDOFF_COORDINATOR_FALLBACK'
+             AND json_extract(x.payload_json,'$.node')=json_extract(e.payload_json,'$.node')
+             AND json_extract(x.payload_json,'$.revision')=?2
+             AND json_extract(x.payload_json,'$.assignment_ref')=json_extract(e.payload_json,'$.assignment_ref'))
+         ORDER BY e.id DESC")?;
+    for row in stmt.query_map((task, revision), |r| {
+        Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+    })? {
+        let (node, assignment) = row?;
+        add(node, assignment, revision, "handoff", "runtime", "coordinator_handoff", None);
+    }
+    let mut stmt = db.prepare(
+        "SELECT json_extract(e.payload_json,'$.node'),json_extract(e.payload_json,'$.assignment_ref'),json_extract(e.payload_json,'$.reason')
+         FROM runtime_events e
+         WHERE e.task_id=?1 AND e.type='NATIVE_PROVIDER_ROUTE_WAITING'
+         AND EXISTS (SELECT 1 FROM runtime_tasks t WHERE t.task_id=e.task_id AND
+             (json_extract(e.payload_json,'$.revision') IS NULL OR json_extract(e.payload_json,'$.revision')=t.revision) AND
+             EXISTS (SELECT 1 FROM task_owners o WHERE o.task_id=t.task_id AND
+                 (json_extract(e.payload_json,'$.owner_epoch') IS NULL OR json_extract(e.payload_json,'$.owner_epoch')=o.epoch)))
+         AND NOT EXISTS(SELECT 1 FROM runtime_events x WHERE x.task_id=e.task_id AND x.id>e.id
+           AND x.type='NATIVE_PROVIDER_ROUTE_WAIT_ENDED' AND json_extract(x.payload_json,'$.wait_id')=json_extract(e.payload_json,'$.wait_id'))
+         ORDER BY e.id DESC",
+    )?;
+    for row in stmt.query_map([task], |r| {
+        Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?))
+    })? {
+        let (node, assignment, reason) = row?;
+        add(node, assignment, revision, reason.as_deref().unwrap_or("provider_capacity"), "runtime", "provider_recheck", None);
+    }
+    for wait in crate::lifecycle::obstacles::open_actions(db, task)? {
+        let node = wait["node"].as_str().map(str::to_owned);
+        let assignment = wait["assignment_ref"].as_str().map(str::to_owned);
+        add(node, assignment, wait["revision"].as_i64().unwrap_or(revision), wait["kind"].as_str().unwrap_or("owner_action"), "owner", "owner_action", None);
+    }
+    for wait in crate::lifecycle::obstacles::open_decisions(db, task)? {
+        let node = wait["node"].as_str().map(str::to_owned);
+        let assignment = wait["assignment_ref"].as_str().map(str::to_owned);
+        add(node, assignment, wait["revision"].as_i64().unwrap_or(revision), "owner_decision", "owner", "owner_decision", None);
+    }
+    let mut stmt = db.prepare(
+        "SELECT n.node_id,n.assignment_ref FROM pending_questions q
+         LEFT JOIN runtime_nodes n ON n.task_id=q.task_id AND n.assignment_ref=q.assignment_ref
+         WHERE q.task_id=?1 AND q.status='open' ORDER BY q.id",
+    )?;
+    for row in stmt.query_map([task], |r| {
+        Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+    })? {
+        let (node, assignment) = row?;
+        add(node, assignment, revision, "owner_question", "owner", "owner_answer", None);
+    }
+    for wait in crate::lifecycle::obstacles::open_waits(db, task)? {
+        if wait["revision"].as_i64().is_some_and(|wait_revision| wait_revision != revision) {
+            continue;
+        }
+        let at = wait["next_check_at"].as_i64().and_then(|seconds| {
+            chrono::DateTime::from_timestamp(seconds, 0).map(|d| d.to_rfc3339())
+        });
+        add(wait["node"].as_str().map(str::to_owned), None, wait["revision"].as_i64().unwrap_or(revision), "external_outage", "runtime", "external_recheck", at);
+    }
+    if !crate::lifecycle::automatic::unknown_effects(db, task)?.is_empty() {
+        add(None, None, revision, "effect_uncertain", "runtime", "effect_settlement", None);
+    }
+    Ok(out)
 }
 
 pub(super) fn task(
@@ -126,7 +313,21 @@ pub(super) fn task(
     root: &str,
     id: &str,
 ) -> CoreResult<Option<TaskProjection>> {
-    task_with_disposition(db, project, root, id, true)
+    task_with_disposition(db, project, root, id, true, false)
+}
+
+/// The task as the Workspace window reads it: the board, the task pages and the live deltas.
+/// The waiting branches (named wait, who acts, what resumes it) travel with the
+/// listed task itself. A terminal task lists none, and the
+/// task version moves with every event that opens or ends a wait, so a delta reaches the
+/// window when its waits change.
+pub(super) fn listed_task(
+    db: &Connection,
+    project: &str,
+    root: &str,
+    id: &str,
+) -> CoreResult<Option<TaskProjection>> {
+    task_with_disposition(db, project, root, id, true, true)
 }
 
 pub(crate) fn task_with_disposition(
@@ -135,6 +336,7 @@ pub(crate) fn task_with_disposition(
     root: &str,
     id: &str,
     include_unconfirmed_close: bool,
+    include_waits: bool,
 ) -> CoreResult<Option<TaskProjection>> {
     let Some(t) = row(
         db,
@@ -151,6 +353,7 @@ pub(crate) fn task_with_disposition(
     let mut runtime_state = None;
     let mut reason = None;
     let mut files_wait_context = None;
+    let mut orchestration_waits = Vec::new();
     let mut at = field(&t, "created_at").map(str::to_owned);
     let mut warnings = Vec::new();
     let mut route = None;
@@ -208,6 +411,9 @@ pub(crate) fn task_with_disposition(
                         .is_some_and(|s| field(s, "state") == Some("unknown"));
                 if valid {
                     (phase, state) = mapped;
+                    if include_waits {
+                        orchestration_waits = read_orchestration_waits(db, runtime, number(r, "revision"))?;
+                    }
                     automatic_continuation = crate::lifecycle::automatic::projection(db, runtime)?;
                     if let Some(value) = automatic_continuation.as_mut() {
                         automatic_facts(db, runtime, value)?;
@@ -278,8 +484,9 @@ pub(crate) fn task_with_disposition(
                     }
                     // A step queued behind a writer or the owner's Code edit
                     // waits visibly for the affected files; it is not stopped.
-                    if matches!(raw, "EXECUTING" | "REVIEWING") {
-                        if reason.is_none() {
+                    if matches!(raw, "EXECUTING" | "REVIEWING")
+                        || (raw == "RECOVERING" && reason.as_deref() == Some("automatic_continuation_pending")) {
+                        if reason.is_none() || reason.as_deref() == Some("automatic_continuation_pending") {
                             if let Some((message, context)) = files_wait(
                                 db,
                                 project,
@@ -289,6 +496,15 @@ pub(crate) fn task_with_disposition(
                                 reason = Some(message);
                                 files_wait_context = context;
                                 warnings.push("waiting_for_files".into());
+                            }
+                        }
+                    }
+                    if state != "paused" && valid && matches!(raw, "PLANNING" | "EXECUTING" | "REVIEWING" | "VERIFYING" | "RECONCILING") {
+                        if let Some((_, _, code)) = resource_waits(db, runtime)?.into_iter().next() {
+                            let (warning, message) = resource_notice(db, runtime, &code)?;
+                            warnings.push(warning.into());
+                            if reason.is_none() {
+                                reason = Some(message.into());
                             }
                         }
                     }
@@ -371,19 +587,33 @@ pub(crate) fn task_with_disposition(
         runtime_state,
         execution_state: state.into(),
         wait_reason: reason,
+        orchestration_waits,
         files_wait: files_wait_context,
         last_confirmed_at: at,
         coordinator_route: route,
         automatic_continuation,
         warnings,
         description_availability: None,
+        description_preview: None,
     };
-    if serde_json::to_vec(&result)?.len() > 58_000 {
-        result.description.clear();
+    const TASK_ROW_BYTES: usize = 58_000;
+    if result.description.len() > TASK_ROW_BYTES || serde_json::to_vec(&result)?.len() > TASK_ROW_BYTES {
+        const PREVIEW_BYTES: usize = 160;
+        let mut end = result.description.len().min(PREVIEW_BYTES);
+        while !result.description.is_char_boundary(end) {
+            end -= 1;
+        }
+        let preview = result.description[..end].to_owned();
+        // Keep the editable field empty for clients that do not know about detail hydration.
+        result.description = String::new();
         result.description_availability = Some("unavailable".into());
-        result
-            .warnings
-            .push("description_unavailable:page_limit".into());
+        result.warnings.push("description_unavailable:page_limit".into());
+        if !preview.is_empty() {
+            result.description_preview = Some(preview);
+            if serde_json::to_vec(&result)?.len() > TASK_ROW_BYTES {
+                result.description_preview = None;
+            }
+        }
     }
     Ok(Some(result))
 }
@@ -431,6 +661,44 @@ pub fn owner_closed(
     }
     Ok(out)
 }
+/// Resource waits are observational. Reject old owners, replaced claims and
+/// stopped tasks even if a process died before recording the end of its wait.
+type ResourceWait = (Option<String>, Option<String>, String);
+
+fn resource_waits(db: &Connection, task: &str) -> CoreResult<Vec<ResourceWait>> {
+    let mut statement = db.prepare(
+        "SELECT n.node_id, n.assignment_ref, json_extract(e.payload_json,'$.reason') AS reason
+         FROM runtime_events e JOIN runtime_tasks t USING(task_id)
+         JOIN task_owners o ON o.task_id=t.task_id AND o.epoch=json_extract(e.payload_json,'$.owner_epoch')
+         LEFT JOIN runtime_nodes n ON n.task_id=e.task_id AND n.revision=t.revision
+           AND n.assignment_ref=json_extract(e.payload_json,'$.assignment_ref') AND n.status='running'
+         WHERE e.task_id=? AND e.type='NATIVE_RESOURCE_WAITING'
+           AND t.revision=json_extract(e.payload_json,'$.revision')
+           AND t.state IN ('PLANNING','EXECUTING','REVIEWING','VERIFYING','RECONCILING')
+           AND (json_extract(e.payload_json,'$.assignment_ref') IS NULL OR n.assignment_ref IS NOT NULL)
+           AND NOT EXISTS(SELECT 1 FROM task_stopped s WHERE s.task_id=e.task_id)
+           AND NOT EXISTS(SELECT 1 FROM runtime_events x WHERE x.task_id=e.task_id AND x.id>e.id
+               AND x.type='NATIVE_RESOURCE_WAIT_ENDED'
+               AND json_extract(x.payload_json,'$.wait_id')=json_extract(e.payload_json,'$.wait_id'))
+           AND reason IN ('memory_critical','memory_headroom','heavy_command_slot','engine_start_slot')
+         ORDER BY reason LIKE 'memory_%' DESC, e.id DESC LIMIT 32",
+    )?;
+    let rows = statement.query_map([task], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn resource_notice(db: &Connection, task: &str, code: &str) -> CoreResult<(&'static str, &'static str)> {
+    let ru = crate::lifecycle::domain::task_language_tx(db, task)? == "ru";
+    Ok(match (code, ru) {
+        ("heavy_command_slot", false) => ("waiting_for_heavy_command_slot", "Waiting for another heavy command to finish"),
+        ("heavy_command_slot", true) => ("waiting_for_heavy_command_slot", "Ожидаем завершения другой ресурсоёмкой команды"),
+        ("engine_start_slot", false) => ("waiting_for_engine_start_slot", "Waiting for another engine to start"),
+        ("engine_start_slot", true) => ("waiting_for_engine_start_slot", "Ожидаем запуска другого движка"),
+        (_, false) => ("waiting_for_memory", "Waiting for memory"),
+        (_, true) => ("waiting_for_memory", "Ожидаем освобождения памяти"),
+    })
+}
+
 /// Observational only: an active native claim is waiting for its exact route.
 pub fn provider_route_wait(db: &Connection, task: &str) -> CoreResult<Option<&'static str>> {
     let wait = row(db,
@@ -520,7 +788,7 @@ fn files_wait(
            AND e.type='NATIVE_WRITE_CONFLICT_WAITING'
            AND json_extract(e.payload_json,'$.reason')='owner_file_lease_held'
            AND e.id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type IN
-               ('PLAN_ACCEPTED','USER_STEERING','USER_ANSWER_RECEIVED','ASSIGNMENT_CREATED')),0))",
+               ('PLAN_ACCEPTED','USER_STEERING','USER_ANSWER_RECEIVED','ASSIGNMENT_CREATED','NATIVE_WRITE_CONFLICT_WAIT_ENDED')),0))",
         [runtime],
         |r| r.get(0),
     )?;
@@ -543,6 +811,9 @@ fn files_wait(
     let Some(w) = row(
         db,
         "SELECT json_extract(e.payload_json,'$.paths') AS paths,
+            json_extract(e.payload_json,'$.holder_node') AS holder_node,
+            json_extract(e.payload_json,'$.holder_assignment') AS holder_assignment,
+            h.task_id AS runtime_holder,
             (SELECT d.task_id FROM workspace_tasks d JOIN workspace_executions x USING(task_id)
              WHERE x.runtime_task_id=h.task_id AND d.project_id=?2 AND d.execution_id=x.execution_id) AS workspace_holder,
             coalesce((SELECT d.description FROM workspace_tasks d JOIN workspace_executions x USING(task_id) WHERE x.runtime_task_id=h.task_id),h.goal) AS title
@@ -550,13 +821,25 @@ fn files_wait(
          WHERE e.task_id=?1 AND e.type='NATIVE_WRITE_CONFLICT_WAITING' AND h.state NOT IN ('COMPLETED','CANCELLED','FAILED')
          AND (?3 IS NULL OR (h.task_id=?3 AND json_extract(e.payload_json,'$.node')='review'))
          AND e.id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type IN
-            ('PLAN_ACCEPTED','USER_STEERING','USER_ANSWER_RECEIVED','ASSIGNMENT_CREATED')),0)
+            ('PLAN_ACCEPTED','USER_STEERING','USER_ANSWER_RECEIVED','ASSIGNMENT_CREATED','NATIVE_WRITE_CONFLICT_WAIT_ENDED')),0)
          ORDER BY e.id DESC LIMIT 1",
         (runtime, project, review_holder),
     )?
     else {
         return Ok(None);
     };
+    if let Some(node) = field(&w, "holder_node") {
+        // New events name the reservation, so an open record cannot keep
+        // naming a departed worker until the next driver poll.
+        let current = crate::scheduler::policy::write_conflict(db, runtime)?;
+        if current.as_ref().is_none_or(|current| {
+            current["holder_task"].as_str() != field(&w, "runtime_holder")
+                || current["holder_node"].as_str() != Some(node)
+                || current["holder_assignment"].as_str() != field(&w, "holder_assignment")
+        }) {
+            return Ok(None);
+        }
+    }
     let first = field(&w, "title")
         .unwrap_or("")
         .lines()
@@ -593,6 +876,7 @@ fn files_wait(
     } else {
         files.clone()
     };
+    let node = field(&w, "holder_node").filter(|s| !s.is_empty());
     let message = if ru {
         let target = if files.is_empty() {
             "файлы, нужные на этом шаге".into()
@@ -601,13 +885,15 @@ fn files_wait(
         } else {
             files
         };
-        format!("Ожидаем, пока задача «{title}» освободит {target}")
+        let detail = node.map_or_else(String::new, |node| format!(" (шаг {node})"));
+        format!("Ожидаем, пока задача «{title}» освободит {target}{detail}")
     } else {
-        format!("Waiting for the task “{title}” to release {release_target}")
+        let detail = node.map_or_else(String::new, |node| format!(" (step {node})"));
+        format!("Waiting for the task “{title}” to release {release_target}{detail}")
     };
     let context = field(&w, "workspace_holder").map(|holder| FilesWait {
         holder_task_id: holder.into(),
-        release_target,
+        release_target: node.map_or(release_target.clone(), |node| format!("{release_target} (step {node})")),
     });
     Ok(Some((message, context)))
 }
@@ -977,7 +1263,7 @@ impl ProjectionReader {
                     let ids=db.prepare("SELECT task_id FROM workspace_tasks WHERE project_id=? ORDER BY sequence LIMIT 1001")?
                         .query_map([&self.project],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
                     if ids.len()>1000 {return refuse("board_too_large");}
-                    let items=ids.iter().map(|id|task(db,&self.project,self.store.key().checkout_root().to_str().unwrap_or(""),id)?
+                    let items=ids.iter().map(|id|listed_task(db,&self.project,self.store.key().checkout_root().to_str().unwrap_or(""),id)?
                         .ok_or(CoreError::Refused("snapshot_expired"))).collect::<CoreResult<Vec<_>>>()?;
                     QueryReply::Board(ReadPage {items,next_cursor:None,high_watermark:high,tail_cursor:None,prev_cursor:None,decision_revision:None})
                 },
@@ -990,7 +1276,7 @@ impl ProjectionReader {
                         .collect::<Result<Vec<_>,_>>()?;
                     let mut items=Vec::new(); let mut consumed=after; let mut bytes=0;
                     for (seq,id) in rows.iter().take(page.limit as usize) {
-                        let t=task(db,&self.project,self.store.key().checkout_root().to_str().unwrap_or(""),id)?.ok_or(CoreError::Refused("snapshot_expired"))?;
+                        let t=listed_task(db,&self.project,self.store.key().checkout_root().to_str().unwrap_or(""),id)?.ok_or(CoreError::Refused("snapshot_expired"))?;
                         let size=serde_json::to_vec(&t)?.len()+1;
                         if !items.is_empty() && bytes+size>58_000 {break;}
                         bytes+=size;
@@ -1000,10 +1286,18 @@ impl ProjectionReader {
                     QueryReply::Tasks(ReadPage {items,next_cursor,high_watermark:high,tail_cursor:None,prev_cursor:None,decision_revision:None})
                 },
                 CoreQuery::TaskGet(t)=>{
-                    let value=task(db,&self.project,self.store.key().checkout_root().to_str().unwrap_or(""),&t.id)?.ok_or(CoreError::Refused("not_found"))?;
+                    let value=task_detail(db,&self.project,self.store.key().checkout_root().to_str().unwrap_or(""),&t.id)?.ok_or(CoreError::Refused("not_found"))?;
                     QueryReply::Task(value)
                 },
-                CoreQuery::TaskState(t)=>QueryReply::State(task(db,&self.project,self.store.key().checkout_root().to_str().unwrap_or(""),&t.id)?.ok_or(CoreError::Refused("not_found"))?),
+                CoreQuery::TaskDescription(t) => {
+                    let (description, version) = db.query_row(
+                        "SELECT description, version FROM workspace_tasks WHERE project_id=? AND task_id=?",
+                        (&self.project, &t.id),
+                        |row| Ok((row.get(0)?, row.get::<_, i64>(1)?)),
+                    ).optional()?.ok_or(CoreError::Refused("not_found"))?;
+                    QueryReply::TaskDescription(TaskDescription { task_id: t.id, version: ver(version)?, description })
+                },
+                CoreQuery::TaskState(t)=>QueryReply::State(task_detail(db,&self.project,self.store.key().checkout_root().to_str().unwrap_or(""),&t.id)?.ok_or(CoreError::Refused("not_found"))?),
                 op @ (CoreQuery::History(_) | CoreQuery::HistoryEarlier(_)) => {
                     let (mut page, target) = match op {
                         CoreQuery::History(p) => (history::page(db, &self.project, &p)?, p.target),
@@ -1066,7 +1360,7 @@ impl ProjectionReader {
                 #[cfg(feature = "test-observations")]
                 let started = timings.as_ref().map(|_| std::time::Instant::now());
                 let base_version=model.versions.get(&id).copied().unwrap_or(ver(0)?);
-                let current=task(db,&self.project,self.store.key().checkout_root().to_str().unwrap_or(""),&id)?;
+                let current=listed_task(db,&self.project,self.store.key().checkout_root().to_str().unwrap_or(""),&id)?;
                 let (new_version,operation)=match current {
                     Some(t) if t.version>base_version=>(t.version,DeltaOperation::Upsert(PublicEntity::TaskProjection(t))),
                     Some(_)=>continue,
@@ -1296,6 +1590,42 @@ mod files_wait_tests {
                     assert_eq!(super::provider_route_wait(db, "t")?, Some(expected));
                 }
             }
+            Ok(())
+        }).unwrap();
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recovering_file_wait_projection_clears_and_can_open_again() {
+        let root = std::env::temp_dir().join(format!("recovering-files-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let store = Store::open(crate::ProjectKey::new(&root, crate::StoreChannel::Dev).unwrap(), crate::OpenMode::Initialize).unwrap();
+        let machine = lifecycle::TaskMachine::new(&store);
+        machine.create("t", "Work", "owner").unwrap();
+        machine.create("h", "Holding", "owner").unwrap();
+        let base = root.to_str().unwrap();
+        store.write(|db| {
+            db.execute("INSERT INTO workspace_projects VALUES ('p',?,'owner','now',1)", [base])?;
+            db.execute("INSERT INTO acp_host_sessions VALUES ('s',?,'t','{}','{}','[]','now',NULL)", [base])?;
+            db.execute("INSERT INTO workspace_tasks(task_id,project_id,description,execution_id,created_at) VALUES ('card','p','Work','e','now')", [])?;
+            db.execute("INSERT INTO workspace_executions VALUES ('e','card','t','s',1,1,'now')", [])?;
+            db.execute("UPDATE runtime_tasks SET state='RECOVERING',blocker='automatic_continuation_pending',revision=1 WHERE task_id='t'", [])?;
+            lifecycle::event_tx(db, "t", "NATIVE_TASK_ADOPTED", json!({"execution_host":"rust"}))?;
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='h'", [])?;
+            db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'n','worker-backend-dev','Work','[]','[]','execution','pending',NULL,NULL)", [])?;
+            let waiting = |db: &rusqlite::Connection| lifecycle::event_tx(db, "t", "NATIVE_WRITE_CONFLICT_WAITING", json!({"node":"n","holder_task":"h","paths":["a.rs"]}));
+            waiting(db)?;
+            let read = |db: &rusqlite::Connection| super::task(db, "p", base, "card").map(|v| v.unwrap());
+            assert!(read(db)?.warnings.iter().any(|w| w == "waiting_for_files"));
+            assert!(super::read_orchestration_waits(db, "t", 1)?.iter().any(|w| w.reason == "file_scope"));
+            lifecycle::event_tx(db, "t", "NATIVE_WRITE_CONFLICT_WAIT_ENDED", json!({}))?;
+            assert!(!read(db)?.warnings.iter().any(|w| w == "waiting_for_files"));
+            assert!(!super::read_orchestration_waits(db, "t", 1)?.iter().any(|w| w.reason == "file_scope"));
+            waiting(db)?;
+            assert!(read(db)?.warnings.iter().any(|w| w == "waiting_for_files"));
+            db.execute("UPDATE runtime_tasks SET blocker='turn_interrupted' WHERE task_id='t'", [])?;
+            assert!(!read(db)?.warnings.iter().any(|w| w == "waiting_for_files"));
             Ok(())
         }).unwrap();
         drop(store);
@@ -1549,5 +1879,226 @@ mod fallback_route_tests {
         assert_eq!((label.model.as_str(), label.effort.as_str()), ("Opus", "High"));
         add("NATIVE_TASK_SETTINGS", json!({"settings":{"model":"xr_new","effort":"low"}}));
         assert_eq!(fallback_route(&db, "t").unwrap(), None);
+    }
+}
+
+#[cfg(test)]
+mod orchestration_wait_tests {
+    use super::*;
+
+    #[test]
+    fn assignment_waits_keep_node_scope_and_external_recheck_after_restart() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT,type TEXT,payload_json TEXT);
+             CREATE TABLE runtime_nodes(task_id TEXT,revision INTEGER,node_id TEXT,assignment_ref TEXT,status TEXT,dependencies_json TEXT DEFAULT '[]');
+             CREATE TABLE runtime_tasks(task_id TEXT,revision INTEGER,state TEXT);
+             CREATE TABLE task_owners(task_id TEXT,epoch INTEGER);
+             CREATE TABLE task_stopped(task_id TEXT);
+             CREATE TABLE pending_questions(id TEXT,task_id TEXT,assignment_ref TEXT,dedup_key TEXT,status TEXT);
+             CREATE TABLE runtime_requests(task_id TEXT,request_key TEXT,operation TEXT,result_json TEXT);
+             INSERT INTO runtime_tasks VALUES ('t',2,'EXECUTING');
+             INSERT INTO runtime_nodes VALUES ('t',2,'a','asg-a','running','[]');
+             INSERT INTO runtime_nodes VALUES ('t',2,'b','asg-b','running','[]');
+             INSERT INTO runtime_events(task_id,type,payload_json) VALUES
+               ('t','PLAN_ACCEPTED','{\"revision\":2}'),
+               ('t','NATIVE_WORKER_CAPACITY_WAITING','{\"node\":\"a\",\"assignment_ref\":\"asg-a\"}'),
+               ('t','EXTERNAL_WAIT_STARTED','{\"id\":\"ew-1\",\"node\":\"b\",\"revision\":2,\"next_check_at\":4102444800}');",
+        ).unwrap();
+        let waits = read_orchestration_waits(&db, "t", 2).unwrap();
+        assert_eq!(waits.len(), 2);
+        assert_eq!(waits[0].node.as_deref(), Some("a"));
+        assert_eq!(waits[0].resume_when, "engine_slot_released");
+        assert_eq!(waits[1].node.as_deref(), Some("b"));
+        assert_eq!(waits[1].resume_when, "external_recheck");
+        assert!(waits[1].recheck_at.as_deref().is_some_and(|at| at.starts_with("2100-01-01")));
+    }
+
+    #[test]
+    fn host_memory_admission_waits_match_the_current_owner_and_assignment() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT,type TEXT,payload_json TEXT);
+             CREATE TABLE runtime_nodes(task_id TEXT,revision INTEGER,node_id TEXT,assignment_ref TEXT,status TEXT);
+             CREATE TABLE runtime_tasks(task_id TEXT,revision INTEGER,state TEXT);
+             CREATE TABLE task_owners(task_id TEXT,epoch INTEGER);
+             CREATE TABLE task_stopped(task_id TEXT);
+             INSERT INTO runtime_tasks VALUES ('t',2,'EXECUTING');
+             INSERT INTO task_owners VALUES ('t',7);
+             INSERT INTO runtime_nodes VALUES ('t',2,'compile','a','running');
+             INSERT INTO runtime_events(task_id,type,payload_json) VALUES
+              ('t','NATIVE_RESOURCE_WAITING','{\"wait_id\":\"w\",\"revision\":2,\"owner_epoch\":7,\"assignment_ref\":\"a\",\"reason\":\"memory_critical\"}'),
+              ('t','NATIVE_RESOURCE_WAITING','{\"wait_id\":\"other\",\"revision\":2,\"owner_epoch\":6,\"assignment_ref\":null,\"reason\":\"memory_headroom\"}');",
+        ).unwrap();
+        assert_eq!(resource_waits(&db, "t").unwrap(), [(Some("compile".into()), Some("a".into()), "memory_critical".into())]);
+        db.execute("INSERT INTO task_stopped VALUES ('t')", []).unwrap();
+        assert!(resource_waits(&db, "t").unwrap().is_empty());
+        db.execute("DELETE FROM task_stopped", []).unwrap();
+        db.execute("UPDATE runtime_nodes SET assignment_ref='replacement'", []).unwrap();
+        assert!(resource_waits(&db, "t").unwrap().is_empty());
+        db.execute("UPDATE runtime_nodes SET assignment_ref='a'", []).unwrap();
+        db.execute("INSERT INTO runtime_events(task_id,type,payload_json) VALUES ('t','NATIVE_RESOURCE_WAIT_ENDED','{\"wait_id\":\"w\"}')", []).unwrap();
+        assert!(resource_waits(&db, "t").unwrap().is_empty());
+    }
+
+    /// The board and the task pages now carry the waits of every listed task. A task still planning (plan
+    /// revision 0) with an open owner question must list none: its revision would be 0, which the wire schema
+    /// refuses, and one refused task fails the read of the whole board.
+    #[test]
+    fn a_task_before_its_first_plan_revision_lists_no_waits() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT,type TEXT,payload_json TEXT);
+             CREATE TABLE runtime_nodes(task_id TEXT,revision INTEGER,node_id TEXT,assignment_ref TEXT,status TEXT,dependencies_json TEXT DEFAULT '[]');
+             CREATE TABLE runtime_tasks(task_id TEXT,revision INTEGER,state TEXT);
+             CREATE TABLE task_owners(task_id TEXT,epoch INTEGER);
+             CREATE TABLE task_stopped(task_id TEXT);
+             CREATE TABLE pending_questions(id TEXT,task_id TEXT,assignment_ref TEXT,dedup_key TEXT,status TEXT);
+             CREATE TABLE runtime_requests(task_id TEXT,request_key TEXT,operation TEXT,result_json TEXT);
+             INSERT INTO runtime_tasks VALUES ('t',0,'PLANNING');
+             INSERT INTO pending_questions VALUES ('q','t',NULL,'k','open');",
+        ).unwrap();
+        assert!(read_orchestration_waits(&db, "t", 0).unwrap().is_empty());
+        // The same question after the first plan revision is an ordinary owner wait.
+        db.execute("UPDATE runtime_tasks SET revision=1 WHERE task_id='t'", []).unwrap();
+        let waits = read_orchestration_waits(&db, "t", 1).unwrap();
+        assert_eq!(waits.len(), 1);
+        assert_eq!((waits[0].reason.as_str(), waits[0].next_actor.as_str()), ("owner_question", "owner"));
+    }
+
+    #[test]
+    fn unscheduled_waits_have_no_recheck_time_and_disappear_when_resolved() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT,type TEXT,payload_json TEXT);
+             CREATE TABLE runtime_nodes(task_id TEXT,revision INTEGER,node_id TEXT,assignment_ref TEXT,status TEXT,dependencies_json TEXT DEFAULT '[]');
+             CREATE TABLE runtime_tasks(task_id TEXT,revision INTEGER,state TEXT);
+             CREATE TABLE task_owners(task_id TEXT,epoch INTEGER);
+             CREATE TABLE task_stopped(task_id TEXT);
+             CREATE TABLE pending_questions(id TEXT,task_id TEXT,assignment_ref TEXT,dedup_key TEXT,status TEXT);
+             CREATE TABLE runtime_requests(task_id TEXT,request_key TEXT,operation TEXT,result_json TEXT);
+             INSERT INTO runtime_tasks VALUES ('t',2,'EXECUTING');
+             INSERT INTO runtime_nodes VALUES ('t',2,'a','asg-a','running','[]');
+             INSERT INTO runtime_events(task_id,type,payload_json) VALUES
+               ('t','NATIVE_WORKER_CAPACITY_WAITING','{\"node\":\"a\",\"assignment_ref\":\"asg-a\"}');",
+        ).unwrap();
+        // A fresh read of the same rows is what a restarted service performs.
+        for _ in 0..2 {
+            let waits = read_orchestration_waits(&db, "t", 2).unwrap();
+            assert_eq!(waits.len(), 1);
+            assert_eq!(waits[0].reason, "engine_capacity");
+            assert_eq!(waits[0].resume_when, "engine_slot_released");
+            assert!(waits[0].recheck_at.is_none(), "no next-check time unless one is scheduled");
+        }
+        db.execute("INSERT INTO runtime_events(task_id,type,payload_json) VALUES ('t','NATIVE_WORKER_CAPACITY_WAIT_ENDED','{\"assignment_ref\":\"asg-a\"}')", []).unwrap();
+        assert!(read_orchestration_waits(&db, "t", 2).unwrap().is_empty());
+    }
+
+    /// Waits are rebuilt from durable rows only. Close the store file and open it
+    /// again (a real service restart, not a second read of one connection): the
+    /// same branches are listed, and each one disappears only when its own
+    /// durable end event is written.
+    #[test]
+    fn waits_are_rebuilt_from_a_reopened_store_file() {
+        use crate::{lifecycle, OpenMode, ProjectKey, Store, StoreChannel};
+        let root = std::env::temp_dir().join(format!("wait-restart-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let key = ProjectKey::new(&root, StoreChannel::Dev).unwrap();
+        let summary = |store: &Store| -> Vec<(String, String, String, bool)> {
+            store.read(|db| {
+                Ok(read_orchestration_waits(db, "t", 1)?.into_iter()
+                    .map(|w| (w.node.clone().unwrap_or_default(), w.reason.clone(), w.resume_when.clone(), w.recheck_at.is_some()))
+                    .collect())
+            }).unwrap()
+        };
+        // The exact wire rows the Workspace UI receives. The UI test
+        // (`orchestration-owner-view.test.tsx`) renders these same fixture rows as its
+        // post-restart snapshot, so both sides are bound to one artifact.
+        let fixture: serde_json::Value = serde_json::from_str(include_str!("../tests/fixtures/orchestration-waits-after-restart.json")).unwrap();
+        let wire = |store: &Store| -> serde_json::Value {
+            store.read(|db| Ok(serde_json::to_value(read_orchestration_waits(db, "t", 1)?).unwrap())).unwrap()
+        };
+        let store = Store::open(key.clone(), OpenMode::Initialize).unwrap();
+        lifecycle::TaskMachine::new(&store).create("t", "g", "o").unwrap();
+        store.write(|db| {
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'", [])?;
+            // A failed (handoff), B waits for A, C runs independently, D waits for an engine slot.
+            db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'a','worker-explorer','A','[]','[\"a.txt\"]','execution','failed','asg-a',NULL)", [])?;
+            db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'b','worker-general','B','[\"a\"]','[\"b.txt\"]','execution','pending',NULL,NULL)", [])?;
+            db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'c','worker-general','C','[]','[\"c.txt\"]','execution','running','asg-c',NULL)", [])?;
+            db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'d','worker-general','D','[]','[\"d.txt\"]','execution','running','asg-d',NULL)", [])?;
+            lifecycle::event_tx(db, "t", "HANDOFF_COORDINATOR_REQUIRED", json!({"revision":1,"node":"a","assignment_ref":"asg-a"}))?;
+            lifecycle::event_tx(db, "t", "NATIVE_WORKER_CAPACITY_WAITING", json!({"node":"d","assignment_ref":"asg-d"}))?;
+            Ok(())
+        }).unwrap();
+        let live = summary(&store);
+        assert!(live.iter().any(|w| w.0 == "a" && w.1 == "handoff" && w.2 == "coordinator_handoff"), "{live:?}");
+        assert!(live.iter().any(|w| w.0 == "b" && w.1 == "dependency:a"), "{live:?}");
+        assert!(live.iter().any(|w| w.0 == "d" && w.1 == "engine_capacity" && !w.3), "{live:?}");
+        assert!(!live.iter().any(|w| w.0 == "c"), "the independent running node is never a wait: {live:?}");
+        drop(store);
+        let reopened = Store::open(key.clone(), OpenMode::Initialize).unwrap();
+        assert_eq!(summary(&reopened), live, "a restart must not change or lose any wait");
+        assert_eq!(wire(&reopened), fixture["reopened"], "wire rows after the restart: {}", wire(&reopened));
+        // Each end event is durable: reopen again and the wait stays gone.
+        reopened.write(|db| {
+            lifecycle::event_tx(db, "t", "NATIVE_WORKER_CAPACITY_WAIT_ENDED", json!({"assignment_ref":"asg-d"}))?;
+            lifecycle::event_tx(db, "t", "HANDOFF_COORDINATOR_FALLBACK", json!({"revision":1,"node":"a","assignment_ref":"asg-a"}))?;
+            Ok(())
+        }).unwrap();
+        drop(reopened);
+        let again = Store::open(key.clone(), OpenMode::Initialize).unwrap();
+        let after = summary(&again);
+        assert!(!after.iter().any(|w| w.1 == "handoff" || w.1 == "engine_capacity"), "{after:?}");
+        assert!(after.iter().any(|w| w.0 == "b" && w.1 == "dependency:a"), "{after:?}");
+        assert_eq!(wire(&again), fixture["afterEnds"], "wire rows after the end events: {}", wire(&again));
+        again.write(|db| { db.execute("UPDATE runtime_tasks SET state='COMPLETED' WHERE task_id='t'", [])?; Ok(()) }).unwrap();
+        drop(again);
+        let last = Store::open(key, OpenMode::Initialize).unwrap();
+        assert!(summary(&last).is_empty());
+        drop(last);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dependency_and_handoff_waits_name_blocked_branches_but_omit_ready_sibling() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT,type TEXT,payload_json TEXT);
+             CREATE TABLE runtime_nodes(task_id TEXT,revision INTEGER,node_id TEXT,assignment_ref TEXT,status TEXT,dependencies_json TEXT);
+             CREATE TABLE runtime_tasks(task_id TEXT,revision INTEGER,state TEXT);
+             CREATE TABLE task_owners(task_id TEXT,epoch INTEGER);
+             CREATE TABLE task_stopped(task_id TEXT);
+             CREATE TABLE pending_questions(id TEXT,task_id TEXT,assignment_ref TEXT,dedup_key TEXT,status TEXT);
+             CREATE TABLE runtime_requests(task_id TEXT,request_key TEXT,operation TEXT,result_json TEXT);
+             INSERT INTO runtime_tasks VALUES ('t',3,'EXECUTING');
+             INSERT INTO runtime_nodes VALUES ('t',3,'a','asg-a','failed','[]');
+             INSERT INTO runtime_nodes VALUES ('t',3,'b',NULL,'pending','[\"a\"]');
+             INSERT INTO runtime_nodes VALUES ('t',3,'c','asg-c','running','[]');
+             INSERT INTO runtime_events(task_id,type,payload_json) VALUES
+               ('t','HANDOFF_COORDINATOR_REQUIRED','{\"revision\":3,\"node\":\"a\",\"assignment_ref\":\"asg-a\"}');",
+        ).unwrap();
+        let waits = read_orchestration_waits(&db, "t", 3).unwrap();
+        assert!(waits.iter().any(|w| w.node.as_deref() == Some("a") && w.reason == "handoff"));
+        assert!(waits.iter().any(|w| w.node.as_deref() == Some("b") && w.reason == "dependency:a"));
+        assert!(!waits.iter().any(|w| w.node.as_deref() == Some("c")));
+
+        db.execute("INSERT INTO runtime_events(task_id,type,payload_json) VALUES ('t','ASSIGNMENT_RETRIED','{\"revision\":3,\"node\":\"a\"}')", []).unwrap();
+        let waits = read_orchestration_waits(&db, "t", 3).unwrap();
+        assert!(!waits.iter().any(|w| w.reason == "handoff"));
+        assert!(waits.iter().any(|w| w.reason == "dependency:a"));
+
+        // A bounded coordinator fallback also settles only the handoff branch;
+        // unrelated graph waits remain truthful until their predecessor settles.
+        db.execute("UPDATE runtime_nodes SET status='failed', assignment_ref='asg-a' WHERE node_id='a'", []).unwrap();
+        db.execute("INSERT INTO runtime_events(task_id,type,payload_json) VALUES ('t','HANDOFF_COORDINATOR_REQUIRED','{\"revision\":3,\"node\":\"a\",\"assignment_ref\":\"asg-a\"}'), ('t','HANDOFF_COORDINATOR_FALLBACK','{\"revision\":3,\"node\":\"a\",\"assignment_ref\":\"asg-a\"}')", []).unwrap();
+        let waits = read_orchestration_waits(&db, "t", 3).unwrap();
+        assert!(!waits.iter().any(|w| w.reason == "handoff"));
+        assert!(waits.iter().any(|w| w.reason == "dependency:a"));
+
+        // Settlement clears every branch, including a dependency that never
+        // became runnable.  This protects restart/replay from stale waits.
+        db.execute("UPDATE runtime_tasks SET state='COMPLETED' WHERE task_id='t'", []).unwrap();
+        assert!(read_orchestration_waits(&db, "t", 3).unwrap().is_empty());
     }
 }

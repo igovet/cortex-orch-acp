@@ -101,6 +101,17 @@ it.each(cases)("$name stays open pending/refused, then closes and returns focus 
   if (c.name === "profile") expect(h.ws.settings.draftsOn(h.state.machines[0].id)).toBe(0);
 });
 
+it("shows the push reason and next action in the open dialog", async () => {
+  const h = mount();
+  h.open({ kind: "push", checkoutId: "p:main" });
+  button("Push").click();
+  h.script.receipt(false, undefined, "git_hook_rejected", "A server hook rejected the push. Inspect the checkout in Git.\nReason: remote: policy denied");
+  await settle();
+  const alert = active()?.querySelector('[role="alert"]');
+  expect(alert?.textContent).toContain("Inspect the checkout in Git");
+  expect(alert?.textContent).toContain("remote: policy denied");
+});
+
 it.each([true, false])("shows the default cleanup choice only when safe (safe: %s)", available => {
   const h = mount(true, "", [], undefined, false, { available, default: true, ...(available ? {} : { reason: "worktree_dirty" }) });
   h.open({ kind: "merge", taskId: "t", how: "squash" });

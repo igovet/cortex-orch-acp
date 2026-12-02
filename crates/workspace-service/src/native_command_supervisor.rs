@@ -377,7 +377,10 @@ pub fn run() -> io::Result<()> {
             let out = out.join();
             let err = err.join();
             if !matches!(out, Ok(Ok(()))) || !matches!(err, Ok(Ok(()))) {
-                failure = Some("output_incomplete");
+                failure.get_or_insert("output_incomplete");
+            }
+            if signal.is_some() && failure.is_none() {
+                failure = Some("process_signalled");
             }
         }
     }

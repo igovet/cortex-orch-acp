@@ -144,6 +144,27 @@ describe("editing a checkout file", () => {
     expect(d.state.files["a.txt"]).toBe("one\ntwo\nx");
   });
 
+  it("uses physical shortcut codes for editor history, selection, find and save on Cyrillic layouts", async () => {
+    const d = disk();
+    await open(d);
+    await click("Edit");
+    type("x");
+    const fire = (key: string, code: string, shiftKey = false) => $(".cm-content")!.dispatchEvent(
+      new KeyboardEvent("keydown", { key, code, ctrlKey: true, shiftKey, bubbles: true, cancelable: true }));
+    fire("я", "KeyZ");
+    expect(doc()).toBe("one\ntwo\n");
+    fire("Я", "KeyZ", true);
+    expect(doc()).toBe("one\ntwo\nx");
+    fire("ф", "KeyA");
+    expect(view().state.selection.main.from).toBe(0);
+    expect(view().state.selection.main.to).toBe(doc().length);
+    fire("а", "KeyF");
+    expect($(".cm-search input[name=search]")).not.toBeNull();
+    fire("ы", "KeyS");
+    await settled();
+    expect(d.state.files["a.txt"]).toBe("one\ntwo\nx");
+  });
+
   it("offers a find panel, and keeps the file's own line endings", async () => {
     const d = disk({ "a.txt": "one\r\ntwo\r\n" });
     await open(d);

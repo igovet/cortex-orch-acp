@@ -386,6 +386,18 @@ pub(super) fn owner_sprint_route(sprint: &Value) -> Option<Value> {
         })
 }
 
+pub(super) fn apply_automatic_member_settings(options: &mut Value, sprint: &Value, route: Option<&Value>) {
+    let mode = sprint["settings"]["mode"].as_str().unwrap_or("guarded");
+    let language = sprint["settings"]["language"].as_str().unwrap_or("auto");
+    if let Some(route) = route {
+        options["settings"] = json!({
+            "mode":mode, "language":language, "model":route["routeId"], "effort":route["effort"],
+        });
+    } else if sprint["settings"].is_object() {
+        options["sprintMemberDefaults"] = json!({"mode":mode,"language":language});
+    }
+}
+
 struct Item<'a> {
     key: &'a str,
     description: &'a str,
@@ -684,14 +696,8 @@ pub fn materialize_routed(
             }
             if let Some(route) = &route {
                 options["settings"] = route.clone();
-            } else if let Some(assigned) = assigned {
-                let mut merged = json!({"mode":"guarded","language":"auto"});
-                for (k, v) in sprint["settings"].as_object().into_iter().flatten() {
-                    merged[k] = v.clone();
-                }
-                merged["model"] = assigned["routeId"].clone();
-                merged["effort"] = assigned["effort"].clone();
-                options["settings"] = merged;
+            } else {
+                apply_automatic_member_settings(&mut options, &sprint, assigned.as_ref());
             }
             options
         })

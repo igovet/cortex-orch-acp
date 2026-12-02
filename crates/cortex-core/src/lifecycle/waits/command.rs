@@ -11,8 +11,15 @@ fn receipt(
     reference: &str,
 ) -> CoreResult<Option<(String, Value)>> {
     let raw: Option<(String, String)> = db.query_row(
-        "SELECT operation,result_json FROM runtime_requests WHERE task_id=? AND actor=?
-         AND operation IN ('command_run','outside_command') AND json_extract(result_json,'$.tool_call_ref')=?",
+        "SELECT operation, CASE WHEN json_extract(result_json,'$.tool_call_ref')=?3
+          THEN result_json ELSE json_extract(result_json,'$.reply.structuredContent') END
+         FROM runtime_requests WHERE task_id=?1 AND actor=?2
+         AND operation IN ('command_run','outside_command')
+         AND (json_extract(result_json,'$.tool_call_ref')=?3 OR
+              (operation='outside_command' AND json_extract(result_json,'$.complete')=1
+               AND json_extract(result_json,'$.reply.isError')=0
+               AND json_extract(result_json,'$.reply.structuredContent.settled')=1
+               AND json_extract(result_json,'$.reply.structuredContent.tool_call_ref')=?3))",
         (task,channel,reference), |r| Ok((r.get(0)?,r.get(1)?)),
     ).optional()?;
     raw.map(|(op, raw)| Ok((op, serde_json::from_str(&raw)?)))
@@ -275,7 +282,7 @@ mod tests {
             "outside_command",
             json!({"tool_call_ref":"owned","wait_supported":true,"complete":false}),
         );
-        let request = |reference, key| {
+        let request = |reference: &str, key: &str| {
             request_command_tx(&db, &identity, "channel", "session", reference, key)
         };
         assert_eq!(
@@ -286,6 +293,47 @@ mod tests {
             request("legacy", "unsupported").unwrap_err().code(),
             "command_wait_unsupported"
         );
+        save(
+            "interrupted",
+            "channel",
+            "command_run",
+            json!({"tool_call_ref":"interrupted","settled":true,"complete":false,
+                "signal":15,"failure":"command_interrupted","output_complete":false}),
+        );
+        let interrupted = request("interrupted", "read-interrupted").unwrap();
+        assert_eq!(interrupted["state"], "incomplete");
+        assert_eq!(interrupted["settled"], true);
+        assert!(interrupted["exit_code"].is_null());
+        assert_eq!(interrupted["failure"], "command_interrupted");
+        assert!(current_tx(&db, "t", "a").unwrap().is_none());
+
+        // Legacy unsupervised host commands wrap the terminal receipt in a
+        // reply. Only a settled successful observation on this channel counts.
+        for (reference, channel, operation, is_error, settled) in [
+            ("wrapped", "channel", "outside_command", false, true),
+            ("foreign-wrapped", "other", "outside_command", false, true),
+            ("failed-wrapper", "channel", "outside_command", true, true),
+            ("open-wrapper", "channel", "outside_command", false, false),
+            ("different-tool", "channel", "command_run", false, true),
+        ] {
+            save(
+                reference, channel, operation,
+                json!({"complete":true,"reply":{"isError":is_error,"structuredContent":{
+                    "tool_call_ref":reference,"settled":settled,"complete":false,
+                    "failure":"owner_stopped",
+                }}}),
+            );
+            let result = request(reference, &format!("read-{reference}"));
+            if reference == "wrapped" {
+                let result = result.unwrap();
+                assert_eq!(result["state"], "incomplete");
+                assert_eq!(result["failure"], "owner_stopped");
+            } else {
+                assert_eq!(result.unwrap_err().code(), "unknown_command_ref");
+            }
+        }
+        assert!(current_tx(&db, "t", "a").unwrap().is_none());
+
         let waiting = request("owned", "wait").unwrap();
         assert_eq!(waiting["state"], "waiting");
         assert_eq!(request("owned", "wait").unwrap(), waiting);

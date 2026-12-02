@@ -650,14 +650,112 @@ The actual Desktop owner-selected route was `codex-acp/gpt-6-luna`; do not
 substitute another route. Package identity and the full executable scenario
 must be handed to the Desktop QA owner after final stamping.
 
+### Fast Workspace web loop
+
+From the checkout, with the pinned Rust toolchain, Node 22.20 or newer with
+`node:sqlite`, installed `packages/workspace-ui/node_modules`, Git and a local
+Chrome/Chromium:
+
+```bash
+umask 022
+# Builds the Dev service incrementally, opens the private loop, and stops on Ctrl-C:
+bash scripts/web-dev.sh run
+# Or start with synthetic history and run the bounded headless smoke:
+timeout --kill-after=5 300 bash scripts/web-dev.sh run --seed -- node scripts/web-dev-check.mjs
+```
+
+The foreground launcher creates a private HOME and XDG roots, a disposable Git
+project, and an isolated Dev service. Vite serves a development-only entry with
+hot reload on loopback. Open the private URL in the run directory's `url` file;
+its fragment is a capability: do not copy it to logs or reports. The launcher
+removes the run directory and stops its children when the driver exits or it is
+interrupted. The browser smoke saves a screenshot under
+`.workspace-build/web-dev-evidence/`. The bridge restricts operations and refuses
+engine execution; it is not the shipped native transport. Supply a nonempty
+draft title when saving a task: automatic model-generated titles are refused.
+Without `--seed` the project is empty. With it, the launcher registers the
+disposable project, stops the service, seeds its private format-12 store, and
+restarts the service: three synthetic tasks have 1,200 transcript rows each,
+and the first has a synthetic completed worker and one queued guidance record
+addressed to that worker. The record is seeded data, not a delivery receipt.
+No worker or engine runs.
+The smoke reads a history page, opens its conversation, checks a Vite module
+update on the existing page and restores the source; screenshots are
+`seeded-history.png` and `connected.png` in the evidence directory. The
+seed uses Node's experimental SQLite API; it validates the private project
+binding and format before writing, and never opens an owner store.
+
+Worker messaging and native history-follow are not forwarded by this bridge.
+For a no-paid substitute, use the mocked-machine worker-message test in
+`packages/workspace-ui/test/real-screens.test.tsx` (the “targets a worker safe
+point” case) and the isolated service test
+`native_history_follow_is_private_bounded_and_reopens_only_from_its_bound_cursor`
+in `crates/workspace-service/tests/service.rs`. The former tests recipient
+selection, not real delivery or worker queue isolation; the latter tests the
+native follow socket, not its rendering in the web bridge. The seeded completed
+worker cannot receive a new message. Its seeded guidance is available in
+product facts; the worker view may not show it, so record the rendered result
+rather than inferring queue behavior from the projection. For rendered worker-composer exploration, use
+the same loopback origin with `/__webdev-worker?view=workers`. This opens the
+existing scripted UI fixture, not the seeded project: its worker is simulated,
+it has no engine and its transport does not deliver messages. The smoke types
+into that composer and saves `mock-worker.png`; it does not prove queue
+isolation or delivery. Run these focused substitutes from the checkout:
+
+```bash
+(cd packages/workspace-ui && timeout --kill-after=5 180 node node_modules/vitest/vitest.mjs run test/real-screens.test.tsx -t "targets a worker safe point")
+(umask 022; timeout --kill-after=5 600 "$HOME/.cargo/bin/cargo" test --locked --offline -j 2 -p workspace-service --test service native_history_follow_is_private_bounded_and_reopens_only_from_its_bound_cursor)
+```
+
+The bridge also does not support native
+file-picker/save-copy operations and many desktop actions. A browser screenshot
+is not an installed WebKitGTK, native-shell or real-input qualification.
+
+For exploratory drivers, copy the CDP setup in `scripts/web-dev-check.mjs`:
+`call(method, params, sessionId)` sends a command to its private headless
+Chrome target and `evaluate(expression)` evaluates in that page. Keep the
+capability URL out of output. Examples below belong inside that driver after
+the target is attached; select and focus the intended visible control first.
+
+```js
+await call("Emulation.setDeviceMetricsOverride",
+  {width: 390, height: 844, deviceScaleFactor: 1, mobile: true}, sessionId);
+await call("Input.insertText", {text: "a".repeat(100000)}, sessionId);
+await call("Input.dispatchKeyEvent", {type:"keyDown", key:"b", code:"KeyB", text:"b"}, sessionId);
+await call("Input.dispatchKeyEvent", {type:"keyUp", key:"b", code:"KeyB"}, sessionId);
+// Synthetic paste tests the paste handler, not the operating-system clipboard:
+await evaluate(`(() => { const d = new DataTransfer(); d.setData("text/plain", "p".repeat(40000));
+  document.activeElement.dispatchEvent(new ClipboardEvent("paste", {clipboardData:d, bubbles:true, cancelable:true})); })()`);
+await call("Input.dispatchMouseEvent", {type:"mouseWheel", x:200, y:500, deltaX:0, deltaY:-600}, sessionId);
+```
+
+For tab navigation, find a visible named tab, get its current bounding rectangle
+as the smoke does for a button, and dispatch mouse press and release there;
+re-query after navigation rather than reusing coordinates. Use a phone-width
+viewport before opening the task and a desktop viewport separately. Record
+caret position, visual stability and elapsed input time, not just final value.
+
+Before a workload, use `evaluate` to install
+`window.__longTasks = []; new PerformanceObserver(l => window.__longTasks.push(...l.getEntries().map(e => e.duration))).observe({entryTypes:["longtask"]})`.
+Read `document.querySelectorAll("*").length`,
+`performance.memory?.usedJSHeapSize ?? null` and `window.__longTasks` before
+and after navigating. Heap and long-task support vary; unavailable is not zero.
+Record browser, viewport, workload, counts and timings. Programmatic paste is
+not OS clipboard evidence; use a separately qualified native real-input check
+for that boundary. Do not copy credentials or use owner projects or stores.
+
 ### Standalone Cortex Workspace desktop
 
-After every task that changes Cortex code, build one fresh Dev desktop archive,
-qualify that exact archive, install it on the owner's computer without requiring
-a typed sudo password, and leave the Dev package installed for inspection. The standing
-owner approval `owner-answer-2026-11-29-dev-deb` covers exactly one short paid
+Use the [fast web loop](#fast-workspace-web-loop) for functional checks first.
+As a final step, build and qualify one fresh Dev desktop archive when the change
+affects packaging or package composition, the Tauri/native desktop shell, installation,
+service startup or service integration, or when the owner asks. UI-only and
+service-internal changes do not alone trigger this archive gate. When triggered,
+qualify the exact archive, install it on the owner's computer without requiring
+a typed sudo password, and leave it installed for inspection. The standing
+approval `owner-answer-2026-11-29-dev-deb` covers exactly one short paid
 standalone Workspace Dev `desktop` scenario on the owner-selected light-tier
-model per code-changing task. It does not cover Paseo, additional scenarios or
+model per qualifying task. It does not cover Paseo, additional scenarios or
 any release-channel installation.
 
 Smoke and drive run the extracted **Dev channel** package as the owner: real
@@ -701,8 +799,11 @@ approval reference with the qualification result.
   archive instead of rebuilding: every build is retained (the newest two per
   channel; see [build hygiene](packaging.md#build-output-hygiene)). The launcher
   checks that the package is `cortex-workspace-dev` and that its SHA-256 matches
-  its build manifest. Ordinary smoke and drive run the Docker-backed
-  [no-paid bundled-engine check](packaging.md#offline-workspace-engines) inline.
+  its build manifest. Ordinary smoke runs the Docker-backed
+  [no-paid bundled-engine check](packaging.md#offline-workspace-engines) inline
+  and records a binding to the archive and gate output. Drive verifies and reuses
+  that binding from its complete matching smoke; for older smoke evidence without
+  the binding it reruns the gate. A mismatched binding fails closed.
   [Marketplace mode](#mcp-marketplace-qualification-matrix) verifies a separate
   packaging receipt instead. The launcher then extracts the archive with
   `dpkg-deb -x` (no maintainer scripts, no dpkg registration).

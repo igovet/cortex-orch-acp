@@ -34,13 +34,13 @@ let dispose: (() => void) | undefined;
 afterEach(() => { dispose?.(); dispose = undefined; document.body.innerHTML = ""; vi.useRealTimers(); });
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 
-function mount(port: SideChatPort, opts: { place?: Partial<SideChatPlace>; phone?: boolean; task?: string } = {}) {
+function mount(port: SideChatPort, opts: { place?: Partial<SideChatPlace>; phone?: boolean; task?: string; move?: (text: string, beforeMove: () => void) => string | undefined } = {}) {
   const [place, setPlace] = createSignal<SideChatPlace>({ ...SIDE_CHAT_PLACE, open: true, ...opts.place });
   const [task, setTask] = createSignal(opts.task ?? "task-1");
   const saved: SideChatPlace[] = [];
   const holder = document.body.appendChild(document.createElement("div"));
   dispose = render(() => <SideChatPanel taskId={task()} port={port} defaults={() => ({ model: "route-a", effort: "high" })} options={() => OPTIONS}
-    place={place} setPlace={p => { saved.push(p); setPlace(p); }} phone={opts.phone} title="Side chat" note="Doesn't affect the task" viewport={() => VIEW} />, holder);
+    place={place} setPlace={p => { saved.push(p); setPlace(p); }} phone={opts.phone} moveToTask={opts.move} title="Side chat" note="Doesn't affect the task" viewport={() => VIEW} />, holder);
   return { place, saved, setTask, holder };
 }
 const panel = () => document.querySelector<HTMLElement>("section.sidechat");
@@ -108,6 +108,30 @@ describe("side chat placement", () => {
 });
 
 describe("side chat panel", () => {
+  it.each([false, true])("keeps large text in side chat until the owner moves it (phone=%s)", async phone => {
+    const fake = fakePort();
+    const moved = vi.fn((_text: string, beforeMove: () => void) => { beforeMove(); return undefined; });
+    const { place } = mount(fake.port, { phone, move: moved });
+    await tick();
+    const box = type("");
+    const small = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(small, "clipboardData", { value: { getData: () => "😀".repeat(4_000) } });
+    box.dispatchEvent(small);
+    expect(small.defaultPrevented).toBe(false);
+    const long = "😀".repeat(4_001) + "\r\n";
+    const large = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(large, "clipboardData", { value: { getData: () => long } });
+    box.dispatchEvent(large);
+    expect(large.defaultPrevented).toBe(true);
+    expect(box.value).toBe(long.replace("\r\n", "\n"));
+    box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    expect(fake.asked).toHaveLength(0);
+    expect(panel()!.textContent).toContain("up to 4,000 characters");
+    [...panel()!.querySelectorAll("button")].find(b => b.textContent === "Move text to task message")!.click();
+    expect(moved).toHaveBeenCalledWith(long, expect.any(Function));
+    expect(place().open).toBe(false);
+    expect(fake.asked).toHaveLength(0);
+  });
   it("says it does not affect the task, collapses on Esc to a counted pill, expands and closes", async () => {
     const { port } = fakePort([entry("old", "done", { answer: "Kept." })]);
     const { place } = mount(port);

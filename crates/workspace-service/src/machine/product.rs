@@ -299,7 +299,7 @@ mod tests {
         use std::os::unix::fs::DirBuilderExt;
         let state = std::env::temp_dir().join(format!("cw-sprint-input-{}", settings::unique()));
         std::fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
-        let at_limit = "ж".repeat(32_000);
+        let at_limit = "ж".repeat(workspace_protocol::TEXT_CHARACTERS);
         let too_long = format!("{at_limit}!");
         assert_eq!(sprint(&state, "p", &json!({"action":"create","description":too_long}), None)
             .unwrap_err().code, "invalid_sprint");
@@ -324,7 +324,7 @@ mod tests {
         let edit = |plan: &Value| sprint(&state, "p", &json!({"action":"patch","sprintId":created["sprintId"],
             "patch":{"plan":plan,"history":[plan],"planning":"ready"}}), None);
         let task = json!({"key":"one","description":"Goal and acceptance","dependsOn":[]});
-        let oversized = json!({"version":1,"items":[{"key":"one","description":"x".repeat(32_001)}]});
+        let oversized = json!({"version":1,"items":[{"key":"one","description":"x".repeat(workspace_protocol::TEXT_CHARACTERS + 1)}]});
         assert_eq!(edit(&oversized).unwrap_err().code, "invalid_task");
         let bad_edge = json!({"version":1,"items":[task,{"key":"two","description":"Related work","dependsOn":["one","one"]}]});
         assert_eq!(edit(&bad_edge).unwrap_err().code, "invalid_dependencies");
@@ -497,14 +497,14 @@ pub fn conversation(state: &Path, project: &str, p: &Value, comments: bool) -> R
         let text = item["text"].as_str().unwrap_or("");
         if !item["id"].is_string()
             || text.trim().is_empty()
-            || text.chars().count() > 32000
+            || text.chars().count() > workspace_protocol::TEXT_CHARACTERS
             || !comments
                 && (!["queued", "recorded"].contains(&item["delivery"].as_str().unwrap_or(""))
                     || !item["workerId"].is_null())
         {
             return Err(refuse(
                 "invalid_message",
-                "Write a message first, up to 32000 characters.",
+                format!("Write a message first, up to {} characters.", workspace_protocol::TEXT_CHARACTERS),
             ));
         }
         files::checked_references(state, item.get("attachments").unwrap_or(&json!([])))?;
@@ -575,7 +575,7 @@ pub fn conversation(state: &Path, project: &str, p: &Value, comments: bool) -> R
             "edit" => {
                 let text = p["text"]
                     .as_str()
-                    .filter(|s| !s.trim().is_empty() && s.chars().count() <= 32000)
+                    .filter(|s| !s.trim().is_empty() && s.chars().count() <= workspace_protocol::TEXT_CHARACTERS)
                     .ok_or_else(|| refuse("unsupported_action", "This action is not available."))?;
                 if let Some(items) = p.get("attachments") {
                     files::checked_references(state, items)?;
@@ -1061,7 +1061,7 @@ fn append_planning_event(sprint: &mut Value, text: &str, at: u64) -> Result<()> 
 fn planning_recovery_text<'a>(p: &'a Value, key: &str) -> Result<&'a str> {
     p[key]
         .as_str()
-        .filter(|text| !text.trim().is_empty() && text.chars().count() <= 32_000)
+        .filter(|text| !text.trim().is_empty() && text.chars().count() <= workspace_protocol::TEXT_CHARACTERS)
         .ok_or_else(|| {
             refuse(
                 "invalid_sprint",
@@ -1437,8 +1437,8 @@ pub fn sprint(state: &Path, project: &str, p: &Value, root: Option<&Path>) -> Re
         if description.trim().is_empty() {
             return Err(refuse("invalid_sprint", "Describe the sprint first."));
         }
-        if description.chars().count() > 32_000 {
-            return Err(refuse("invalid_sprint", "Describe the sprint in at most 32,000 characters."));
+        if description.chars().count() > workspace_protocol::TEXT_CHARACTERS {
+            return Err(refuse("invalid_sprint", format!("Describe the sprint in at most {} characters, or attach a file.", workspace_protocol::TEXT_CHARACTERS)));
         }
         let id = format!("sp_{}", settings::unique());
         let mut sprint = json!({"id":id,"projectId":project,"description":description,"title":null,"runMode":mode,
@@ -1447,8 +1447,7 @@ pub fn sprint(state: &Path, project: &str, p: &Value, root: Option<&Path>) -> Re
             "attachments":p.get("attachments").cloned().unwrap_or_else(||json!([]))});
         if let Some(checkout) = p.get("checkout") {
             sprint["checkout"] = sprint_checkout(checkout)?;
-            // Separate worktrees per task run only in Manual mode.
-            if separate_worktrees(&sprint) {
+            if separate_worktrees(&sprint) && mode == "hybrid" {
                 sprint["runMode"] = json!("manual");
             }
         }
@@ -1586,18 +1585,17 @@ pub fn sprint(state: &Path, project: &str, p: &Value, root: Option<&Path>) -> Re
                 }
                 sprint["checkout"] = next;
             }
-            // Switching to separate worktrees switches the sprint to Manual.
-            if separate_worktrees(sprint) && sprint["runMode"] != "manual" {
+            if separate_worktrees(sprint) && sprint["runMode"] == "hybrid" {
                 sprint["runMode"] = json!("manual");
                 sprint.as_object_mut().unwrap().remove("automaticQueue");
             }
         }
         if let Some(mode) = patch.get("runMode") {
             sprint_run_mode(mode)?;
-            if separate_worktrees(sprint) && mode != "manual" {
+            if separate_worktrees(sprint) && mode == "hybrid" {
                 return Err(refuse(
                     "invalid_sprint",
-                    "Separate worktrees per task run in Manual mode only. Use one worktree for the whole sprint for Hybrid or Automatic.",
+                    "Hybrid uses the project folder or one worktree for the whole sprint.",
                 ));
             }
             // A mode switch re-evaluates every waiting result of the project.
@@ -1682,13 +1680,13 @@ pub fn sprint(state: &Path, project: &str, p: &Value, root: Option<&Path>) -> Re
             let text = p["text"]
                 .as_str()
                 .filter(|text| {
-                    text.chars().count() <= 32_000
+                    text.chars().count() <= workspace_protocol::TEXT_CHARACTERS
                         && (!text.trim().is_empty() || items != json!([]))
                 })
                 .ok_or_else(|| {
                     refuse(
                         "invalid_sprint",
-                        "Send a message of at most 32,000 characters or attach a file.",
+                        format!("Send a message of at most {} characters or attach a file.", workspace_protocol::TEXT_CHARACTERS),
                     )
                 })?;
             sprint["conversation"]
@@ -1708,8 +1706,8 @@ pub fn sprint(state: &Path, project: &str, p: &Value, root: Option<&Path>) -> Re
         let items = p.get("attachments").cloned().unwrap_or_else(|| json!([]));
         files::checked_references(state, &items)?;
         let text = p["text"].as_str().unwrap_or("");
-        if text.chars().count() > 32_000 {
-            return Err(refuse("invalid_sprint", "Send a planning note of at most 32,000 characters."));
+        if text.chars().count() > workspace_protocol::TEXT_CHARACTERS {
+            return Err(refuse("invalid_sprint", format!("Send a planning note of at most {} characters.", workspace_protocol::TEXT_CHARACTERS)));
         }
         let mut note = json!({
             "kind":p.get("kind").cloned().unwrap_or_else(||json!("note")),"text":text,

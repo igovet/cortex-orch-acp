@@ -53,17 +53,60 @@ client can keep provisional marks in memory and retry after reconnection;
 only a service-confirmed mark survives closing the client. Clients connected
 to an older service without the feature retain the local-only behavior.
 
+## Waiting for files and other work
+
+A task waiting for another task to release files shows an hourglass in its
+status surfaces, including the sidebar and task header. The notice identifies
+the holder when available. It clears when the wait ends; the task can then show
+its current work again. A worker waiting for an owner decision, provider
+capacity or an external service is labelled separately from a sibling still
+working. An open wait does not mean every parallel branch has stopped.
+Work details lists each recorded waiting branch, its plan revision and assignment,
+reason, next actor, resume condition and any recorded recheck time. Automatic and dependency waits do not
+occupy the conversation header; questions and other actions needing the owner
+remain in the conversation.
+
+## Waiting for memory
+
+Workspace shows **Waiting for memory** when Linux reports too little headroom
+or sustained stalls before Cortex starts an engine or runs a command. The
+task and affected worker show an hourglass; unrelated workers can still run.
+If another heavy command is using the available slot, Workspace names that
+wait instead. Neither wait needs an answer. Cortex rechecks automatically,
+and work that has already started is not stopped by the memory check.
+See [host memory and heavy commands](../features/task-lifecycle/index.md#host-memory-and-heavy-commands)
+for the defaults and machine settings.
+
 ## Conversation loading and order
 
-With Workspace wire 1.12, opening a started task shows a loading state until
-the latest history window and its complete decision set agree. A cached board
-or a header that already knows about a question is not a conversation read.
-Replies, tool groups, questions and permissions appear together in the order
-recorded by the service. Streaming updates keep the last confirmed feed visible
-while newer reads settle. Loading earlier history keeps the reader's place.
+On desktop and phone, opening a started task shows a skeleton until a bounded
+window of the newest history and its decision set are ready. The conversation
+opens at the bottom. Scroll up to load older history without losing your place.
+If the first window cuts through the only reply, Workspace reads farther back
+within the opening budget. If the reply still doesn't fit, it points to earlier
+history rather than showing the reply with its beginning missing.
+
+A cached board or a header that already knows about a question is not a
+conversation read. With Workspace wire 1.12 or later, replies, tool groups,
+questions and permissions follow the order recorded by the service. Streaming
+updates keep the last confirmed feed visible while newer reads settle.
 If a read cannot be confirmed, the feed offers a retry instead of displaying
 an unmatched decision card. See the [native ordering contract](../project/native-incoming-acp.md#workspace-conversation-order)
 for ordering limits on older records and peers.
+
+Expanded command details in Conversation and worker activity stay open as the
+feed updates. Opening a command, pressing **Refresh output**, or the command
+settling reads its output. Repeated updates that still show the same command
+running do not trigger another read. While a refresh is pending, the panel
+keeps the previous output or waiting message visible rather than collapsing;
+a failed read is shown and can be retried while the command is still running.
+This does not add live streaming of command output.
+
+The conversation keeps the
+last confirmed model and effort when a refresh is incomplete; a newly confirmed
+selection still replaces them. Board cards and task details use the same accepted
+result number instead of displaying an internal event ID. The animated Working
+icon draws a single SVG arc; reduced-motion settings can suppress the animation.
 
 Sent attachment chips tolerate the whitespace normalization used by runtime history.
 
@@ -826,7 +869,7 @@ turn's prompt (see [steering](../features/steering-and-questions/index.md)). A q
 message stays in the machine's queue, editable, movable and removable, until the
 service takes it at such a boundary (window open or closed); it then reads "Taken from
 the queue for delivery" and refuses changes (`message_taken`). Send now on a queued row
-records it at once. The task's Work details list the owner's write denials in force (path,
+records it at once. Direct worker guidance appears in that worker’s activity, not in the coordinator’s editable queue; its delivery status belongs to that worker attempt. The task's Work details list the owner's write denials in force (path,
 when set) with Remove, which lifts that one denial (`executions.control`
 `allow_write`). An admitted control whose finish receipt never committed is
 closed as an explicit `outcome: unknown` receipt carrying the task revision; the
@@ -1077,7 +1120,7 @@ the service must confirm the exact execution and owner. A conflicting binding,
 an unconfirmed worker termination or an unresolved external effect still blocks
 the operation. A draft closed before its first run can start through this action.
 
-Choose **Return for rework** and submit a nonblank owner message (up to 32,000
+Choose **Return for rework** and submit a nonblank owner message (up to 500,000
 characters) with optional attachments. The service checks the current task
 version and, for existing executions, the owner epoch. For a bound execution,
 Core records `TASK_REOPENED` with origin `owner_rework`, retains the owner
@@ -1220,11 +1263,12 @@ A sprint saved with the former `automatic` value (the queue and acceptance behav
 
 **Hybrid** runs the queue. When a task's result passes its checks, it is accepted by the automatic acceptance rules described below and waits in Ready to merge. The queue starts the next dependency-ready task, and you confirm each merge or pull request yourself. Hybrid holds its queue under the same next-actor rule as Automatic (see **Who acts next** below): a result that cannot be accepted, or a run that failed with every effect known, goes back to its agent first; cancelled and archived members no longer stop independent work; every hold names its task, and the hold clears by itself when its cause is gone. Only your own **Pause** stays until you continue the queue; a result that could not be accepted never replaces its reason or lifts it. A refused start also waits for **Try again** instead of being retried by itself. A Hybrid hold that needs you asks for acceptance with the recorded checks (**Accept with recorded checks…**), never for a merge.
 
-**Automatic** runs the same queue and finishes each accepted result on its own:
+**Automatic** starts ready tasks and accepts their verified results:
 
-- It runs in the project folder checkout, on its current branch, or in the one worktree a sprint shares (`checkout.shared`). A sprint saved with per-task worktrees does not start. Its queue pauses with the recorded reason "Automatic cannot start in a separate worktree. It runs only in the project folder." No fallback checkout, sprint branch or final sprint merge is created.
+- Project-folder and shared-worktree sprints run one member at a time. With **Separate worktree per task**, ready independent members can run together. Each Start rechecks the queue revision, dependencies, current activity and resource budget before provisioning its worktree. A dependent waits until its prerequisite is Done. Accepted results in separate worktrees wait at Ready to merge for your integration decision. The queue first advances other ready independent members, then presents the next integration it needs you to confirm.
 - A result is accepted automatically only under the rules of a manual Accept: the runtime verification has passed, no check is open or unpassed, no owner resolution is recorded, and the ordinary acceptance validator passes. An ordinary failed or missing check can return the task to its coordinator for repair. A fresh result goes through review, verification and acceptance again.
-- The accepted result is committed on the same branch as a local commit of the task's recorded files, and then reads Done. The commit does not push, fetch, create a pull request or merge. A result whose recorded changes have already landed on the target reads Done without a second commit. In a folder without Git there is no commit to make: a verified, automatically accepted result reaches Done by itself, closed as is with its acceptance and checks kept (never Not verified), no repository is created, and the queue continues. Unrelated staged files stay in the index. Dependencies release only at Done, not at Ready to merge.
+- In the project folder or a shared sprint worktree, the accepted result is committed on the same branch as a local commit of the task's recorded files, and then reads Done. The commit does not push, fetch, create a pull request or merge. A result whose recorded changes have already landed on the target reads Done without a second commit. In a folder without Git there is no commit to make: a verified, automatically accepted result reaches Done by itself, closed as is with its acceptance and checks kept (never Not verified), no repository is created, and the queue continues. Unrelated staged files stay in the index. Dependencies release only at Done, not at Ready to merge.
+- Parallel admission allows up to four active members per isolated sprint, limited by available CPUs, memory headroom and recent host pressure. Reduced capacity delays new starts and leaves active work running. With insufficient CPU or memory pressure evidence, the queue admits at most one member.
 - If the workspace changed after automatic acceptance, the service can return the task for a fresh result. A Git failure or an unconfirmed effect can still pause the queue. The scheduler rechecks known preconditions and uses the same durable integration identity; a dispatched Git effect is never repeated. The queue never stages files the task did not record.
 - If an earlier writing turn left an incomplete file observation and its file changes cannot be confirmed, Automatic can accept the verified result while leaving it Ready to merge. The finish hold asks you to inspect staged, unstaged and untracked files. After checking them, finish the task outside the app or close it as is.
 - If the verified, accepted checkout exactly matches the current target tree and its index, Automatic can close it without a commit even when individual writes could not be attributed. It compares file bytes and modes and checks the same accepted branch, commit and source digest again before closing.
@@ -1332,7 +1376,7 @@ remain informational and use their existing access rules.
 
 ## Editing saved tasks and closing sprints
 
-A task that has never started offers **Edit task…** in its title bar and board/list menu. The shared composer edits the original description and attachments, with title, model/effort/access/language and checkout choices. Saved files load before Save is enabled; a failed read offers Retry and never silently replaces them with an empty list. Save changes starts nothing. The original task version is checked transactionally against Start: an intervening edit refuses a stale save, and any execution identity (including an unknown or failed start) permanently makes the saved request read-only. Live messages and supported session-option changes remain separate actions.
+A task that has never started offers **Edit task…** in its title bar and board/list menu. The task conversation loads the full saved description when the board could only supply a preview. Long descriptions are shown as plain text with their original line breaks. The shared editor loads the complete description and saved files before enabling Save. A failed read offers Retry and does not replace any saved text or file. The editor also offers title, model, effort, access, language and checkout choices. Save changes starts nothing. The original task version is checked transactionally against Start: an intervening edit refuses a stale save, and any execution identity (including an unknown or failed start) permanently makes the saved request read-only. Live messages and supported session-option changes remain separate actions.
 
 **New task** on a created sprint adds a draft even while its queue is active. It inherits the sprint checkout choice. A new member joins the sprint's roster with no links and the lowest priority; existing tasks and dependencies are not rewritten, and its links and priority can then be edited (see [Live sprint graph and execution order](#live-sprint-graph-and-execution-order)). Editing a pending member changes only its request, not the original planning document or dependency graph. Adding after queue completion leaves the queue paused until the owner continues it. If saving succeeds but linking is unconfirmed, the UI opens the saved task and explains the partial effect rather than creating another copy.
 
@@ -1431,7 +1475,8 @@ If a draft edit or a later revision changes a draft version named in an unapplie
 ## Choices and checkout
 
 `tasks.create` saves the description and optional per-task model route, effort,
-access mode, message language and checkout kind. Saving does not start work.
+access mode, message language, checkout kind and [owner title](#automatic-task-titles).
+Saving does not start work.
 Explicit Start is task-local: another Workspace execution, pending/unknown start,
 or ordinary ACP task in the project never refuses it. A task with an existing
 execution still returns `busy`; refresh to see that execution instead of starting
@@ -1511,6 +1556,20 @@ not the Push dialog's remote field. When a remote exists, Pull is disabled with 
 remote state. Local-only repositories omit Fetch, Pull, Push, PR creation and push-status wording rather than showing dead network controls. Local commits, review, squash merge and confirmed
 closure still work.
 
+### Git actions and the project Pull handoff
+
+**Repository detection and Git tab states.** Any registered project that is a Git checkout, including a linked worktree, is detected automatically; the Git tab shows its branch, changes and history, and the "No Git record" panel appears only for a folder Git does not report as a repository. While the first read runs the tab says "Loading repository…". A failed read shows its message with **Retry** above the last known details, or alone when there are none, and keeps the confirmed facts instead of replacing them.
+
+**Background fetch and incoming commits.** When the local service advertises it, the app fetches the open project's upstream on open, on window focus and every three minutes while open; repeats are suppressed while one is pending, and a busy or failed attempt changes nothing on screen. The fetch updates remote-tracking refs only, never the checkout (see [security](../../SECURITY.md)). The Git tab lists **Incoming commits** with the count and up to 20 subjects, and the title bar uses the same counts, so new upstream commits appear without pressing Fetch. Explicit Fetch is unchanged.
+
+**Merge-only Pull.** Pull fast-forwards when it can and otherwise creates a merge commit, even if the cached counts are stale. It never rebases, forces, stashes or pushes, and it requires no pending tracked changes and no live writer in the checkout; the confirmation offers no rebase choice. The combined **Pull and push** keeps its fast-forward-only pull step. A rebase already stopped from a terminal still offers Continue and Abort; Workspace does not start new rebase pulls.
+
+**Conflicts state.** If the merge stops at conflicts, the checkout stays stopped in Git and the Git tab shows a Conflicts section listing the exact conflicted files, with **Continue merge** (off until each is marked resolved) and a confirmed **Abort merge…** that returns the checkout to where it was before the Pull. Nothing is stashed or reset.
+
+**Automatic conflict resolution.** The Pull confirmation includes **Resolve conflicts with the configured model automatically**, checked by default. It states that, if the merge stops at conflicts, a task starts in this checkout and may use the configured model and commit the resolved merge; unchecking it pulls without starting a task. A stopped merge that was not started automatically offers one-click **Resolve conflicts with the configured model** in the Conflicts section; pressing it is the same consent. The service binds one handoff to the registered checkout, branch, starting HEAD, the single `MERGE_HEAD` and the complete conflict path set. It creates the resolving task through the ordinary draft and Start path, so the task has its own identity, and sends the coordinator only a JSON manifest of paths and the two commits, not file contents. Only one launch can exist for a given stopped merge: a replay, another client, a background fetch or a changed merge state does not start a second one, and the service refuses when a competing writer is admitted in the checkout. While the task works, Continue and Abort are off (and refused by the service) and the Git tab links to the resolving task. When the task completes, the service finishes the exact merge with the existing Git finalizer, but only if staged paths outside the original conflict set are unchanged; otherwise HEAD and `MERGE_HEAD` are left as they are for manual Continue or Abort. An interrupted run, a stopped task or an externally removed or replaced merge never replays the handoff. A clean or fast-forward Pull, a terminal-started merge, a rebase and a task's own Update from target do not use this handoff (the last has its own saved-merge controls above). Paired devices cannot start it.
+
+**Push errors.** A refused Push shows the dialog's reason and next action in fixed text derived from Git's classification (non-fast-forward with the remote's new commits, rejected credentials, unreachable remote, hook rejection, protected branch), never Git's raw output, and keeps the dialog open so Retry or a different action is possible. Only an unclassified failure falls back to the generic "Git refused this operation" message.
+
 ### Git authentication
 
 Fetch, Pull and Push use the Git configuration and credential helpers available
@@ -1536,6 +1595,13 @@ follow-up instructions remain available. For a read-only answer, choose
 appear in Conversation and stay bound to the task, result version and digest.
 
 ## Result links
+
+Ordinary prose such as `/skill-management`, `13:20` or `3/4.5` stays text.
+Explicit Markdown links and recognizable paths such as `./guide.md` still use
+the existing openers. An ambiguous file reference such as `reports/2026.csv`
+or `Jenkinsfile:12` becomes a link only when the checkout lists the exact file.
+Bare HTTP(S) links leave trailing prose punctuation and unmatched closing
+brackets outside the link, while keeping matching pairs within the URL.
 
 Double-click a word or triple-click a paragraph on a desktop text link to select it. A plain mouse click opens the link after the desktop’s configured double-click interval (400 ms in browser-only shells). Keyboard activation is immediate. Drag with the mouse to select link text, starting on the link or on nearby
 text. On touch screens, press and hold. If the engine reports a touch context
@@ -1594,7 +1660,7 @@ evidence and unsuccessful work verification refuse integration.
 The owner confirms squash merge into a local target branch. Dirty target checkouts are refused; there is no automatic stash or discard of owner changes. The guarded [target-side squash rollback](#native-machine-boundary) is separate from resolving a source merge. A target predating the work’s baseline is refused rather than silently including earlier branch work. Bringing a newer target into the source branch invalidates the earlier acceptance. If that merge stops, the conflict stays in the source checkout; the target is not changed.
 
 1. Open the conflict in **Changes**. To resolve it yourself, choose and stage an available text version, or edit and stage the resolution with Git. Add/delete, symlink, binary, mode and oversized conflicts may require Git or an editor. Use **Finish merge** after staging; it checks the full index and remains available for a confirmed stopped merge even if no paths are displayed. **Abort merge** is available only when the service can confirm it is safe to abort the saved operation.
-2. To involve Cortex, choose **Hand to the app…** and confirm. Detection alone never dispatches Cortex. The service binds the handoff to the saved source and target commits and sends the coordinator a Git-index manifest: JSON-quoted paths as data, not instructions, with explicit completeness and truncation flags. The manifest contains no file contents. A recorded handoff does not prove delivery or progress. **Stop resolution** requests a stop. Once stop, refusal or failure is confirmed and Git still holds the saved stopped merge, manual Finish and Abort return. If the outcome is unclear, use **Inspect merge state**: it rechecks the saved state without sending another prompt or committing, and manual writes stay blocked while the outcome cannot be confirmed. On confirmed Cortex completion, the service can finish the exact saved merge when Git and the staged resolution validate it.
+2. To involve Cortex, choose **Hand to the app…** and confirm. Detection alone never dispatches Cortex. (A conflict stopped by a project Pull has its own owner-consented handoff, described under [Git actions](#git-actions-and-the-project-pull-handoff).) The service binds the handoff to the saved source and target commits and sends the coordinator a Git-index manifest: JSON-quoted paths as data, not instructions, with explicit completeness and truncation flags. The manifest contains no file contents. A recorded handoff does not prove delivery or progress. **Stop resolution** requests a stop. Once stop, refusal or failure is confirmed and Git still holds the saved stopped merge, manual Finish and Abort return. If the outcome is unclear, use **Inspect merge state**: it rechecks the saved state without sending another prompt or committing, and manual writes stay blocked while the outcome cannot be confirmed. On confirmed Cortex completion, the service can finish the exact saved merge when Git and the staged resolution validate it.
 3. Whether you or Cortex finish, review the diff and select **Request fresh checks**. Independent review and runtime verification are not requested automatically, even in an automatic sprint. The request is bound to the resolved revision; if it cannot be confirmed, inspect rather than sending it again. **Requested** is not evidence that checks started or passed. Earlier checks cannot certify the resolution. Current passing evidence is required before integration, which still requires separate owner confirmation.
 
 ### Saved merges from an earlier version
@@ -1761,7 +1827,7 @@ started, including for older failed sprints that still link the draft.
 **Change request** on a failed sprint with no live execution saves the
 message and requests a fresh planning task in one operation. Both use the
 current description, saved answers, messages and file references. If the
-combined request exceeds 32,000 characters (including planning instructions
+combined request exceeds 500,000 characters (including planning instructions
 and saved conversation), the failure shows its length and limit. The owner
 can replace the original description and restart planning without deleting
 attachments, answers, the proposal or its history. These recovery actions
@@ -1971,9 +2037,8 @@ Retracted worker checks (withdrawn probes or invocation errors) are rederived fr
 
 Sprint creation first checks that the chosen model exists in the current selectable catalogue. A missing/unavailable model refuses with a connect/select-model explanation, keeps the
 description in the form and creates no sprint or planning task. A preset name alone is not a connected model. Sprint creation offers the same **Where it works** choice as a single task:
-**Project folder** (the currently open local branch) or a **Worktree**, which is either **One worktree for the whole sprint** (the default, saved as `sprint.checkout = {"kind":"worktree","shared":true}`) or **Separate worktree per task** (`"shared":false`). The machine default fills the form until the owner chooses; the separate-worktree option is disabled with an explanation without service support, in non-Git projects or in Automatic mode. Creation saves its chosen checkout kind, route and target before starting the planning task, which always studies the project folder. Planning and Summary
-show the saved checkout choice. Every task materialized from the plan inherits the sprint checkout kind, overriding per-item plan hints; in shared worktree mode every member is marked with its sprint, and the first Start provisions one worktree and branch (`cw/<sprint-title>-<suffix>`) that every later member's Start reuses (same checkout id, path and branch, after the same live witness check); in per-task mode each task gets its own worktree on explicit start. Sprints saved without `shared` keep their per-task worktrees. Separate worktrees per task run in Manual mode only: creating such a sprint saves Manual, the service refuses Hybrid/Automatic for it and switching a sprint to per-task worktrees switches it to Manual; the UI disables Hybrid and Automatic with an explanation. Closing or deleting a task of a shared worktree keeps the worktree (reason `worktree_shared`) until the last member releases it, then the normal clean, non-forcing removal applies. Members share the checkout the way tasks share the project folder. A member's target is the sprint branch, so its Finish is the same-branch **Commit**: only its own recorded files are committed onto the sprint branch and other members' files stay uncommitted. The sprint's real target is read from the sprint. When every member is done, **Merge sprint branch** (`product.integrate` with `method: "sprint_merge"`) squash-merges the sprint branch into the target once, in the checkout that has the target branch open (clean, no Git operation, no task using it), records `sprint.merge`, then releases the members so the clean shared worktree is removed (the branch stays). Automatic runs in a shared sprint worktree: its queue starts members there, commits each one's own files onto the sprint branch, and when the queue completes merges the sprint branch itself only when the target is the branch open in the project folder; any other target, or a refused merge, leaves **Merge sprint branch** to the owner. Manual, Hybrid and Automatic starts use those same saved task options; an Automatic sprint starts in the project folder or in its one shared worktree
-(see [sprint run modes](#sprint-run-modes)). No checkout is created during planning, no existing checkout moves, and machine defaults are not rewritten. Older sprints without a saved choice
+**Project folder** (the currently open local branch) or a **Worktree**, which is either **One worktree for the whole sprint** (the default, saved as `sprint.checkout = {"kind":"worktree","shared":true}`) or **Separate worktree per task** (`"shared":false`). The machine default fills the form until the owner chooses; the separate-worktree option is disabled with an explanation without service support, in non-Git projects or while Hybrid is selected. Creation saves its chosen checkout kind, route and target before starting the planning task, which always studies the project folder. Planning and Summary
+show the saved checkout choice. Every task materialized from the plan inherits the sprint checkout kind, overriding per-item plan hints; in shared worktree mode every member is marked with its sprint, and the first Start provisions one worktree and branch (`cw/<sprint-title>-<suffix>`) that every later member's Start reuses (same checkout id, path and branch, after the same live witness check); in per-task mode each Start provisions a separate worktree. Manual and Automatic support the explicit per-task choice. Hybrid uses the project folder or a shared worktree. Sprints saved without `shared` retain their existing Manual checkout behavior. Closing or deleting a task of a shared worktree keeps the worktree (reason `worktree_shared`) until the last member releases it, then the normal clean, non-forcing removal applies. Members share the checkout the way tasks share the project folder. A member's target is the sprint branch, so its Finish is the same-branch **Commit**: only its own recorded files are committed onto the sprint branch and other members' files stay uncommitted. The sprint's real target is read from the sprint. When every member is done, **Merge sprint branch** (`product.integrate` with `method: "sprint_merge"`) squash-merges the sprint branch into the target once, in the checkout that has the target branch open (clean, no Git operation, no task using it), records `sprint.merge`, then releases the members so the clean shared worktree is removed (the branch stays). Automatic runs in a shared sprint worktree: its queue starts members there, commits each one's own files onto the sprint branch, and when the queue completes merges the sprint branch itself only when the target is the branch open in the project folder; any other target, or a refused merge, leaves **Merge sprint branch** to the owner. Automatic sprints with separate worktrees use the per-task owner integration flow described under [sprint run modes](#sprint-run-modes). No checkout is created during planning, no existing checkout moves, and machine defaults are not rewritten. Older sprints without a saved choice
 keep their per-item/default Project folder behavior. The choice is fixed for that sprint; task execution/recovery semantics are unchanged. Planning runs in the sprint's read-only planning
 task (see [Sprint planning limits](#sprint-planning-limits)): it studies the project and proposes a validated, independently reviewed dependency plan; it never implements the description.
 The planning task must ask the owner, not decide itself, when the description explicitly requires an owner question. For a multi-item plan, the planner supplies each task's self-contained
@@ -2144,8 +2209,15 @@ no text.
 
 ## Automatic task titles
 
-New task requires a description, not a title. After the task is saved, the app
-asks the machine to name it (`product.task` `generate_title`). The machine starts
+**New task** and the **Knowledge and skills** task dialog require a description,
+not a title. When the machine offers task creation on Workspace wire 1.17 or later,
+enter **Task title (optional)** before using **Save draft** or **Create the task**
+to save that title with the draft and skip the background naming request. Leaving
+the field blank, or using an older machine without the field, keeps automatic naming.
+Neither save button starts the task.
+
+For an untitled draft, the app asks the machine to name it after saving
+(`product.task` `generate_title`). The machine starts
 a background job and answers at once with its id; saving and starting never wait
 for naming. Until a title is saved, the description's first sentence (at most 60
 characters) is shown. The title is written by the cheapest model of the
@@ -2167,7 +2239,7 @@ A materialized sprint task is named by its plan item's own title: joining the
 sprint (`product.task` `sprint` with `title`) records it as the task's title with
 titleState=generated, not as an owner rename, and never over an owner's title. An
 item without a title of its own keeps the description label. A user rename always records titleState=user, even for identical text.
-No storage migration or wire-version change is required.
+Sprint item naming does not use the initial-title wire option.
 
 ### Automatic sprint titles
 
@@ -2279,6 +2351,9 @@ adds a hidden content block, flag or instruction.
   when a Cortex skill has the same name). The coordinator receives that sentence
   as part of the message; its instructions already list the project skills and
   it reads one with `read_skill`. Nothing activates a skill on its own.
+- In fields that support skill suggestions, the exact typed `/skill-management`
+  token is highlighted even though the workflow is not part of the project skill
+  picker. The highlight does not send, rewrite or activate the command.
 - Engine slash commands (`available_commands_update`) are not offered. The
   runtime does not keep them, and a message reaches the engine inside Cortex's
   prompt, not at its start, so an engine would not run `/name` typed there as a
@@ -2286,13 +2361,24 @@ adds a hidden content block, flag or instruction.
 
 ## Editing a description or message
 
-The focused composer draws text, the caret and selection in the same native
-text field; Markdown formatting is shown when the draft loses focus. Use
+The composer shows code fences and horizontal rules while editing, including
+when pasted. Editing still uses a native text field for the caret, selection and
+undo, and sends the Markdown source rather than the formatted preview. Use
 Ctrl+Z to undo and Ctrl+Shift+Z or Ctrl+Y to redo on the desktop. Typing three
 backticks on a new line inserts the closing fence and places the caret on a
 blank line between them. Enter writes a newline inside the fence and on its
 closing line. Move to the end of the closing fence and press Enter to continue
 outside the block. The Send button remains available.
+
+Workspace shortcuts such as Ctrl+I for Inbox use the physical key when the
+layout does not produce a Latin letter. In the Linux desktop app, Ctrl+A,
+Ctrl+C, Ctrl+X and Ctrl+V use native selection, copy, cut and paste even when a
+Russian layout is active. The app uses the configured Latin layout if there
+is one, or the usual Linux letter-key positions otherwise. In a web browser,
+clipboard shortcuts use the browser's own keyboard and clipboard support.
+Pasting still adds large text and images as attachments where the form
+accepts them. In the integrated terminal, Ctrl+C interrupts the running
+command instead of copying text from the composer.
 
 ## Attachments
 
@@ -2309,6 +2395,16 @@ can also be opened from the conversation. A rejected file
 (too large, too many, unreadable, an unusable name or type, or a machine without
 attachments) shows its reason beside the form until the next successful action;
 no part of that selection is silently sent.
+
+Large pasted text that cannot fit the eight-file or 4 MiB attachment limits stays
+in the draft. After freeing space, the owner can retry attaching it. On a supported
+local Workspace, a started task with a bound checkout also offers to save up to
+64 MiB as `cortex-pasted-text/<sha256>.txt` in that checkout. A confirmation
+shows the exact path and checkout and warns that the file may appear in Git. Once
+saved and verified, the draft refers to the file; sending remains a separate
+action. The same handoff is available in direct worker guidance. An unbound draft,
+remote surface or unsupported host keeps the paste and offers the manual file
+route instead. Text larger than 64 MiB must be saved separately.
 
 Saved files stay available where they were sent. A task page reads its creation
 files on demand, sprint descriptions and planning conversations show theirs, and a
@@ -2377,7 +2473,27 @@ the webview cannot submit a filesystem path. WebKitGTK does not give the page a
 clipboard image: it reports nothing, or only the copied page's `text/html`. A paste
 with no plain text therefore asks the native clipboard for PNG, then any other image
 GTK can decode, re-encoded as PNG within the same 4 MiB limit. Plain text is pasted
-as usual, and no clipboard text or file path is read natively. Task creation retains
+as usual, and no clipboard text or file path is read natively.
+
+A large pasted text is the exception: plain text of more than 4,000 characters (`PASTE_ATTACH_CHARS`
+in `attachments.ts`) is not inserted into the field but attached as a plain-text file
+(`pasted-text-1.txt`, then `pasted-text-2.txt`, with the paste as the file body), through the
+same upload as any other file, so the engine receives its text as a resource. Its chip shows
+the name and size, opens a preview of the first 20,000 characters, and has a remove button.
+When the field is empty a one-line note ("See the attached file pasted-text-1.txt.") is put in it,
+because a message needs some text; text already written is kept. A paste shorter than the
+threshold, a paste where files cannot be added, and a paste that would not fit beside the
+files already attached (8 files, 4 MiB in all) stays an ordinary paste at the cursor with the reason shown: pasted text is never
+dropped. The same rule applies to the new-task, new-sprint, worker, side-chat and answer fields. When a typed or
+assembled message itself is over the wire's text cap at send, the whole text (not a truncated suffix) is moved into a
+`pasted-text-N.txt` attachment with the same one-line note; if no file slot or byte budget is left, or the field cannot send files,
+the send is refused with the reason and nothing is lost. Text is limited only by the wire's hard cap of 500,000 characters per description,
+message or answer (`textCharacters`, wire 1.19, raised from 32,000; a peer that still
+reports 32,000 is negotiated down to it), chosen so that a description at the cap and the
+largest attachment still fit one 8 MiB frame. A draft longer than 20,000 characters is shown as plain text
+(without the Markdown layer), is not folded to remeasure its height while it is at its maximum
+height, and is saved to local storage when typing pauses, when the page is hidden or closed
+and when it is sent, instead of on every key; this keeps typing in a very long draft smooth. Task creation retains
 validated bytes in the private draft options until explicit Start snapshots them.
 Native delivery: the draft's files are decoded and checked once more inside the Start admission and committed as the task's first source revision (private bodies in mode 0600 under the task's `.source_blocks`, SHA-256 digest and size recorded; the admission event carries no file bytes). An owner message (follow-up, Request changes, resume guidance) or a question answer retains its files as the next revision, in the same transaction as the message or answer, bound to the request by a fingerprint of the exact bodies, so a replay retains nothing twice. All of a task's retained bodies together stay within 10 MiB. Each engine session receives a body once, as the engine's advertised prompt capabilities allow (images as image blocks, text as resources, PDF only for Claude, anything else as a named marker), and later prompts refer to it by marker. Direct worker guidance carries no files (`native_attachments_unavailable`). Resource references,
 not filesystem paths, are delivered. Neither saving a draft nor attaching a file

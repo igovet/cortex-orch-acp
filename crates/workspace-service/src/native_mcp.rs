@@ -42,8 +42,10 @@ pub(crate) fn installed_builtin(name: &str) -> bool {
 
 pub(crate) fn builtin_specs(dir: &Path) -> Value {
     use serde_json::json;
+    // Pinned CBM 0.12.1 creates search_code scratch in the host's /tmp even
+    // with TMPDIR set. The contained process may write only its own runtime.
     let code_tools = ["search_graph", "query_graph", "trace_path", "get_code_snippet",
-        "get_graph_schema", "get_architecture", "search_code", "list_projects",
+        "get_graph_schema", "get_architecture", "list_projects",
         "index_status", "check_index_coverage", "detect_changes"];
     let allowed = code_tools.into_iter().chain(["index_repository"]).collect::<Vec<_>>();
     json!({
@@ -1468,6 +1470,9 @@ mod tests {
             assert_eq!(server.containment, Mode::Contained);
             assert!(server.writes.is_empty());
         }
+        let cbm = registry.servers.iter().find(|s| s.name == "codebase-memory-mcp").unwrap().grants();
+        assert!(cbm.allowed_tools.contains("search_graph"));
+        assert!(!cbm.allowed_tools.contains("search_code"));
         let playwright = registry.servers.iter().find(|s| s.name == "playwright").unwrap();
         assert_eq!(playwright.args.last().unwrap(), dir.join("mcp/chromium/chrome-headless-shell").to_str().unwrap());
         assert!(playwright.runtime_env.iter().any(|name| name == "PWTEST_SOCKETS_DIR"));
@@ -1782,7 +1787,9 @@ mod tests {
         attachment.shutdown().await.unwrap();
         let (listed, query) = checked.expect("cold review exchange timed out").expect("cold review MCP exchange failed");
         let listed = listed.unwrap();
-        assert!(listed["result"]["tools"].as_array().unwrap().iter().all(|t|t["name"] != "index_repository"));
+        assert!(listed["result"]["tools"].as_array().unwrap().iter().all(|t| {
+            t["name"] != "index_repository" && t["name"] != "search_code"
+        }));
         let query = query.unwrap();
         assert_ne!(query["result"]["isError"], true);
         let rows = query["result"]["content"][0]["text"].as_str().unwrap();

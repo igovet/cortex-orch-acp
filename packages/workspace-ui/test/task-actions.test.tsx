@@ -59,15 +59,61 @@ const menu = () => entries("#m-task [data-task-action]");
 const key = (el: EventTarget, name: string, init: KeyboardEventInit = {}) =>
   el.dispatchEvent(new KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true, ...init }));
 
-async function mount(route: Route, state = world({ status: "needs_you", process: "live" })) {
+async function mount(route: Route, state = world({ status: "needs_you", process: "live" }), readTaskDescription?: ReturnType<typeof scriptedPort>["port"]["readTaskDescription"]) {
   dispose?.();
   document.body.innerHTML = "<div id='fixture'></div>";
   history.replaceState(null, "", hrefOf(route));
   const p = scriptedPort({ capabilities: { everything: true, operations: [] } });
+  p.port.readTaskDescription = readTaskDescription;
   dispose = render(() => <Workspace port={p.port} />, get("#fixture"));
   await settle(); p.emit(projection("1", state)); await settle();
   return p;
 }
+
+it("hydrates only the open brief and never saves a preview in place of its full description", async () => {
+  const full = "🦀 Saved task text\n".repeat(7_000) + "Exact ending";
+  const draft = world({ description: "", descriptionPreview: "Saved preview", sourceVersion: "7" });
+  let readCount = 0, releaseEdit!: (value: string) => void;
+  const read = vi.fn(() => {
+    switch (++readCount) {
+      case 1: return Promise.reject(Error("offline"));
+      case 2: return Promise.resolve(full);
+      default: return new Promise<string>(resolve => { releaseEdit = resolve; });
+    }
+  });
+  const p = await mount(taskRoute, draft, read);
+  expect(read).toHaveBeenLastCalledWith("p", "t", "7");
+  expect(get(".brief").textContent).toContain("Saved preview…");
+  expect(get(".brief [role=alert]").textContent).toContain("could not be read");
+  get<HTMLButtonElement>(".brief [role=alert] button").click();
+  await settle();
+  expect(get(".brief .ws-saved-description").textContent === full).toBe(true);
+  expect(draft.tasks[0].description).toBe("");
+
+  get<HTMLButtonElement>('button[aria-label="Task actions"]').click();
+  get<HTMLButtonElement>('#m-task [data-task-action="edit"]').click();
+  await settle();
+  const field = get<HTMLTextAreaElement>('dialog textarea[aria-label="Task description"]');
+  expect(field.disabled).toBe(true);
+  expect(field.value).toBe("");
+  expect(p.commands).toHaveLength(0);
+  releaseEdit(full);
+  await settle();
+  expect(field.disabled).toBe(false);
+  expect(field.value === full).toBe(true);
+  const title = get<HTMLInputElement>('dialog input[aria-label="Task title"]');
+  title.value = "Only rename";
+  title.dispatchEvent(new Event("input", { bubbles: true }));
+  const save = get<HTMLButtonElement>('dialog button[aria-label="Save changes"]');
+  save.click();
+  expect(p.commands[0].payload.type).toBe("edit_task");
+  if (p.commands[0].payload.type === "edit_task") {
+    expect(p.commands[0].payload.expectedVersion).toBe("7");
+    expect(p.commands[0].payload.description === full).toBe(true);
+  }
+  p.receipt();
+  await settle();
+});
 
 it("uses the same action ids and disabled reasons in list, board, Home, sidebar, task and palette", async () => {
   await mount(taskRoute);

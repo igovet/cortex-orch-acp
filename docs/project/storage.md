@@ -290,6 +290,12 @@ may perform normal WAL/SHM housekeeping; this is not strict immutable inspection
 `InspectImmutable` remains the non-mutating, checkpoint-required inspection mode.
 Neither mode can call `Store::write` or migrate a legacy store.
 
+The full task description stays in `workspace_tasks`. Native detail reads can
+fetch it by project and task ID, with its version from the same read transaction.
+Board, page and delta projections keep their existing byte budgets; an oversized
+description remains in the store and is not embedded in those replies. See the
+[Workspace read API](../cortex-workspace/protocol.md#native-desktop-read-api).
+
 Scoped checks are `cargo build -p cortex-core`, `cargo test -p cortex-core` and
 `cargo fmt --check -p cortex-core`. Passing them is library evidence only, not
 release or installed-client qualification. See [architecture](architecture.md#native-host)

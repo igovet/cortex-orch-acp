@@ -323,7 +323,20 @@ fn release_attempt_tx(
     task: &str,
     attempt: &str,
     observation: &str,
-) -> CoreResult<()> {
+) -> CoreResult<bool> {
+    use rusqlite::OptionalExtension;
+    let channel: Option<String> = db.query_row(
+        "SELECT json_extract(payload_json,'$.worker_channel') FROM runtime_events
+         WHERE task_id=? AND type='WORKER_STOPPED_BY_COORDINATOR'
+           AND json_extract(payload_json,'$.attempt')=? ORDER BY id DESC LIMIT 1",
+        (task, attempt), |r| r.get(0),
+    ).optional()?;
+    // An absent engine is not proof that its supervised commands stopped.
+    if let Some(channel) = channel {
+        if !domain::coordinator_stop_commands_settled(db, task, &channel)? {
+            return Ok(false);
+        }
+    }
     db.execute(
         "UPDATE delegation_provisioning SET status='terminated',updated_at=?
          WHERE task_id=? AND attempt_id=? AND status!='terminated'",
@@ -334,7 +347,7 @@ fn release_attempt_tx(
          WHERE task_id=? AND attempt_id=? AND state!='released'",
         (observation, cortex_core::now(), task, attempt),
     )?;
-    Ok(())
+    Ok(true)
 }
 
 /// A session start that failed before its engine was launched never had an engine
@@ -403,16 +416,20 @@ fn settle_unlaunched_tx(
         let done = isolated(db, || {
             let mut settled = Vec::new();
             for (key, status, attempt, phase, error) in &rows {
-                release_attempt_tx(db, &task, attempt, "never_launched")?;
-                settled.push(json!({"delegation":key,"attempt":attempt,
-                    "previous_status":status,"phase":phase,"error":error}));
+                if release_attempt_tx(db, &task, attempt, "never_launched")? {
+                    settled.push(json!({"delegation":key,"attempt":attempt,
+                        "previous_status":status,"phase":phase,"error":error}));
+                }
             }
-            settled_event_tx(
-                db,
-                &task,
-                json!({"count":settled.len(),"delegations":settled,
-                    "evidence":"session_start_failed_before_engine_launch"}),
-            )
+            if !settled.is_empty() {
+                settled_event_tx(
+                    db,
+                    &task,
+                    json!({"count":settled.len(),"delegations":settled,
+                        "evidence":"session_start_failed_before_engine_launch"}),
+                )?;
+            }
+            Ok(())
         });
         if let Err(error) = done {
             failures.push((task, error.code().to_owned()));
@@ -639,8 +656,12 @@ fn settle_without_engine_attempts_tx(
         let done = isolated(db, || {
             let mut settled = Vec::new();
             for attempt in &attempts {
-                release_attempt_tx(db, &task, attempt, "no_engine_process")?;
-                settled.push(json!({"attempt":attempt}));
+                if release_attempt_tx(db, &task, attempt, "no_engine_process")? {
+                    settled.push(json!({"attempt":attempt}));
+                }
+            }
+            if settled.is_empty() {
+                return Ok(false);
             }
             lifecycle::event_tx(
                 db,
@@ -648,12 +669,13 @@ fn settle_without_engine_attempts_tx(
                 "NATIVE_PROCESS_SETTLED",
                 json!({"count":settled.len(),"delegations":settled,"evidence":evidence}),
             )?;
-            Ok(())
+            Ok(true)
         });
         match done {
-            Ok(()) => {
+            Ok(true) => {
                 settled_tasks.insert(task);
             }
+            Ok(false) => {},
             Err(error) => failures.push((task, error.code().to_owned())),
         }
     }
@@ -879,8 +901,9 @@ fn settle_previous_boot_tx(
             let mut stamp = Vec::new();
             for attempt in attempts {
                 if stamped(&task, &attempt, false)? {
-                    release_attempt_tx(db, &task, &attempt, "previous_boot")?;
-                    settled.push(json!({"attempt":attempt}));
+                    if release_attempt_tx(db, &task, &attempt, "previous_boot")? {
+                        settled.push(json!({"attempt":attempt}));
+                    }
                 } else if !stamped(&task, &attempt, true)? {
                     stamp.push(attempt);
                 }
@@ -1970,6 +1993,39 @@ mod tests {
         assert!(engine_process_in(&proc_root, std::slice::from_ref(&root)));
         assert!(engine_process_in(&proc_root.join("missing"), &[root]));
         std::fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[test]
+    fn coordinator_stop_recovery_waits_for_the_exact_command_receipt() {
+        use cortex_core::{lifecycle::TaskMachine, OpenMode, Store};
+        let root = std::env::temp_dir().join(format!("coordinator-stop-{}", crate::identity().unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = Store::open(crate::native_runtime::key(&root).unwrap(), OpenMode::Initialize).unwrap();
+        TaskMachine::new(&store).create("t", "Stop recovery", "owner").unwrap();
+        store.write(|db| {
+            db.execute("INSERT INTO delegation_provisioning(idempotency_key,task_id,attempt_id,role_id,step,status,channel_id,owner_epoch,created_at,updated_at)
+                VALUES ('assignment','t','attempt','worker-general','ready','ambiguous','stopped',1,'now','now')", [])?;
+            db.execute("INSERT INTO capacity_reservations VALUES ('r','fixture','t','assignment','attempt','worker','ambiguous','0','0',NULL)", [])?;
+            lifecycle::event_tx(db, "t", "WORKER_STOPPED_BY_COORDINATOR",
+                json!({"attempt":"attempt","worker_channel":"stopped","assignment_ref":"assignment","revision":1}))?;
+            for channel in ["stopped", "sibling"] {
+                db.execute("INSERT INTO runtime_requests VALUES ('t','command',?,'command_run','bound','{\"complete\":false}')", [channel])?;
+            }
+            let check = |db: &rusqlite::Transaction<'_>| {
+                Ok::<String, CoreError>(db.query_row("SELECT state FROM capacity_reservations WHERE reservation_id='r'", [], |r| r.get(0))?)
+            };
+            assert!(!release_attempt_tx(db, "t", "attempt", "no_engine_process")?);
+            assert_eq!(check(db)?, "ambiguous");
+            db.execute("UPDATE runtime_requests SET result_json='{\"settled\":true,\"outcome\":\"unknown\"}' WHERE actor='stopped'", [])?;
+            assert!(!release_attempt_tx(db, "t", "attempt", "no_engine_process")?);
+            db.execute("UPDATE runtime_requests SET result_json='{\"settled\":true,\"failure\":\"owner_stopped\"}' WHERE actor='stopped'", [])?;
+            assert!(release_attempt_tx(db, "t", "attempt", "no_engine_process")?);
+            assert_eq!(check(db)?, "released");
+            Ok(())
+        }).unwrap();
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     // A local ACP handshake only. It never calls a tool, contacts a provider,

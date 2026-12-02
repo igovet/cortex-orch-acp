@@ -13,6 +13,9 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, os::unix::fs::MetadataExt, path::Path};
 
+mod coordination;
+pub use coordination::{shared_file_coordination, SHARED_FILE_COORDINATION};
+
 pub fn read_only(role: &str, stage: &str) -> bool {
     stage == "review"
         || [
@@ -174,8 +177,18 @@ pub fn effective_scope_tx(
 struct Holding {
     task: String,
     assignment: Option<String>,
+    node: String,
+    role: String,
     root: Option<String>,
     paths: Vec<String>,
+}
+impl Holding {
+    fn identify(&self, value: &mut Value) {
+        value["holder_task"] = json!(self.task);
+        value["holder_assignment"] = json!(self.assignment);
+        value["holder_node"] = json!(self.node);
+        value["holder_role"] = json!(self.role);
+    }
 }
 /// The write scopes other work must not overlap. A node holds its files while its
 /// task is unfinished and its worker may still write: never for a finished
@@ -222,6 +235,8 @@ fn holdings_tx(db: &Connection) -> CoreResult<Vec<Holding>> {
                 ),
                 task,
                 assignment: a,
+                node,
+                role,
                 root,
             });
         }
@@ -357,9 +372,9 @@ pub fn review_writer_tx(db: &Connection, task: &str) -> CoreResult<Option<Value>
     }
     for h in holdings_tx(db)? {
         if h.task != task && h.root.as_deref() == Some(&root) {
-            return Ok(Some(
-                json!({"node":"review","holder_task":h.task,"paths":h.paths}),
-            ));
+            let mut conflict = json!({"node":"review","paths":h.paths});
+            h.identify(&mut conflict);
+            return Ok(Some(conflict));
         }
     }
     Ok(None)
@@ -434,7 +449,7 @@ pub fn plan_scope_warnings(db: &Connection, task: &str, plan: &Value) -> CoreRes
     }
     Ok(warnings)
 }
-fn pending_tx(db: &Transaction<'_>) -> CoreResult<Vec<Value>> {
+fn pending_tx(db: &Connection) -> CoreResult<Vec<Value>> {
     let tasks = db
         .prepare("SELECT DISTINCT task_id FROM runtime_events WHERE type='WORKER_WAIT_CHANGED'")?
         .query_map([], |r| r.get::<_, String>(0))?
@@ -452,6 +467,123 @@ fn pending_tx(db: &Transaction<'_>) -> CoreResult<Vec<Value>> {
         }
     }
     out.sort_by_key(|w| w["created_at"].as_str().unwrap_or("").to_owned());
+    Ok(out)
+}
+/// Peer identities can be disclosed only across the same owner's concrete
+/// checkout. Logical scope reservations alone may span isolated worktrees.
+fn coordinates_with(db: &Connection, h: &Holding, task: &str, assignment: &str) -> CoreResult<bool> {
+    use crate::workspace::worktrees::assignments;
+    let task_root = root_tx(db, task)?;
+    let root = assignments::root_on(db, task, assignment)?;
+    if root.is_none() && assignments::selected(db, task, assignment)? {
+        return Ok(false);
+    }
+    let root = root.as_deref().map(std::path::Path::to_str).unwrap_or(Some(task_root.as_str()));
+    let Some(holding_assignment) = h.assignment.as_deref() else {
+        return Ok(false);
+    };
+    if root.is_none() || h.root.as_deref() != root {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_owners a JOIN task_owners b ON a.owner_ref=b.owner_ref
+         WHERE a.task_id=?1 AND b.task_id=?2 AND
+         EXISTS(SELECT 1 FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
+             JOIN delegation_provisioning p ON p.task_id=n.task_id AND p.idempotency_key=n.assignment_ref
+             JOIN trusted_channels c ON c.channel_id=p.channel_id AND c.task_id=n.task_id AND c.attempt_id=p.attempt_id
+             WHERE n.task_id=b.task_id AND n.assignment_ref=?3 AND n.revision=t.revision
+               AND t.state='EXECUTING' AND n.status='running' AND n.result_json IS NULL
+               AND p.status='ready' AND p.owner_epoch=b.epoch AND c.owner_epoch=b.epoch
+               AND c.role='worker' AND c.revoked_at IS NULL AND (c.expires_at IS NULL OR c.expires_at>?4)) AND
+         (SELECT d.project_id FROM workspace_executions x JOIN workspace_tasks d
+          ON d.task_id=x.task_id AND d.execution_id=x.execution_id WHERE x.runtime_task_id=a.task_id)
+         IS
+         (SELECT d.project_id FROM workspace_executions x JOIN workspace_tasks d
+          ON d.task_id=x.task_id AND d.execution_id=x.execution_id WHERE x.runtime_task_id=b.task_id))",
+        (task, &h.task, holding_assignment, crate::now()),
+        |r| r.get(0),
+    )?)
+}
+
+fn access_holders(db: &Connection, wait: &Value, paths: &[String]) -> CoreResult<Vec<Value>> {
+    let task = waits::field(wait, "task_id")?;
+    let assignment = waits::field(wait, "assignment_ref")?;
+    let root = root_tx(db, task)?;
+    let mut peers = Vec::new();
+    for holder in holdings_tx(db)? {
+        if holder.task == task && holder.assignment.as_deref() == Some(assignment) {
+            continue;
+        }
+        let overlap: Vec<_> = paths.iter().filter(|path| {
+            let path = format!("{}/{}", root.trim_end_matches('/'), canonical(path));
+            holder.paths.iter().any(|held| overlaps(&path, held))
+        }).take(8).collect();
+        if !overlap.is_empty() && coordinates_with(db, &holder, task, assignment)? {
+            let mut peer = json!({"paths":overlap});
+            holder.identify(&mut peer);
+            peers.push(peer);
+            if peers.len() == 8 {
+                break;
+            }
+        }
+    }
+    Ok(peers)
+}
+
+/// Return bounded, current hand-off notices for a file the holding assignment
+/// has just read. The requested path, rather than a peer's scope or text, is
+/// the entire file context delivered to this worker.
+pub fn shared_file_waiters(
+    db: &Connection,
+    task: &str,
+    assignment: &str,
+    path: &str,
+) -> CoreResult<Vec<Value>> {
+    let path = canonical(path);
+    // Narrow the history lookup to this path and the current owner. The
+    // latest event check excludes released and superseded requests in SQL.
+    let candidates = db.prepare(
+        "SELECT e.payload_json FROM task_owners own
+         JOIN task_owners peer ON peer.owner_ref=own.owner_ref
+         JOIN runtime_events e ON e.task_id=peer.task_id AND e.type='WORKER_WAIT_CHANGED'
+         WHERE own.task_id=?1 AND json_extract(e.payload_json,'$.kind')='access'
+           AND json_extract(e.payload_json,'$.status')='open'
+           AND json_extract(e.payload_json,'$.reason')='active_writer_conflict'
+           AND EXISTS(SELECT 1 FROM json_each(e.payload_json,'$.paths') p WHERE p.value=?2)
+           AND NOT EXISTS(SELECT 1 FROM runtime_events later WHERE later.task_id=e.task_id
+              AND later.type='WORKER_WAIT_CHANGED' AND later.id>e.id
+              AND json_extract(later.payload_json,'$.wait_id')=json_extract(e.payload_json,'$.wait_id'))
+         ORDER BY e.id DESC LIMIT 32",
+    )?.query_map((task, &path), |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(holder) = holdings_tx(db)?.into_iter().find(|h| {
+        h.task == task && h.assignment.as_deref() == Some(assignment)
+    }) else {
+        return Ok(Vec::new());
+    };
+    let path_on = format!("{}/{}", root_tx(db, task)?.trim_end_matches('/'), path);
+    if !holder.paths.iter().any(|held| overlaps(&path_on, held)) {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for candidate in candidates {
+        let wait: Value = serde_json::from_str(&candidate)?;
+        let waiting_task = waits::field(&wait, "task_id")?;
+        let waiting_assignment = waits::field(&wait, "assignment_ref")?;
+        if (waiting_task == task && waiting_assignment == assignment)
+            || !waits::valid_tx(db, &wait)?
+            || !coordinates_with(db, &holder, waiting_task, waiting_assignment)?
+        {
+            continue;
+        }
+        out.push(json!({"task_id":waiting_task,"assignment_ref":waiting_assignment,"path":path}));
+        if out.len() == 8 {
+            break;
+        }
+    }
     Ok(out)
 }
 /// The owner's write denials in force (lifted ones excluded).
@@ -609,7 +741,9 @@ pub(crate) fn write_conflict(db: &Connection, task: &str) -> CoreResult<Option<V
                 .filter(|b| paths.iter().any(|a| overlaps(a, b)))
                 .collect();
             if !held.is_empty() {
-                return Ok(Some(json!({"node":node,"holder_task":h.task,"paths":held})));
+                let mut conflict = json!({"node":node,"paths":held});
+                h.identify(&mut conflict);
+                return Ok(Some(conflict));
             }
         }
     }
@@ -723,19 +857,7 @@ pub fn claim_obstacles_tx(
                 (!held.is_empty()).then_some((h, held))
             });
             if let Some((h, held)) = holder {
-                let holder_role: Option<String> = match &h.assignment {
-                    Some(a) => db
-                        .query_row(
-                            "SELECT role FROM runtime_nodes WHERE task_id=? AND assignment_ref=?",
-                            (&h.task, a),
-                            |r| r.get(0),
-                        )
-                        .optional()?,
-                    None => None,
-                };
-                item["holder_task"] = json!(h.task);
-                item["holder_assignment"] = json!(h.assignment);
-                item["holder_role"] = json!(holder_role);
+                h.identify(&mut item);
                 item["paths"] = json!(held);
                 json!("held")
             } else if let Some(w) = pending.iter().find(|w| {
@@ -751,6 +873,7 @@ pub fn claim_obstacles_tx(
                     })
             }) {
                 item["holder_task"] = w["task_id"].clone();
+                item["holder_assignment"] = w["assignment_ref"].clone();
                 json!("access_wait")
             } else {
                 json!("claimable")
@@ -962,10 +1085,16 @@ fn grant_tx(db: &Transaction<'_>, w: &Value, paths: &[String]) -> CoreResult<Val
 }
 fn resolve_tx(db: &Transaction<'_>, w: &mut Value, reason: Option<&str>) -> CoreResult<()> {
     let paths = strings(&w["paths"])?;
-    let decision = match reason {
+    let mut decision = match reason {
         Some(r) => json!({"status":"denied","reason":r,"request_id":w["request_id"]}),
         None => grant_tx(db, w, &paths)?,
     };
+    if matches!(reason, Some("active_writer_conflict" | "access_deadlock")) {
+        let holders = access_holders(db, w, &paths)?;
+        if !holders.is_empty() {
+            decision["shared_file_holders"] = json!(holders);
+        }
+    }
     event_tx(
         db,
         waits::field(w, "task_id")?,
@@ -1014,21 +1143,27 @@ pub fn request_access_tx(
             waits::check_mutation_tx(db, task, &assignment)?;
             let reason = predicate_tx(db, &w, paths)?;
             if reason == Some("active_writer_conflict") {
+                w["paths"] = json!(paths.iter().map(|path| canonical(path)).collect::<Vec<_>>());
                 w["reason"] = json!(reason);
                 w["retry_attempt"] = json!(0);
                 w["retry_at"] = json!((chrono::Utc::now() + chrono::Duration::seconds(1))
                     .to_rfc3339_opts(chrono::SecondsFormat::Micros, false));
                 waits::change_tx(db, &mut w)?;
-                Ok(
-                    json!({"status":"pending","wait_id":w["wait_id"],"reason":reason,"complete":true}),
-                )
+                let mut reply = json!({"status":"pending","wait_id":w["wait_id"],"reason":reason,"complete":true});
+                let holders = access_holders(db, &w, paths)?;
+                if !holders.is_empty() {
+                    reply["shared_file_holders"] = json!(holders);
+                }
+                Ok(reply)
             } else if let Some(reason) = reason {
                 // A denial is delivered through the same retained worker session,
                 // never a user question or an OS permission escalation.
                 resolve_tx(db, &mut w, Some(reason))?;
-                Ok(
-                    json!({"status":"pending","request_id":w["request_id"],"wait_id":w["wait_id"],"reason":reason,"complete":true}),
-                )
+                let mut reply = json!({"status":"pending","request_id":w["request_id"],"wait_id":w["wait_id"],"reason":reason,"complete":true});
+                if let Some(holders) = w["access_decision"].get("shared_file_holders") {
+                    reply["shared_file_holders"] = holders.clone();
+                }
+                Ok(reply)
             } else {
                 let mut decision = grant_tx(db, &w, paths)?;
                 decision["complete"] = json!(true);

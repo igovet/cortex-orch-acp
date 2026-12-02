@@ -669,7 +669,7 @@ describe("Git on real data", () => {
   it("offers Git initialization only after the helper confirms no repository", async () => {
     const s = machine([]);
     const answer = s.answers["machine.call"]!;
-    let finish!: (value: unknown) => void;
+    let finish: ((value: unknown) => void) | undefined;
     s.answers["machine.call"] = message => {
       const {op} = message as {op:string};
       if (op === "repo.snapshot") return new Promise(resolve => {finish = resolve;});
@@ -677,13 +677,16 @@ describe("Git on real data", () => {
       return answer(message);
     };
     await open(s, `/m/${LOCAL_MACHINE_ID}/p/p/git`);
-    await new Promise(resolve => setTimeout(resolve, 60));
-    expect(document.querySelector("main")?.textContent).toContain("No Git record for this project");
+    await vi.waitFor(() => {
+      expect(finish).toBeDefined();
+      expect($('main [role="status"]')?.textContent).toContain("Loading repository…");
+    });
     expect(button("Create empty repository")).toBeUndefined();
-    finish({ok:true,result:{...repo,hasGit:false}});
-    await settled();
-    expect(document.querySelector("main")?.textContent).toContain("This project has no Git repository");
-    expect(button("Create empty repository")).toBeDefined();
+    finish!({ok:true,result:{...repo,hasGit:false,openBranch:"",defaultBranch:""}});
+    await vi.waitFor(() => {
+      expect($("main")?.textContent).toContain("This project has no Git repository");
+      expect(button("Create empty repository")).toBeDefined();
+    });
   });
 });
 
@@ -1200,6 +1203,22 @@ describe("messages on real data", () => {
     expect(all(".timeline .mine").map(m => m.textContent?.trim())).toEqual(["Mind the race"]);
   });
 
+  it("shows queued guidance only in its worker feed, not the coordinator queue", async () => {
+    const guidance = { id:"g", taskId:"task-1", workerId:"w1", text:"Worker guidance", mode:"send_now" as const, delivery:"queued" as const, at:null, deliveredAt:null, failure:null, attachments:[] };
+    const coordinator = { ...guidance, id:"q", workerId:null, text:"Coordinator note", mode:"queue" as const };
+    const s = machine(undefined, [worker({ activity:[{sequence:1,kind:"message",text:"Worker guidance",messageId:"g",at:null}] })]);
+    const base = s.answers["machine.call"]!;
+    s.answers["machine.call"] = message => (message as {op:string}).op === "product.read"
+      ? {ok:true,result:{tasks:{},sprints:[],messages:[guidance,coordinator]}} : base(message);
+    await open(s, TASK);
+    expect($(".queue")?.textContent).toContain("Coordinator note");
+    expect($(".queue")?.textContent).not.toContain("Worker guidance");
+    dispose?.(); document.body.innerHTML = "";
+    await open(s, `${TASK}/workers/w1/live`);
+    expect($(".livepane")?.textContent).toContain("Worker guidance");
+    expect($(".livepane")?.textContent).not.toContain("Coordinator note");
+  });
+
   it("targets a worker safe point, never generic coordinator steering", async () => {
     const s = machine(undefined, [worker({})]);
     await open(s, `${TASK}/workers/w1`);
@@ -1287,6 +1306,54 @@ describe("new task on real data", () => {
     button("Save draft")!.click();
     await settled();
     expect(s.calls.find(c => c.operation === "tasks.create")?.message).toMatchObject({ payload: { settings: { model: codexRoute, effort: "low" } } });
+  });
+
+  it.each(["Save draft", "Start now", "Create the task"])("saves a manual title on the first write through %s", async action => {
+    const s = machine([]);
+    s.answers["capabilities.get"] = () => capabilitiesWire(OFFERED, 17);
+    const knowledge = action === "Create the task";
+    const answer = s.answers["machine.call"]!;
+    s.answers["machine.call"] = message => (message as { op: string }).op === "workflow.describe"
+      ? {ok:true,result:{description:"/harvest Upload retries"}}
+      : answer(message);
+    await open(s, knowledge ? `/m/${LOCAL_MACHINE_ID}/p/p/knowledge` : NEW);
+    if (knowledge) button("Collect knowledge…")!.click();
+    await settled();
+    expect($('[aria-label="Task title (optional)"]')).not.toBeNull();
+    type("Task title (optional)", "  Check paging 📝  ");
+    type(knowledge ? "Scope, optional" : "Describe the task", "Upload retries");
+    button(action)!.click();
+    await settled();
+
+    const writes = s.calls.filter(c => c.operation === "tasks.create");
+    expect(writes).toHaveLength(1);
+    expect(writes[0].message).toMatchObject({ payload: {
+      draftTitle: "Check paging 📝",
+      description: knowledge ? "/harvest Upload retries" : "Upload retries",
+    } });
+    expect(s.calls.filter(c => c.operation === "tasks.start")).toHaveLength(action === "Start now" ? 1 : 0);
+    const titleActions = s.calls.filter(c => c.operation === "machine.call" && (c.message as {op:string}).op === "product.task")
+      .map(c => (c.message as {params:{action:string}}).params.action);
+    expect(titleActions).not.toContain("generate_title");
+    expect(titleActions).not.toContain("rename");
+  });
+
+  it.each([16, 17])("keeps background naming for an untitled draft with wire 1.%s", async minor => {
+    const s = machine([]);
+    s.answers["capabilities.get"] = () => capabilitiesWire(OFFERED, minor);
+    await open(s, NEW);
+    const title = $('[aria-label="Task title (optional)"]');
+    expect(!!title).toBe(minor === 17);
+    if (title) type("Task title (optional)", "   ");
+    type("Describe the task", "Name a draft automatically");
+    button("Save draft")!.click();
+    await settled();
+    const writes = s.calls.filter(c => c.operation === "tasks.create");
+    expect(writes).toHaveLength(1);
+    expect(writes[0].message).not.toHaveProperty("payload.draftTitle");
+    expect(s.calls.filter(c => c.operation === "machine.call" && (c.message as {op:string}).op === "product.task")
+      .map(c => (c.message as {params:{action:string}}).params.action)).toContain("generate_title");
+    expect(s.calls.some(c => c.operation === "tasks.start")).toBe(false);
   });
 
   it("Start now creates the task and starts it", async () => {

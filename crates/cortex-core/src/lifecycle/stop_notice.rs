@@ -26,6 +26,7 @@ pub const KINDS: &[&str] = &[
     "worker_failure_not_retryable",
     "worker_retry_limit",
     "worker_stopped_by_owner",
+    "worker_stopped_by_coordinator",
     "no_runnable_nodes",
     "native_continuation_unavailable",
     "assignment_worktree_",
@@ -463,6 +464,13 @@ pub fn explain_tx(db: &Transaction<'_>, task: &str, blocker: &str, ru: bool) -> 
                 }
             }
             match b {
+                "worker_stopped_by_coordinator" => {
+                    recommended = None;
+                    l(
+                        "The coordinator stopped a worker to change the plan.",
+                        "Координатор остановил воркера, чтобы изменить план.",
+                    )
+                }
                 "worker_stopped_by_owner" => {
                     recommended = None;
                     cont = l(

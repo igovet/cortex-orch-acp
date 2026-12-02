@@ -1,8 +1,8 @@
 import { createEffect, createMemo, createSignal, createUniqueId, For, on, onCleanup, Show, type JSX } from "solid-js";
-import { capabilityOf, type Attachment, type Check, type WorkspaceCommand } from "@cortex/workspace-domain";
+import { acceptedVersionSuffix, capabilityOf, FEATURES, type Attachment, type Check, type WorkspaceCommand } from "@cortex/workspace-domain";
 import { draftNotice, WRITING_CHANGES } from "./copy";
 import { autoGrow } from "./autogrow";
-import { EditTask } from "./task-edit";
+import { EditTask, InitialTaskTitle } from "./task-edit";
 import { CommitDialog, PullDialog, UpdateDialog } from "./git-actions";
 import { createAttachments, createDictation, MessageComposer } from "./composer";
 import { useWs } from "./ctx";
@@ -35,7 +35,7 @@ export type WsDialog =
   | { kind: "confirm"; title: string; note: string; action: string; danger?: boolean; pending?: () => string | undefined; go: () => boolean | Promise<boolean> }
   | { kind: "prompt"; title: string; label: string; value?: string; hint?: string; action: string; optional?: boolean; go: (text: string) => boolean | Promise<boolean> }
   /** A description of work, written in the shared composer: the plane creates the task, nothing starts it. */
-  | { kind: "describe"; title: string; label: string; placeholder: string; effect: string; send: string; optional?: boolean; settings: Parameters<ReturnType<typeof useWs>["route"]>[0]; go: (text: string, run: ReturnType<typeof useWs>["run"]) => boolean | Promise<boolean> }
+  | { kind: "describe"; title: string; label: string; placeholder: string; effect: string; send: string; optional?: boolean; settings: Parameters<ReturnType<typeof useWs>["route"]>[0]; go: (text: string, run: ReturnType<typeof useWs>["run"], draftTitle: string) => boolean | Promise<boolean> }
   | { kind: "add-machine" } | { kind: "add-project" } | { kind: "add-connection" } | { kind: "clear-old" }
   | { kind: "attachment"; file: Attachment };
 type Of<K extends WsDialog["kind"]> = Extract<WsDialog, { kind: K }>;
@@ -124,9 +124,11 @@ function Changes(props: { d: Of<"changes">; onClose: () => void }) {
   const [sending, setSending] = createSignal(false);
   const send = async () => {
     if (changed() || sending() || !text().trim() || files.busy()) return;
+    const prepared = files.prepare(text());
+    if (!prepared) return;
     setSending(true);
     try {
-      const receipt = await ws.run({ type: "request_changes", taskId: props.d.taskId, text: text(), attachments: files.files(), now: ws.store.clock() });
+      const receipt = await ws.run({ type: "request_changes", taskId: props.d.taskId, ...prepared, now: ws.store.clock() });
       if (receipt.ok) { props.d.sent?.(); props.onClose(); }
     } finally { setSending(false); }
   };
@@ -294,7 +296,7 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
       </Show>
       <div class="pre">
         <Show when={!pending()} fallback={<div class="chk"><I n="eye" s={14} class="faint" /><span>Result v{t().result?.version} is accepted as your decision when you confirm</span><span class="src">Not accepted yet</span></div>}>
-          <div class="chk"><I n="check-circle" s={14} class={hasOpen() ? "st-warn" : "st-ok"} /><span>Result v{a()?.version} accepted {a()?.automatic ? "automatically" : "by you"}{hasOpen() ? ", with open checks" : ""}</span><span class="src">{a()?.at != null ? clock(a()!.at!) : ""}</span></div>
+          <div class="chk"><I n="check-circle" s={14} class={hasOpen() ? "st-warn" : "st-ok"} /><span>Result{acceptedVersionSuffix(a())} accepted {a()?.automatic ? "automatically" : "by you"}{hasOpen() ? ", with open checks" : ""}</span><span class="src">{a()?.at != null ? clock(a()!.at!) : ""}</span></div>
         </Show>
         <Show when={!same()}>
         <Show when={behind() !== null} fallback={<div class="chk"><I n="help" s={14} class="faint" /><span>Not compared with <span class="mono">{target()}</span> yet</span></div>}>
@@ -509,14 +511,19 @@ function Prompt(props: { d: Of<"prompt">; onClose: () => void }) {
 
 /** A request that becomes a task, such as collecting project knowledge: the shared composer, text only, on the machine's default route. */
 function Describe(props: { d: Of<"describe">; onClose: () => void }) {
+  const ws = useWs();
   const request = createRequestFeedback();
   const [text, setText] = createSignal(""), [busy, setBusy] = createSignal(false);
+  const [title, setTitle] = createSignal("");
   const files = createAttachments(), mic = createDictation();
   const why = () => busy() ? "Creating the task" : props.d.optional || text().trim() ? undefined : "Describe it first";
-  const go = () => { if (why()) return; setBusy(true); void Promise.resolve(props.d.go(text(), request.run)).then(done => { setBusy(false); if (done) props.onClose(); }); };
+  const go = () => { if (why()) return; setBusy(true); void Promise.resolve(props.d.go(text(), request.run, title().trim())).then(done => { setBusy(false); if (done) props.onClose(); }); };
   return <>
     <Head title={props.d.title} close="Cancel" onClose={props.onClose} />
     <div class="dlg-b">
+      <Show when={ws.store.mode === "real" && ws.can(FEATURES.initialTaskTitle)}>
+        <InitialTaskTitle value={title()} onInput={setTitle} disabled={busy()} />
+      </Show>
       <MessageComposer class="mc-inline" label={props.d.label} placeholder={props.d.placeholder} text={text()} onText={setText} files={files} mic={mic} autofocus
         effect={props.d.effect} attachOff="This request is text only. Add files to the task once it is created." route={<TaskRoute settings={props.d.settings} />}
         send={{ label: props.d.send, needs: "create_task", why: why(), go }} />

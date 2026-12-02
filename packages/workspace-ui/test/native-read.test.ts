@@ -29,6 +29,70 @@ function fixture() {
   return { s, p: createRealPort({ transport: s.transport, actorId: "native", registry: true }) };
 }
 describe("native read path", () => {
+  it("only requests full text on demand and refuses a different task or edit version", async () => {
+    const { s, p } = fixture();
+    const description = "Ж🌱".repeat(60_000);
+    const original = s.answers["native.query"]!;
+    let detail = { taskId: "task-1", version: "1", description };
+    s.answers["native.query"] = raw => {
+      const m = raw as { operation: string };
+      const reply = original(raw) as Record<string, unknown>;
+      if (m.operation !== "tasks.description") return reply;
+      expect(raw).toMatchObject({ projectId: "p", payload: { id: "task-1" } });
+      return { ...reply, data: { type: "task_description", value: detail } };
+    };
+    await p.query("capabilities.get", {});
+    await p.query("project.snapshot", {});
+    const asked = () => s.calls.filter(call => (call.message as { operation?: string }).operation === "tasks.description").length;
+    expect(asked()).toBe(0);
+    expect(await p.readTaskDescription!("p", "task-1", "1") === description).toBe(true);
+    expect(asked()).toBe(1);
+    detail = { ...detail, version: "2" };
+    await expect(p.readTaskDescription!("p", "task-1", "1")).rejects.toThrow("could not be confirmed");
+    detail = { ...detail, taskId: "different" };
+    await expect(p.readTaskDescription!("p", "task-1")).rejects.toThrow("could not be confirmed");
+  });
+  it("does not let a delayed full facts reply replace newer board settings or acceptance", async () => {
+    const { s, p } = fixture();
+    let version = "1", release!: () => void, started!: () => void;
+    let hold = false;
+    const began = new Promise<void>(resolve => { started = resolve; });
+    const product = (v: string) => ({ tasks: { "task-1": {
+      settings: { model: v === "1" ? "opus" : "astra", effort: "high", mode: "guarded", language: "en" },
+      acceptance: { version: `5900${v}`, displayVersion: Number(v), digest: v },
+    } }, sprints: [] });
+    s.answers["service.capabilities"] = () => ({ methods: ["native.query", "native.board", "machine.call", "executions.control"], machine: true });
+    s.answers["native.board"] = () => ({ protocol: { major: 2, mapping: 2 }, projectId: "p", generation: "generation",
+      version, highWatermark: version, data: { type: "board", value: { items: [wireTask({ version, executionId: "e" })], nextCursor: null, highWatermark: version } } });
+    s.answers["machine.call"] = raw => {
+      const { op } = raw as { op: string };
+      if (op === "repo.snapshot") return { ok: true, result: null };
+      if (op === "workers") return { ok: true, result: [] };
+      const value = { ok: true, result: product(version) };
+      if (op === "product.read" && hold) {
+        hold = false;
+        return new Promise(resolve => { release = () => resolve(value); started(); });
+      }
+      return value;
+    };
+    await p.query("capabilities.get", {});
+    await p.query("project.snapshot", {});
+    await p.query("project.facts", {});
+    hold = true;
+    const pending = p.query("project.facts", { projectId: "p", fresh: true, git: false });
+    await began;
+    version = "2";
+    try {
+      await p.query("project.snapshot", { projectId: "p" });
+      const [board] = await p.query("project.facts", { projectId: "p" });
+      expect(board.overlays["task-1"]).toMatchObject({ settings: { model: "astra" }, acceptance: { version: "59002", displayVersion: 2, digest: "2" } });
+      release();
+      const [old] = await pending;
+      expect(old.overlays["task-1"]).toMatchObject({ settings: { model: "opus" }, acceptance: { version: "59001", displayVersion: 1, digest: "1" } });
+      expect(old.readOrder).toBeLessThan(board.readOrder!);
+    } finally { release(); }
+  });
+
   it("publishes a 31-task board without waiting for cold conversation reads or showing a loading issue", async () => {
     const { s, p } = fixture();
     s.answers["service.capabilities"] = () => ({ methods: ["native.query", "native.board"] });
@@ -401,6 +465,31 @@ describe("native read path", () => {
       expect(updates.some(u => u.kind === "refresh")).toBe(false);
     } finally { stop(); }
   });
+  it("does not fetch unopened pane history even without the follow transport", async () => {
+    const {s,p} = fixture();
+    const board = { protocol:{major:2,mapping:2},projectId:"p",generation:"generation",version:"2",highWatermark:"3",
+      data:{type:"board",value:{items:[
+        wireTask({executionId:"shown",executionState:"running"}),
+        wireTask({taskId:"hidden",executionId:"hidden",executionState:"running"}),
+      ],nextCursor:null,highWatermark:"3"}} };
+    s.answers["service.capabilities"] = () => ({methods:["native.query","native.board"]});
+    s.answers["capabilities.get"] = () => capabilitiesWire(["capabilities.get","project.snapshot","history.page"],11);
+    s.answers["native.board"] = () => board;
+    s.answers["native.query"] = () => ({...board,data:{type:"history",value:{items:[historyRow(0,"assistant","Retained reply")],
+      nextCursor:null,highWatermark:"1",tailCursor:"tail-1"}}});
+    const historyTargets = () => s.calls.filter(c=>c.operation==="native.query")
+      .map(c=>(c.message as {payload: {target: string}}).payload.target);
+    p.declareConversationViews();
+    const stop = p.subscribe(()=>{});
+    let release = () => {};
+    try {
+      await p.query("capabilities.get",{});
+      await p.query("project.snapshot",{});
+      expect(historyTargets()).toEqual([]);
+      release = p.interest!("p","facts","task-1",true);
+      await vi.waitFor(()=>expect(historyTargets()).toEqual(["task-1"]));
+    } finally {release();stop();}
+  });
   it("subscribes only for the open conversation, gates pages on the board and recovers a missed cursor", async () => {
     const {s,p} = fixture();
     const running = wireTask({executionId:"execution",executionState:"running"});
@@ -411,8 +500,16 @@ describe("native read path", () => {
     s.answers["capabilities.get"] = () => capabilitiesWire(["capabilities.get","project.snapshot","history.page","decisions.list"],13);
     s.answers["native.board"] = () => board;
     s.answers["decisions.list"] = () => ({items:[],nextCursor:null,highWatermark:"0",decisionRevision:revision});
-    s.answers["native.query"] = () => ({...board,data:{type:"history",value:{items:[historyRow(4,"assistant","Fallback")],
-      nextCursor:null,highWatermark:"5",decisionRevision:revision,tailCursor:"tail-5"}}});
+    s.answers["native.query"] = raw => {
+      const { operation, payload } = raw as {operation: string; payload: {cursor: string | null}};
+      if (operation === "history.earlier") {
+        return {...board,data:{type:"history",value:{items:[historyRow(0,"assistant","First delivered")],
+          nextCursor:null,highWatermark:"1",decisionRevision:revision,tailCursor:"tail-1"}}};
+      }
+      expect(payload.cursor).toBe("tail-2");
+      return {...board,data:{type:"history",value:{items:[historyRow(4,"assistant","Fallback")],
+        nextCursor:null,highWatermark:"5",decisionRevision:revision,tailCursor:"tail-5"}}};
+    };
     const end = vi.fn(), follow = vi.fn<NonNullable<typeof s.transport.followHistory>>(() => end);
     s.transport.followHistory = follow;
     const updates: PortUpdate[] = [], stop = p.subscribe(u=>updates.push(u));
@@ -429,14 +526,15 @@ describe("native read path", () => {
       await p.query("project.snapshot",{});
       await vi.waitFor(()=>expect(follow).toHaveBeenCalledTimes(1));
       const [request, receive] = follow.mock.calls[0];
-      expect(request).toMatchObject({projectId:"p",taskId:"task-1",executionId:"execution",generation:"generation",cursor:null});
-      receive(packet("3",null,1,"First delivered"));
-      await vi.waitFor(()=>expect(transcript()).toContain("First delivered"));
+      expect(request).toMatchObject({projectId:"p",taskId:"task-1",executionId:"execution",generation:"generation",cursor:"tail-1"});
+      expect(transcript()).toContain("First delivered");
       receive(packet("5","tail-1",2,"Awaiting the board"));
       expect(transcript()).not.toContain("Awaiting the board");
       s.send({type:"native_delta",...delta()});
       await vi.waitFor(()=>expect(transcript()).toContain("Awaiting the board"));
-      expect(s.calls.filter(c=>c.operation==="native.query")).toHaveLength(0);
+      expect(s.calls.filter(c=>c.operation==="native.query").map(c=>c.message)).toEqual([
+        expect.objectContaining({operation:"history.earlier",payload:expect.objectContaining({cursor:null,limit:request.limit})}),
+      ]);
       release();
       expect(end).toHaveBeenCalledTimes(1);
       receive(packet("6","tail-2",3,"Retired view"));
@@ -444,7 +542,7 @@ describe("native read path", () => {
       release = p.interest!("p","facts","task-1",true);
       expect(follow.mock.calls[1][0].cursor).toBe("tail-2");
       follow.mock.calls[1][1](packet("6","different-cursor",4,"Untrusted row"));
-      await vi.waitFor(()=>expect(s.calls.some(c=>c.operation==="native.query")).toBe(true));
+      await vi.waitFor(()=>expect(transcript()).toContain("Fallback"));
       expect(transcript()).not.toContain("Untrusted row");
     } finally {release();stop();}
   });

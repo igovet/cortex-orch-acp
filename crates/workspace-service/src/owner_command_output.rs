@@ -69,11 +69,16 @@ pub(crate) fn coordinator_marker(
         )
         .optional()?;
     if let Some((attempt, operation)) = binding {
-        let update = json!({
+        let mut update = json!({
             "sessionUpdate":"tool_call", "toolCallId":format!("cortex-broker:{attempt}:{reference}"),
             "title":format!("mcp__cortex__{operation}"), "kind":"execute", "status":status,
             "commandOutputRef":{"attemptId":attempt,"toolCallRef":reference}
         });
+        if status == "failed" {
+            update["_meta"]["cortexToolFailure"] = json!({
+                "code":"broker_command_failed","reason":"see_retained_command_receipt","role":"orchestrator"
+            });
+        }
         db.execute(
             "INSERT INTO host_updates(session_id,seq,update_json,created_at)
              SELECT s.session_id, max(
@@ -650,7 +655,7 @@ mod tests {
                 coordinator_marker(db, "runtime", "coordinator", "native-command:git", "completed")?;
                 lifecycle::event_tx(db, "runtime", "NATIVE_COMMAND_STARTED",
                     json!({"ref":coordinator_ref,"channel_id":"coordinator"}))?;
-                coordinator_marker(db, "runtime", "coordinator", coordinator_ref, "completed")?;
+                coordinator_marker(db, "runtime", "coordinator", coordinator_ref, "failed")?;
                 let (session, raw): (String, String) =
                     db.query_row("SELECT session_id,update_json FROM host_updates", [], |r| {
                         Ok((r.get(0)?, r.get(1)?))
@@ -662,6 +667,7 @@ mod tests {
                     json!({"attemptId":"xa_coordinator","toolCallRef":coordinator_ref})
                 );
                 assert!(v.get("rawOutput").is_none());
+                assert_eq!(v["_meta"]["cortexToolFailure"]["code"], "broker_command_failed");
                 assert_eq!(
                     db.query_row("SELECT count(*) FROM host_updates", [], |r| r
                         .get::<_, i64>(0))?,

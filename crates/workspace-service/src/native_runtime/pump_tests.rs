@@ -204,6 +204,10 @@ async fn a_step_held_by_another_tasks_writer_waits_until_the_holding_ends() {
         .unwrap()
         .unwrap());
     assert_eq!(count(runtime.clone()).await, "1:holder");
+    let ended = runtime.host.executor.read(|db| Ok(db.query_row(
+        "SELECT count(*) FROM runtime_events WHERE task_id='waiting' AND type='NATIVE_WRITE_CONFLICT_WAIT_ENDED'",
+        [], |r| r.get::<_, i64>(0))?)).unwrap().await.unwrap().unwrap();
+    assert_eq!(ended, 1);
     // Nothing held: no wait at all.
     let (_cancel, cancelled) = watch::channel(false);
     let owner = runtime
@@ -229,6 +233,17 @@ async fn a_step_held_by_another_tasks_writer_waits_until_the_holding_ends() {
         .wait_for_write_holding("waiting", &owner, &cancelled)
         .await
         .unwrap());
+    // Simulate reopening after the holder released while this driver was down.
+    runtime.host.executor.write(|db| {
+        cortex_core::lifecycle::event_tx(db, "waiting", "NATIVE_WRITE_CONFLICT_WAITING",
+            json!({"node":"reset","holder_task":"holder","paths":["test"]}))?;
+        Ok(())
+    }).unwrap().await.unwrap().unwrap();
+    assert!(!runtime.wait_for_write_holding("waiting", &owner, &cancelled).await.unwrap());
+    let ended = runtime.host.executor.read(|db| Ok(db.query_row(
+        "SELECT count(*) FROM runtime_events WHERE task_id='waiting' AND type='NATIVE_WRITE_CONFLICT_WAIT_ENDED'",
+        [], |r| r.get::<_, i64>(0))?)).unwrap().await.unwrap().unwrap();
+    assert_eq!(ended, 2);
     runtime.shutdown().await;
     drop(runtime);
     std::fs::remove_dir_all(root).unwrap();

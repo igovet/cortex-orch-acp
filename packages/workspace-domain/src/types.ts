@@ -120,7 +120,7 @@ export type Result = { kind?: "answer" | "work" | "unknown"; acceptanceAvailable
 /** `failed` and `cancelled` are runtime ends. Neither is Done: Done is an owner decision. */
 export type TaskStatus = "draft" | "working" | "needs_you" | "stopping" | "paused" | "review" | "ready_to_merge" | "done" | "closed_unverified" | "failed" | "cancelled";
 /** Exactly what the owner accepted. `open` keeps the checks that had not passed, so an override can never read as a clean pass. */
-export type Acceptance = { automatic?: boolean; version: number; digest: string; at?: number | null; open?: { failed: number; not_run: number; unverified: number } | null };
+export type Acceptance = { automatic?: boolean; version: string | number; displayVersion?: number; digest: string; at?: number | null; open?: { failed: number; not_run: number; unverified: number } | null };
 /** `url`: the address GitHub CLI reported for a pull request, recorded only when it is https on the repository's remote host. */
 export type Integration = { worktreeCleanup?: string; method: "squash" | "pr" | "commit"; targetBranch: string; digest: string; automatic?: boolean; committed?: boolean; mock?: true; message?: string; title?: string; draft?: boolean; url?: string };
 /** One side of a conflict block as the three-way view shows it. `hit` lists the lines that differ. */
@@ -178,6 +178,8 @@ export type Task = {
   /** Current accepted plan for the bound execution, when supplied by the service. */
   workerPlan?: TaskSession["plan"];
   id: string; projectId: string; sprintId: string | null; description: string;
+  /** Present when the board omits the saved text; the preview is never editable. */
+  descriptionPreview?: string;
   /** Service-created sprint planner, even before planningTaskId is linked. Not sprint membership. */
   planningSprintId?: string;
   /** A detached planner stays in history, not in the project's ordinary task lists. */
@@ -226,6 +228,8 @@ export type Task = {
   observedPhase?: string; warnings?: string[]; automaticContinuation?: AutomaticContinuation;
   /** Display-only file wait; separate from issue, which can be replaced by a pending decision. */
   filesWait?: { message: string | null; holder?: { holderTaskId: string; releaseTarget: string } };
+  /** Assignment-local waits reconstructed from durable runtime events. */
+  orchestrationWaits?: { node: string | null; revision: number; assignmentRef: string | null; reason: string; nextActor: string; resumeWhen: string; recheckAt?: string | null }[];
   /** Confirmed runtime route, separate from editable task settings. */
   coordinatorRoute?: { model: string; effort: string } | null;
   /** The owner's `deny-write` paths in force for this task (runtime facts), with when each was set; Remove lifts one. */
@@ -358,6 +362,7 @@ export type CommandOutput = {
 export type Activity = {
   sequence: number; text: string; error?: boolean; kind: ActivityKind; at: number | null; mock?: true;
   code?: string; note?: string; toolCallRef?: string; commandOutputRef?: CommandOutputRef;
+  verificationRun?: string; verificationIndex?: number | null; verificationRevision?: number | null;
   rows?: { icon: "file" | "search"; code: string; note: string }[];
   /** The call's input and output as the machine recorded them, shown when the owner opens the step. */
   args?: string;
@@ -395,6 +400,10 @@ export type ExternalJobWait = {
 };
 export type Worker = {
   externalWait?: ExternalJobWait;
+  /** A current host resource wait matched to this exact assignment by the app. */
+  resourceWait?: string;
+  /** A current assignment-local owner, provider or external wait. */
+  waitLabel?: string;
   id: string; taskId: string; executionId: string; role: string; status: WorkerStatus;
   /** Owner-facing metadata from the service; role remains the stable machine identity. */
   roleLabel?: string; competencies?: string[];
@@ -425,7 +434,11 @@ export type Worker = {
   /** The dead-end kind a worker named when it reported its assignment failed (for example `tool_unavailable`). */
   blockerKind?: string;
   /** Why a worker without a result ended: the owner stopped it, the coordinator cancelled it (replan), or its engine session was lost. Absent when not recorded. */
-  endedReason?: "stopped_by_owner" | "cancelled_by_coordinator" | "worker_lost";
+  endedReason?: "stopped_by_owner" | "stopped_by_coordinator" | "cancelled_by_coordinator" | "worker_lost";
+  /** Recorded reason for an explicit coordinator stop of this attempt. */
+  stopReason?: string;
+  /** The session or a supervised command could not be confirmed stopped. */
+  stopUnconfirmed?: boolean;
 };
 export type Delivery = "queued" | "sending" | "recorded" | "delivered" | "failed" | "unverified" | "withdrawn";
 export type Attachment = { name: string; mimeType: string; data: string };
@@ -517,11 +530,19 @@ export type RepoCheckout = {
   id: string; projectId: string; kind: "main" | "worktree"; branch: string; path: string; taskId: string | null; label: string | null;
   base: string; upstream?: string; ahead: number; behind: number; behindOf: Record<string, number>; files: GitFile[]; draft: string;
   sources: Record<string, string>; updateConflict: MergeSeed | null;
+  /** Git still lists this worktree, but the original checkout is unavailable. */
+  unavailable?: boolean;
   /** A merge or rebase stopped in this checkout, as Git records it; absent or null when none is. */
   operation?: CheckoutOperation | null;
+  /** Whether the local service can accept explicit consent for a project Pull. */
+  pullHandoffAvailable?: boolean;
+  pullResolution?: PullResolution | null;
+  /** A bounded preview of commits reachable from this checkout's upstream but not its HEAD. */
+  incoming?: { sha: string; subject: string }[];
 };
 /** A merge or rebase stopped in a checkout: the files still in conflict and, for a rebase, the branch and commit it started from. */
 export type CheckoutOperation = { kind: "merge" | "rebase"; conflicts: string[]; branch?: string | null; origHead?: string | null; onto?: string | null };
+export type PullResolution = { conflictId: string; state: "available" | "starting" | "resolving" | "resolved" | "failed" | "cancelled"; taskId: string | null; message: string | null };
 /** The Git facts of one project. `remote` is the credential-redacted display URL, not a Git remote name. */
 export type ProjectRepo = { projectId: string; hasGit?: boolean; remote: string; tree: string[]; sources: Record<string, string>; commits: Commit[]; branches: Branch[]; checkouts: RepoCheckout[]; fetchedAt: number | null; mock?: true };
 export type ChangeScope = { id: string; label: string; sub?: string; paths: string[] };
@@ -547,7 +568,7 @@ export type WorkspaceState = {
   purged: { taskId: string; at: number; mock?: true }[];
   repos: ProjectRepo[]; reviews: TaskChanges[];
 };
-export type NewTask = { projectReleaseQualification?: import("./project-release").ProjectReleaseDesignation; releaseQualification?: ReleaseQualificationIntent; projectId: string; description: string; attachments?: AttachmentInput[]; checkout: CheckoutChoice; sprintId?: string; settings?: TaskSettings };
+export type NewTask = { projectReleaseQualification?: import("./project-release").ProjectReleaseDesignation; releaseQualification?: ReleaseQualificationIntent; projectId: string; description: string; draftTitle?: string; attachments?: AttachmentInput[]; checkout: CheckoutChoice; sprintId?: string; settings?: TaskSettings };
 /**
  * One answer of questions asked together. An answer command that carries `answers` sends every one of them at once, as the
  * one answer of their batch; its own `decisionId` and `answer` name the first of them.
@@ -628,8 +649,9 @@ export type WorkspaceCommand =
   | { type: "git_commit"; checkoutId: string; message: string; amend?: boolean; confirmed?: boolean; now?: number }
   | { type: "git_fetch"; projectId: string; now: number }
   | { type: "git_init"; projectId: string; confirmed: boolean }
-  /** Without `mode` it only fast-forwards; `merge` or `rebase` brings in remote commits the branch lacks, as the owner chose. */
-  | { type: "git_pull"; checkoutId: string; mode?: "merge" | "rebase"; now?: number }
+  /** Without `mode` it only fast-forwards. An agent launch also requires explicit confirmation. */
+  | { type: "git_pull"; checkoutId: string; mode?: "merge"; confirmed?: boolean; resolveConflicts?: boolean; now?: number }
+  | { type: "git_pull_resolve"; checkoutId: string; conflictId: string; confirmed: true }
   /** A merge or rebase stopped in the checkout: finished once its conflicts are resolved, or aborted back to where it started. */
   | { type: "git_pull_continue"; checkoutId: string; now?: number }
   | { type: "git_pull_abort"; checkoutId: string; confirmed: boolean; now?: number }

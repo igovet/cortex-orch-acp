@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { webcrypto } from "node:crypto";
 import { createRoot, createSignal } from "solid-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "solid-js/web";
@@ -31,7 +32,7 @@ function laidOut(el: HTMLTextAreaElement) {
 const lines = (n: number) => Array.from({ length: n }, (_, i) => `line ${i}`).join("\n");
 
 let dispose: (() => void) | undefined;
-afterEach(() => { dispose?.(); dispose = undefined; document.body.innerHTML = ""; vi.unstubAllGlobals(); });
+afterEach(() => { dispose?.(); dispose = undefined; document.body.innerHTML = ""; vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 function mount(initial = "") {
   const [text, setText] = createSignal(initial);
@@ -122,9 +123,55 @@ describe("autoGrow", () => {
     expect(top).toBe(40);
     expect(holder.style.minHeight).toBe("");
   });
+
+  it("does not fold a field that is at its cap again on every key of a long text", async () => {
+    const real = window.getComputedStyle.bind(window);
+    vi.spyOn(window, "getComputedStyle").mockImplementation(el => new Proxy(real(el), { get: (target, key) => key === "maxHeight" ? `${CAP}px` : Reflect.get(target, key) }));
+    const { el, set, state } = mount();
+    await tick();
+    set(lines(40));
+    expect(el.offsetHeight).toBe(CAP);
+    expect(el.style.overflowY).toBe("auto");
+    // Each measurement records the height the field had when its content was read: folded ("") means it was folded to measure.
+    const kept = el.style.height;
+    expect(kept).toBe(`${40 * LINE}px`);
+    const seen: string[] = [];
+    state.measured = () => { seen.push(el.style.height); };
+    for (let n = 41; n < 46; n++) set(lines(n));
+    expect(seen).toEqual(Array(5).fill(kept));
+    expect(el.style.overflowY).toBe("auto");
+    // Once the text no longer fills the cap it is measured, and shrinks.
+    set(lines(3));
+    expect(seen.at(-1)).toBe("");
+    expect(el.style.height).toBe(`${3 * LINE}px`);
+  });
 });
 
 describe("the fields that grow", () => {
+  it("confirms the exact checkout file before saving a retained paste", async () => {
+    vi.stubGlobal("crypto", webcrypto);
+    let dialog: { note: string; go: () => Promise<boolean> } | undefined;
+    const long = "line\r\n".repeat(900);
+    const digest = Buffer.from(await webcrypto.subtle.digest("SHA-256", new TextEncoder().encode(long))).toString("hex");
+    const save = vi.fn(async () => ({ path: `cortex-pasted-text/${digest}.txt`, size: new TextEncoder().encode(long).length, sha256: digest }));
+    const ws = { can: () => true, t: () => "", store: { uploadAttachments: () => Promise.reject(new Error("full")), canSavePastedProjectFile: () => true, savePastedProjectFile: save }, open: (d: typeof dialog) => { dialog = d; } } as unknown as Ws;
+    const root = document.body.appendChild(document.createElement("div"));
+    const Input = () => { const [text, setText] = createSignal("before "); const files = createAttachments(), mic = createDictation(); return <MessageComposer label="Input" placeholder="" text={text()} onText={setText} files={files} mic={mic} pasteTarget={{ projectId: "p", checkoutId: "p:main", taskId: "t", description: "the project folder (/project)" }} />; };
+    dispose = render(() => <WsContext.Provider value={ws}><Input /></WsContext.Provider>, root);
+    const field = root.querySelector("textarea")!; field.setSelectionRange(field.value.length, field.value.length);
+    const event = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "clipboardData", { value: { types: ["text/plain"], getData: () => long } });
+    field.dispatchEvent(event); await tick(); await tick();
+    [...root.querySelectorAll("button")].find(b => b.textContent?.includes("save the pasted text to this checkout"))!.click();
+    await tick(); await tick();
+    expect(dialog?.note).toContain(`cortex-pasted-text/${digest}.txt`);
+    expect(dialog?.note).toContain("/project");
+    expect(save).not.toHaveBeenCalled();
+    expect(await dialog!.go()).toBe(true);
+    expect(save).toHaveBeenCalledWith("p", "p:main", "t", long);
+    expect(field.value).toContain(`cortex-pasted-text/${digest}.txt`);
+    expect(field.value).toContain("before ");
+  });
   it("goes through the one helper in every creation and message form", () => {
     // Left out on purpose: the Git pane's commit box, a settings field and a one-line command paste.
     const fixed = new Set(["git.tsx", "orch-models.tsx", "orch-mcp.tsx"]);

@@ -1,8 +1,8 @@
-import { automaticQueueOf, boardPhase, deliverableWaitText, dependencyReady, descriptionLabel, isOpen, orderReasonText, plainModel, targetBranch } from "@cortex/workspace-domain";
+import { acceptedVersionSuffix, automaticQueueOf, boardPhase, deliverableWaitText, dependencyReady, descriptionLabel, isOpen, orderReasonText, plainModel, targetBranch } from "@cortex/workspace-domain";
 import type { Decision as TaskDecision, Check, CheckOutcome, EngineWeeklyUsage, HoldActor, LiveSprintGraph, Machine, OwnerHoldAction, Project, PlanningFailure, Sprint, SprintOrder, SprintOrderPending, SprintRunMode, Task, TaskStatus, Worker, WorkspaceState } from "@cortex/workspace-domain";
 import type { Scope } from "./router";
 import { share } from "./stable";
-import { plainPhase, plainReason, plainStop } from "./status-text";
+import { plainPhase, plainReason, plainStop, resourceWaitLabel } from "./status-text";
 
 export const sprintModeLabel: Record<SprintRunMode, string> = { manual: "Manual", hybrid: "Hybrid", automatic: "Automatic" };
 
@@ -117,7 +117,7 @@ const targetUnknown = (task: Pick<Task, "checkout">, target: string) => task.che
 export const readyStep = (task: Pick<Task, "checkout">, target: string, hasGit: boolean | undefined) => hasGit === false || sameBranch(task, target) || targetUnknown(task, target) ? "Ready to finish" : "Ready to merge";
 /** A task the owner closed as is. Only a result that finished review and verification (accepted, or ready on its own) reads as checked. */
 export const closedAsIs = (task: Task) => task.notVerifiedByCortex || (!task.acceptance && task.result?.automaticReady !== true) ? "Closed as is, not verified"
-  : task.acceptance ? `Closed as is, accepted v${task.acceptance.version}` : "Closed as is, verified";
+  : task.acceptance ? `Closed as is, accepted${acceptedVersionSuffix(task.acceptance)}` : "Closed as is, verified";
 /** An answer that changed no files has nothing to commit; it is closed, never reviewed again or committed. */
 export const nothingToCommit = (task: Task) => task.integrationFacts?.noChanges === true && !task.integrationFacts.commitAvailable;
 export const readyLabel = (task: Task, target: string) => task.integrationFacts?.alreadyInTarget && task.integrationFacts.targetBranch === target ? `Already in ${target}` : nothingToCommit(task) ? "Nothing to commit" : sameBranch(task, target) ? task.integrationFacts?.commitAvailable ? `Commit to ${target}` : "Review task" : targetUnknown(task, target) ? "Ready to finish" : "Ready to merge";
@@ -225,6 +225,8 @@ export type TaskView = {
   id: string; task: Task; project: Project; machine: Machine; sprint: Sprint | null;
   column: ColumnId | "archive"; unknown: boolean; fact: Fact; at: number | null;
   target: string; workers: Worker[]; running: number;
+  resourceFact?: Fact;
+  waitFact?: Fact;
   filesWait?: { text: string; link?: { taskId: string; title: string; before: string; after: string } };
   automaticFact?: Fact; liveDecision?: TaskDecision; ownerDecision?: TaskDecision; ownerIntegration?: NonNullable<Sprint["automaticQueue"]>;
 };
@@ -375,7 +377,9 @@ function statusFact(task: Task, filesWait: TaskView["filesWait"], ctx: { target:
   if (task.warnings?.includes("engine_launch_retrying")) return { text: humanStatus(task.issue, "Starting the engine again"), tone: "st-warn", icon: "hourglass" };
   if (task.spend?.retryNotBefore != null) return { text: "Waiting to retry after an engine connection failure", tone: "st-warn", icon: "hourglass" };
   // A step queued behind another task's files waits for that task and starts on its own once they are released.
-  if (filesWait && task.status === "working") return { text: filesWait.text, tone: "st-warn", icon: "hourglass" };
+  if (filesWait && task.status === "working") {
+    return { text: filesWait.text, tone: "st-warn", icon: "hourglass" };
+  }
   if (task.observedPhase === "recovery" && task.process === "live") return { text: interruptedTurn(task.issue) ? "Turn interrupted; waiting for your message" : "Stopped; waiting for your message", tone: "st-warn", icon: "pause" };
   if (task.observedPhase && task.observedPhase !== "not_started") return {text:plainPhase(task.observedPhase),tone:"st-idle"};
   if (task.conflict === "conflict") return { text: `Conflict with ${ctx.target}`, tone: "st-bad", icon: "alert" };
@@ -413,7 +417,7 @@ function statusFact(task: Task, filesWait: TaskView["filesWait"], ctx: { target:
       if (task.integrationFacts?.alreadyInTarget) return { text: `Already in ${task.integrationFacts.targetBranch}`, tone: "st-idle", icon: "check" };
       if (!task.acceptance) return { text: `${task.resolvedBy === "you" ? "Resolved by you" : "Resolved automatically"}, review v${task.result?.version ?? 1}`, tone: "st-warn", icon: "eye" };
       if (task.integration?.method === "pr") return { text: "Pull request open, not merged", tone: "st-idle", icon: "merge" };
-      return { text: `${task.acceptance.automatic ? "Automatically accepted" : "Accepted"} v${task.acceptance.version}`, tone: "st-ok" };
+      return { text: `${task.acceptance.automatic ? "Automatically accepted" : "Accepted"}${acceptedVersionSuffix(task.acceptance)}`, tone: "st-ok" };
     case "done":
       if (task.integration?.automatic) return { text: task.integration.committed === true ? `Done · Committed to ${task.integration.targetBranch}`
         : task.integration.committed === false ? `Done · Already in ${task.integration.targetBranch}` : "Done", tone: "st-idle", icon: "check" };
@@ -486,11 +490,28 @@ export function buildIndex(state: WorkspaceState, now: number, orders: ReadonlyM
         || w.stale || w.superseded || w.replacedIn !== undefined || ["completed", "failed", "cancelled"].includes(w.status))) {
         return { ...w, externalWait: { ...w.externalWait, historical: true } };
       }
+      if (phase !== "unknown" && phase !== "archive" && task.process === "live" &&
+        !w.stale && !w.superseded && w.replacedIn === undefined && task.executionId === w.executionId &&
+        (w.status === "working" || w.status === "unknown" || w.status === "pending")) {
+        const wait = task.orchestrationWaits?.find(item =>
+          item.assignmentRef === w.id || (!item.assignmentRef && item.reason === "external_outage" && item.node === w.node));
+        if (wait) {
+          if (resourceWaitLabel(wait.reason)) return { ...w, resourceWait: wait.reason };
+          const label = wait.nextActor === "owner" ? "Waiting for you"
+            : wait.reason === "external_outage" ? "Waiting for service"
+            : wait.resumeWhen === "engine_slot_released" ? "Waiting for an engine connection"
+            : wait.resumeWhen === "provider_recheck" ? "Waiting for provider capacity" : undefined;
+          if (label) return { ...w, waitLabel: label };
+        }
+      }
       return w;
     }).reverse();
     // The machine lists workers oldest first; every screen shows the newest one on top, so the order is turned once, here.
-    const running = own.filter(w => w.status === "working").length, target = targetBranch(state, task);
+    const running = own.filter(w => w.status === "working" && !w.resourceWait && !w.waitLabel).length, target = targetBranch(state, task);
     const unknown = phase === "unknown";
+    const resourceLabel = !unknown && phase !== "archive" && task.process === "live" && task.status === "working"
+      ? task.warnings?.map(resourceWaitLabel).find(Boolean) : undefined;
+    const resourceFact: Fact | undefined = resourceLabel ? { text: resourceLabel, tone: "st-warn", icon: "hourglass" } : undefined;
     let filesWait: TaskView["filesWait"];
     if (!unknown && phase !== "archive" && task.process === "live"
       && (task.status === "working" || task.status === "needs_you") && task.warnings?.includes("waiting_for_files")) {
@@ -504,6 +525,13 @@ export function buildIndex(state: WorkspaceState, now: number, orders: ReadonlyM
         filesWait = { text: humanStatus(task.filesWait ? task.filesWait.message : task.issue, "Waiting for another task to release files") };
       }
     }
+    const capacityWarning = task.warnings?.find(w => w === "waiting_for_provider_capacity" || w === "waiting_for_engine_capacity");
+    const capacityFact: Fact | undefined = !unknown && task.process === "live" && capacityWarning
+      ? { text: humanStatus(task.issue, "Waiting for an engine connection"), tone: "st-warn", icon: "hourglass" } : undefined;
+    const externalWait = task.orchestrationWaits?.find(w => w.reason === "external_outage");
+    const externalFact: Fact | undefined = !unknown && task.process === "live" && running === 0 && externalWait
+      ? { text: "Waiting for service", tone: "st-warn", icon: "hourglass" } : undefined;
+    const waitFact: Fact | undefined = resourceFact ?? capacityFact ?? (filesWait ? { text: filesWait.text, tone: "st-warn", icon: "hourglass" } : externalFact);
     const queue = automaticQueueOf(sprint);
     const ownerIntegration = !unknown && phase !== "archive" && task.status === "ready_to_merge" && queue?.kind === "owner_integration" && queue.taskId === task.id ? queue : undefined;
     // Only a real pending question or permission is actionable, not a recovery's text or coarse native "waiting" phase.
@@ -517,13 +545,13 @@ export function buildIndex(state: WorkspaceState, now: number, orders: ReadonlyM
       : STATUS_COLUMN[phase === "unknown" ? task.status : phase];
     const fact: Fact = !unknown ? ownerDecision ? { text: ownerDecision.text, tone: "st-warn", icon: ownerDecision.kind === "permission" ? "shield" : "question" }
       : ownerIntegration ? { text: humanStatus(ownerIntegration.reason), tone: "st-warn", icon: "merge" }
-      : automaticFact ?? statusFact(task, filesWait, { target, running, title, sprint, ready: id => ready(id, sprint?.runMode), pending: sprint ? pendingOf.get(task.id) ?? null : null, held: held.has(task.id) })
+      : waitFact ?? automaticFact ?? statusFact(task, filesWait, { target, running, title, sprint, ready: id => ready(id, sprint?.runMode), pending: sprint ? pendingOf.get(task.id) ?? null : null, held: held.has(task.id) })
       : machine.connection !== "connected" ? { text: `Last known: ${STATUS_WORD[task.status]}`, tone: "st-idle", icon: "help" }
       : task.status === "stopping" ? { text: "Stop not confirmed", tone: "st-warn", icon: "hourglass" }
       : replanStopping(task) ? { text: replanStopping(task)!.replace(/\..*$/, ""), tone: "st-warn", icon: "hourglass" }
       : { text: "Process state unknown", tone: "st-idle", icon: "help" };
     const seen = last.get(task.id);
-    return { id: task.id, task, project, machine, sprint, column, unknown, fact, filesWait, automaticFact, liveDecision, ownerDecision, ownerIntegration, at: task.doneAt ?? (seen ? Date.parse(seen) : task.lastConfirmedAt ?? null), target, workers: own, running };
+    return { id: task.id, task, project, machine, sprint, column, unknown, fact, filesWait, resourceFact, waitFact, automaticFact, liveDecision, ownerDecision, ownerIntegration, at: task.doneAt ?? (seen ? Date.parse(seen) : task.lastConfirmedAt ?? null), target, workers: own, running };
   });
 
   // A sprint's planning task reads only on its sprint: no list, count, badge or search below sees it.
@@ -591,6 +619,7 @@ export const awaitsOwner = (view: TaskView) => !view.unknown && (view.column ===
  *  one waits in Needs you and says it is paused. */
 export function sideWord(view: TaskView): string {
   if (automaticQueueOf(view.sprint)?.taskId === view.id && view.sprint?.automaticQueue?.needsOwner) return "Needs you";
+  if (view.column === "work" && view.waitFact) return view.resourceFact?.text ?? "Waiting";
   if (view.automaticFact) {
     if (view.task.status === "review") return "Checking";
     if (view.task.status === "ready_to_merge") return "Finishing";
@@ -647,6 +676,7 @@ export function attentionOf(view: TaskView): Decision {
  * A runtime notice (an engine that would not start, an observed phase) keeps its own words.
  */
 export function cardFact(view: TaskView): Fact {
+  if (view.column === "work" && view.resourceFact) return view.fact;
   // A current file wait takes precedence over the historical automatic continuation spinner on the card.
   if (view.column === "work" && view.filesWait && view.automaticFact?.spin)
     return { text: view.filesWait.text, tone: "st-warn", icon: "hourglass" };

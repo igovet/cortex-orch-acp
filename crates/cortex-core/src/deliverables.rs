@@ -1,19 +1,21 @@
 //! Structural validation for named sprint outputs and report provenance.
+use crate::{error::refuse, CoreError, CoreResult};
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::HashSet;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashSet};
 
 pub const MAX_ITEMS: usize = 16;
 const MAX_JSON_BYTES: usize = 8192;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Markdown,
     Json,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Output {
     pub name: String,
@@ -71,6 +73,71 @@ pub fn outputs(record: &Value) -> Option<Vec<Output>> {
     .then_some(values)
 }
 
+/// Bind every output declared by a Workspace producer to exactly one execution
+/// node.  New plans may name the outputs owned by a node in `typed_outputs`.
+/// A legacy one-node plan is unambiguous and therefore receives an inferred
+/// binding.  Multi-node plans without explicit ownership are refused before any
+/// assignment can be dispatched.
+pub fn bind_plan_outputs(db: &Connection, runtime: &str, plan: &mut Value) -> CoreResult<()> {
+    let Some(contract) = runtime_contract(db, runtime)? else { return Ok(()) };
+    let Some(declared) = outputs(&contract) else { return refuse("invalid_deliverable_contract") };
+    if declared.is_empty() { return Ok(()) }
+    bind_declared_outputs(plan, &declared)
+}
+
+fn bind_declared_outputs(plan: &mut Value, declared: &[Output]) -> CoreResult<()> {
+    let nodes = plan["tasks"].as_array().ok_or(CoreError::Refused("invalid_plan_fields"))?;
+    let mut owners: BTreeMap<Output, String> = BTreeMap::new();
+    for node in nodes {
+        let id = node["id"].as_str().ok_or(CoreError::Refused("invalid_plan_node"))?;
+        let Some(raw) = node.get("typed_outputs") else { continue };
+        let values: Vec<Output> = serde_json::from_value(raw.clone())
+            .map_err(|_| CoreError::Refused("invalid_typed_outputs"))?;
+        if values.len() > MAX_ITEMS || values.iter().any(|o| !declared.contains(o)) {
+            return refuse("deliverable_output_unknown");
+        }
+        for output in values {
+            if owners.insert(output, id.to_owned()).is_some() {
+                return refuse("deliverable_output_multiple_owners");
+            }
+        }
+    }
+    // Amendments carry the runtime's previous binding even when the model did
+    // not repeat typed_outputs. Reuse it after confirming every owner remains
+    // present in the submitted graph.
+    if owners.is_empty() {
+        if let Some(bindings) = plan.get("typed_output_bindings").and_then(Value::as_array) {
+            for binding in bindings {
+                let output: Output = serde_json::from_value(json!({
+                    "name": binding["name"], "version": binding["version"], "kind": binding["kind"]
+                })).map_err(|_| CoreError::Refused("invalid_typed_output_binding"))?;
+                let node = binding["node"].as_str().ok_or(CoreError::Refused("invalid_typed_output_binding"))?;
+                if node.starts_with('_') || !nodes.iter().any(|candidate| candidate["id"] == node) {
+                    return refuse("deliverable_output_owner_required");
+                }
+                if owners.insert(output, node.to_owned()).is_some() {
+                    return refuse("deliverable_output_multiple_owners");
+                }
+            }
+        }
+    }
+    let execution_nodes = nodes.iter().filter(|node| !node["id"].as_str().is_some_and(|id| id.starts_with('_'))).collect::<Vec<_>>();
+    if owners.is_empty() && execution_nodes.len() == 1 {
+        let id = execution_nodes[0]["id"].as_str().ok_or(CoreError::Refused("invalid_plan_node"))?;
+        for output in declared { owners.insert(output.clone(), id.to_owned()); }
+    }
+    if declared.iter().any(|output| !owners.contains_key(output)) {
+        return refuse("deliverable_output_owner_required");
+    }
+    plan["typed_output_bindings"] = serde_json::to_value(
+        declared.iter().map(|output| json!({
+            "name": output.name.clone(), "version": output.version.clone(), "kind": output.kind.clone(),
+            "node": owners[output]
+        })).collect::<Vec<_>>()
+    )?;
+    Ok(())
+}
+
 pub fn inputs(record: &Value) -> Option<Vec<Input>> {
     let values: Vec<Input> = match record.get("consumes") {
         Some(value) => serde_json::from_value(value.clone()).ok()?,
@@ -108,9 +175,48 @@ pub fn artifact(entry: &Value) -> Option<Output> {
     }
 }
 
-use crate::{store::documents::Publisher, CoreError, CoreResult, Store};
-use rusqlite::{Connection, OptionalExtension};
-use serde_json::json;
+#[derive(Deserialize)]
+struct OutputBinding {
+    node: String,
+    #[serde(flatten)]
+    output: Output,
+}
+
+/// None denotes a retained plan from before per-node ownership, or ordinary
+/// work without a producer contract. An empty list denotes a bound sibling.
+pub fn assigned_outputs(
+    db: &Connection, task: &str, revision: i64, node: &str,
+) -> CoreResult<Option<Vec<Output>>> {
+    let raw: Option<String> = db.query_row(
+        "SELECT json_extract(plan_json,'$.typed_output_bindings') FROM runtime_tasks
+         WHERE task_id=? AND revision=?", (task, revision), |row| row.get(0),
+    )?;
+    let Some(raw) = raw else { return Ok(None) };
+    let bindings: Vec<OutputBinding> = serde_json::from_str(&raw)?;
+    Ok(Some(bindings.into_iter().filter(|b| b.node == node).map(|b| b.output).collect()))
+}
+
+pub fn check_output_set(owned: &[Output], artifacts: &Value, complete: bool) -> CoreResult<()> {
+    let mut present = HashSet::new();
+    for entry in artifacts.as_array().ok_or(CoreError::Refused("invalid_deliverable_artifact"))? {
+        if entry.get("kind").is_none() && entry.get("name").is_none() && entry.get("data").is_none() {
+            continue;
+        }
+        let output = artifact(entry).ok_or(CoreError::Refused("invalid_deliverable_artifact"))?;
+        if !owned.contains(&output) {
+            return refuse("deliverable_output_wrong_node");
+        }
+        if !present.insert(output) {
+            return refuse("deliverable_output_duplicate");
+        }
+    }
+    if complete && owned.iter().any(|o| !present.contains(o)) {
+        return refuse("deliverable_output_missing");
+    }
+    Ok(())
+}
+
+use crate::{store::documents::Publisher, Store};
 
 #[derive(Debug)]
 pub struct Issue {
@@ -322,7 +428,7 @@ fn accepted_publication(
     input: &Input,
 ) -> Readiness<Publication> {
     let mut stmt = db.prepare(
-        "SELECT n.assignment_ref, r.id,e.digest,a.value,p.artifacts
+        "SELECT n.assignment_ref, r.id,e.digest,a.value,p.artifacts,n.node_id
          FROM runtime_nodes n
          JOIN reports r ON r.task_id=n.task_id AND r.kind='report' AND r.id=json_extract(n.result_json,'$.report_ref')
          JOIN editions e ON e.report_id=r.id AND e.digest=json_extract(n.result_json,'$.report_digest')
@@ -340,15 +446,19 @@ fn accepted_publication(
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     if candidates.len() > 1 {
         return blocked("deliverable_ambiguous", Some(input));
     }
-    let Some((assignment, report, sha256, entry, artifacts)) = candidates.into_iter().next() else {
+    let Some((assignment, report, sha256, entry, artifacts, node)) = candidates.into_iter().next() else {
         return blocked("deliverable_missing", Some(input));
     };
+    if assigned_outputs(db, runtime, revision, &node)?.is_some_and(|owned| !owned.contains(&input.output())) {
+        return blocked("deliverable_output_wrong_node", Some(input));
+    }
     let entry: Value = serde_json::from_str(&entry)?;
     if artifact(&entry) != Some(input.output()) {
         return blocked("deliverable_invalid_evidence", Some(input));
@@ -741,5 +851,36 @@ mod completion_gate_tests {
         assert!(ready(12, 13, true));
         add(14, "TASK_STATE_CHANGED", json!({"state":"COMPLETED"}));
         assert!(ready(12, 13, false));
+    }
+}
+
+#[cfg(test)]
+mod typed_output_binding_tests {
+    use super::*;
+
+    fn declared() -> Vec<Output> {
+        vec![Output { name: "bundle".into(), version: "1.0".into(), kind: Kind::Json }]
+    }
+
+    #[test]
+    fn legacy_single_node_plan_gets_an_inferred_owner() {
+        let mut plan = json!({"tasks":[{"id":"build"}]});
+        bind_declared_outputs(&mut plan, &declared()).unwrap();
+        assert_eq!(plan["typed_output_bindings"][0]["node"], "build");
+    }
+
+    #[test]
+    fn multi_node_plan_must_name_one_owner() {
+        let mut plan = json!({"tasks":[{"id":"build"},{"id":"verify"}]});
+        assert_eq!(bind_declared_outputs(&mut plan, &declared()).unwrap_err().code(), "deliverable_output_owner_required");
+    }
+
+    #[test]
+    fn duplicate_claims_are_refused() {
+        let mut plan = json!({"tasks":[
+            {"id":"build","typed_outputs":[{"name":"bundle","version":"1.0","kind":"json"}]},
+            {"id":"verify","typed_outputs":[{"name":"bundle","version":"1.0","kind":"json"}]}
+        ]});
+        assert_eq!(bind_declared_outputs(&mut plan, &declared()).unwrap_err().code(), "deliverable_output_multiple_owners");
     }
 }

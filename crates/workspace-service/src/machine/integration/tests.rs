@@ -9,6 +9,23 @@ use std::{fs, path::PathBuf, process::Command};
 const REPORT: &str = "# Offline reference\n\nCompleted work evidence.\n";
 const REPORT_DIGEST: &str = "75823ac83556de6d2c89fac435d243bbf7303a601c4d352687c07e366e82840c";
 
+#[test]
+fn automatic_private_worktree_handoff_requires_a_saved_separate_sprint_member() {
+    let task = "task-1";
+    let id = json!("sprint-1");
+    let separate = json!({"sprints":[{"id":"sprint-1","checkout":{"kind":"worktree","shared":false},"taskIds":["task-1"]}]});
+    assert!(super::separate_worktree_sprint_member(&separate, task, &id));
+
+    for saved in [
+        json!({"sprints":[{"id":"sprint-1","checkout":{"kind":"worktree"},"taskIds":["task-1"]}]}),
+        json!({"sprints":[{"id":"sprint-1","checkout":{"kind":"worktree","shared":true},"taskIds":["task-1"]}]}),
+        json!({"sprints":[{"id":"sprint-1","checkout":{"kind":"worktree","shared":false},"taskIds":["other"]}]}),
+        json!({"sprints":[{"id":"another-sprint","checkout":{"kind":"worktree","shared":false},"taskIds":["task-1"]}]}),
+    ] {
+        assert!(!super::separate_worktree_sprint_member(&saved, task, &id), "{saved}");
+    }
+}
+
 struct Env {
     base: PathBuf,
     root: PathBuf,

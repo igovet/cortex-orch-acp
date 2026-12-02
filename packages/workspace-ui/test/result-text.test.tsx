@@ -68,7 +68,7 @@ it("renders without Workspace and prevents navigation on every rendered anchor",
 
 const settle = async () => { for (let i = 0; i < 8; i++) await flush(); };
 
-async function mountConversation(text: string, openResultTarget?: (target: ResultTarget) => Promise<void>, resultRead?: () => Promise<never>, pendingFacts?: () => Promise<never>) {
+async function mountConversation(text: string, openResultTarget?: (target: ResultTarget) => Promise<void>, resultRead?: () => Promise<never>, pendingFacts?: () => Promise<never>, extraFiles: string[] = []) {
   const s = withTask(emptyWorkspace(), "Read links");
   Object.assign(s.tasks[0], { status: "working", process: "live", executionId: "e" });
   s.machines[0].connection = "connected";
@@ -81,7 +81,7 @@ async function mountConversation(text: string, openResultTarget?: (target: Resul
     session.timeline = [];
   }
   s.sessions = [session];
-  if (!pendingFacts) s.repos = [{ projectId: "p", remote: "", tree: ["README.md", "src/app.ts", "out/video.mp4", "out/sub titles.srt"], sources: {}, commits: [], branches: [], fetchedAt: null,
+  if (!pendingFacts) s.repos = [{ projectId: "p", remote: "", tree: ["README.md", "justfile", "Jenkinsfile", "CHANGELOG", "src/README", "manifest.app", "example.com/docs/real.html", "example.co.uk/docs/real.html", "example.de/docs/real.html", "src/app.ts", "out/video.mp4", "out/sub titles.srt", ...extraFiles], sources: {}, commits: [], branches: [], fetchedAt: null,
     checkouts: [{ id: "p:main", projectId: "p", kind: "main", path: "/fixture", branch: "main", files: [], sources: {}, taskId: null, label: null, base: "main", ahead: 0, behind: 0, behindOf: {}, draft: "", updateConflict: null }] }];
   const p = scriptedPort({ capabilities: { everything: true, operations: [] } });
   if (pendingFacts) {
@@ -97,7 +97,9 @@ async function mountConversation(text: string, openResultTarget?: (target: Resul
 }
 
 it.each([
+  ["Check src/app.ts:42.", "src/app.ts:42"],
   ["Check src/app.ts:42:7.", "src/app.ts:42:7"],
+  ["Check /fixture/src/app.ts:42.", "/fixture/src/app.ts:42"],
   ["Check `/fixture/src/app.ts:42`.", "/fixture/src/app.ts:42"],
   ["Check [the file](src/app.ts:42).", "the file"],
 ])("opens a file named in %s in the current task's Code tab at the line", async (text, label) => {
@@ -149,6 +151,127 @@ it("selects an external path for manual copying when clipboard writes are unavai
   expect(field.value).toBe("/external/notes.txt");
   expect(document.activeElement).toBe(field);
   expect([field.selectionStart, field.selectionEnd]).toEqual([0, field.value.length]);
+});
+
+it("does not turn clock times, ratios, versions, hosts and similar prose into links", async () => {
+  const prose = "Meeting at 13:20 UTC (13:20:05), on 2026-12-01, ratio 16/9 or 16/9:1, fraction 3/4.5 or 3/4.5:6, version 1.0.6, TCP/IP and/or w/o, 42, 95%, 127.0.0.1:8080, example.com:8080, 1920x1080, ^1.2.x, `13:20`, `16/9:1`, NOTES:5 and **13:20**.";
+  const links = await mountConversation(prose);
+  expect(document.querySelector(".timeline .ai .ws-result-copy")?.textContent).toContain("16/9:1");
+  expect(links.map(a => a.textContent)).toEqual([]);
+});
+
+it("still links genuine file references next to false-positive look-alikes", async () => {
+  const links = await mountConversation("At 13:20 see src/app.ts:42, ./scripts/run.sh, /abs/path/file.md, `justfile:12`, justfile:12 and 16/9:1.");
+  expect(links.map(a => a.textContent)).toEqual(["src/app.ts:42", "./scripts/run.sh", "/abs/path/file.md", "justfile:12", "justfile:12"]);
+});
+
+it("treats hostname-like paths and extensionless file-and-line references by checkout evidence", async () => {
+  const links = await mountConversation("Open example.com/docs/start.html and example.com/docs/real.html; see src/README:3, manifest.app:2, src/NOPE:3 and TCP/IP:80.");
+  expect(links.map(a => a.textContent)).toEqual(["example.com/docs/real.html", "src/README:3", "manifest.app:2"]);
+  expect(document.querySelector(".timeline .ai .ws-result-copy")?.textContent).toContain("example.com/docs/start.html and");
+});
+
+it("does not link country-code hostname prose that the checkout does not list, and links and opens the one it does", async () => {
+  const links = await mountConversation("Docs live at example.co.uk/docs/start.html and example.de/docs/start.html:3, also example.de/docs/real.html:5 and example.co.uk/docs/real.html.");
+  expect(links.map(a => a.textContent)).toEqual(["example.de/docs/real.html:5", "example.co.uk/docs/real.html"]);
+  const text = document.querySelector(".timeline .ai .ws-result-copy")?.textContent ?? "";
+  expect(text).toContain("example.co.uk/docs/start.html and example.de/docs/start.html:3,");
+  clickLink(links[0]); await settle();
+  expect(location.pathname).toBe(`/m/${LOCAL_MACHINE_ID}/t/t/code`);
+  expect([...new URLSearchParams(location.search)]).toEqual([["file", "example.de/docs/real.html"], ["line", "5"]]);
+  expect(document.querySelector(".ws-path-pop")).toBeNull();
+});
+
+it("explains a missing checkout file when a hostname-like path is written as an explicit Markdown link", async () => {
+  const [link] = await mountConversation("See [the page](example.de/docs/start.html).");
+  expect(link?.textContent).toBe("the page");
+  clickLink(link); await settle();
+  expect(document.querySelector(".ws-path-pop")?.textContent).toContain("File not found in this checkout");
+});
+
+it("keeps the tilde of a home path and shows it as written instead of searching the checkout", async () => {
+  const [link, ...rest] = await mountConversation("See ~/notes/todo.md.");
+  expect(link?.textContent).toBe("~/notes/todo.md");
+  expect(rest).toEqual([]);
+  clickLink(link); await settle();
+  const dialog = document.querySelector(".ws-path-pop")!;
+  expect(dialog.querySelector(".ws-path-value")?.textContent).toBe("~/notes/todo.md");
+  expect(dialog.textContent).not.toContain("File not found");
+});
+
+it("links only existing extensionless root references with line numbers", async () => {
+  const links = await mountConversation("Jenkinsfile:12 CHANGELOG:7 Missingfile:3 13:20");
+  expect(links.map(a => a.textContent)).toEqual(["Jenkinsfile:12", "CHANGELOG:7"]);
+  clickLink(links[0]); await settle();
+  expect(location.pathname).toBe(`/m/${LOCAL_MACHINE_ID}/t/t/code`);
+  expect([...new URLSearchParams(location.search)]).toEqual([["file", "Jenkinsfile"], ["line", "12"]]);
+});
+
+it("keeps ambiguous tokens plain unless the exact file is in the checkout", async () => {
+  const ambiguous = "v1.0.6:3, 1.0.6-beta.2:4, 1.2.x:3, note:5, localhost:3000, 1920x1080:2";
+  expect(await mountConversation(ambiguous)).toEqual([]);
+  expect(document.querySelector(".timeline .ai .ws-result-copy")?.textContent).toContain(ambiguous);
+
+  dispose?.();
+  document.body.replaceChildren();
+  const links = await mountConversation(ambiguous, undefined, undefined, undefined, ["note"]);
+  expect(links.map(a => a.textContent)).toEqual(["note:5"]);
+  clickLink(links[0]); await settle();
+  expect(location.pathname).toBe(`/m/${LOCAL_MACHINE_ID}/t/t/code`);
+  expect([...new URLSearchParams(location.search)]).toEqual([["file", "note"], ["line", "5"]]);
+});
+
+const datedFiles = [
+  { path: "reports/2026.csv", suffix: "" },
+  { path: "2026/12/01/01.csv", suffix: ":3" },
+  { path: "reports/2026-12-01.csv", suffix: "" },
+];
+
+it.each(datedFiles)("opens $path only on an exact checkout match", async ({ path, suffix }) => {
+  const text = `Read ${path}${suffix}.`;
+  const [present] = await mountConversation(text, undefined, undefined, undefined, [path]);
+  expect(present?.textContent).toBe(path + suffix);
+  clickLink(present); await settle();
+  expect(location.pathname).toBe(`/m/${LOCAL_MACHINE_ID}/t/t/code`);
+  expect([...new URLSearchParams(location.search)]).toEqual(suffix ? [["file", path], ["line", "3"]] : [["file", path]]);
+
+  dispose?.();
+  document.body.replaceChildren();
+  const absent = await mountConversation(text, undefined, undefined, undefined, [`other/${path}`]);
+  expect(absent).toEqual([]);
+  expect(document.querySelector(".timeline .ai .ws-result-copy")?.textContent).toContain(text);
+});
+
+const balancedUrl = "https://example.invalid/wiki/Function_(mathematics)";
+const urlCases = [
+  { label: "earlier unmatched closer", text: "https://example.invalid/a)b(c)", url: "https://example.invalid/a)b(c)" },
+  { label: "bare balanced pair", text: balancedUrl, url: balancedUrl },
+  { label: "pair wrapped in prose", text: `(${balancedUrl}).`, url: balancedUrl },
+  { label: "prose wrapper only", text: "(see https://x.invalid/p)", url: "https://x.invalid/p" },
+  { label: "nested delimiter types", text: "https://x.invalid/a({[b]})).", url: "https://x.invalid/a({[b]})" },
+  { label: "crossed delimiter types", text: "https://x.invalid/a([b)]).", url: "https://x.invalid/a([b)])" },
+  { label: "trailing period and comma", text: "http://x.invalid/p.,", url: "http://x.invalid/p" },
+  { label: "trailing quotes and punctuation", text: "“https://x.invalid/p;!?”", url: "https://x.invalid/p" },
+  { label: "long unmatched suffix", text: `https://x.invalid/p${")".repeat(8000)}`, url: "https://x.invalid/p" },
+];
+
+it.each(urlCases)("opens exactly the bare URL with $label", async ({ text, url }) => {
+  const open = vi.fn(async (_target: ResultTarget) => {});
+  const links = await mountConversation(text, open);
+  expect(links.map(a => a.textContent)).toEqual([url]);
+  clickLink(links[0]); await settle();
+  expect(open.mock.calls).toEqual([[{ kind: "url", url }]]);
+  expect(document.querySelector(".timeline .ai .ws-result-copy")?.textContent).toContain(text);
+});
+
+it("links a bare HTTPS URL in prose through the safe opener, without trailing punctuation", async () => {
+  const open = vi.fn(async (_target: ResultTarget) => {});
+  const links = await mountConversation("Visit https://example.invalid/docs, then (https://example.invalid/x). Not a URL: https://.", open);
+  expect(links.map(a => a.textContent)).toEqual(["https://example.invalid/docs", "https://example.invalid/x"]);
+  const route = location.href;
+  clickLink(links[0]); clickLink(links[1]); await settle();
+  expect(open.mock.calls.map(([target]) => target)).toEqual([{ kind: "url", url: "https://example.invalid/docs" }, { kind: "url", url: "https://example.invalid/x" }]);
+  expect(location.href).toBe(route);
 });
 
 it("explains a missing file, leaves fenced text alone, and hands HTTPS and mail links off without changing the route", async () => {

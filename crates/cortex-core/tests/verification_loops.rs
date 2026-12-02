@@ -135,10 +135,7 @@ fn environmental_verifier_outcomes_are_classified_and_real_failures_stay_failure
     );
     let differs =
         json!({"complete":true,"exit_code":1,"failure":null,"stdout":"1 failed","stderr":""});
-    assert_eq!(
-        verifier_environment(&differs, true),
-        Some("environment_difference")
-    );
+    assert_eq!(verifier_environment(&differs, true), None);
     assert_eq!(verifier_environment(&differs, false), None);
     // Real outcomes: a pass, a nonzero exit with complete output, output past the
     // retained limit, the verifier's own deadline, a signal and an owner stop.

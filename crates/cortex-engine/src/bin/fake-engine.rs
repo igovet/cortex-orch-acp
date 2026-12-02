@@ -200,7 +200,7 @@ async fn steering_fixture(
     };
     let list = rpc(&mut input, &mut output, 1, "tools/list", json!({})).await;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert!(tools.iter().all(|t| matches!(t["name"].as_str(), Some("steer_plan" | "steer_worker"))
+    assert!(tools.iter().all(|t| matches!(t["name"].as_str(), Some("steer_plan" | "steer_worker" | "steer_worker_stop"))
         || cortex_engine::schema::active_steering_read(t["name"].as_str().unwrap())));
     assert!(tools.iter().any(|t| t["name"] == "steer_plan"));
     assert!(tools.iter().any(|t| t["name"] == "steer_worker"));
@@ -210,6 +210,7 @@ async fn steering_fixture(
         let gate = match msg["text"].as_str() {
             Some("Hold the first steering reply") => Some("first"),
             Some("Hold the final steering reply") => Some("final"),
+            Some("Hold steering before the burst") => Some("burst"),
             _ => None,
         };
         if let Some(gate) = gate {
@@ -220,6 +221,27 @@ async fn steering_fixture(
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
             }).await.unwrap();
+        }
+        if msg["text"] == "Stop the first worker and replan" {
+            let target = snapshot["live_attempts"].as_array().unwrap().iter().find(|t| t["node"] == "work").unwrap();
+            let args = json!({"source_request":request,"request_key":"stop-work","node":target["node"],
+                "assignment_ref":target["assignment_ref"],"attempt":target["attempt"],
+                "reason":"The owner needs a different approach."});
+            let mut foreign = args.clone();
+            foreign["node"] = json!("missing-node");
+            let refused = rpc(&mut input, &mut output, 61, "tools/call",
+                json!({"name":"steer_worker_stop","arguments":foreign})).await;
+            assert!(refused.to_string().contains("active_worker_stop_not_live"), "{refused}");
+            assert!(refused.to_string().contains("continue at the ordinary planning boundary"), "{refused}");
+            let stop = json!({"name":"steer_worker_stop","arguments":args});
+            let accepted = rpc(&mut input, &mut output, 62, "tools/call", stop.clone()).await;
+            assert_eq!(accepted["result"]["structuredContent"]["settled"], true, "{accepted}");
+            let retry = rpc(&mut input, &mut output, 63, "tools/call", stop.clone()).await;
+            assert_eq!(accepted["result"]["structuredContent"], retry["result"]["structuredContent"]);
+            let mut stale = stop;
+            stale["arguments"]["request_key"] = json!("new-key-after-stop");
+            let refused = rpc(&mut input, &mut output, 64, "tools/call", stale).await;
+            assert!(refused.to_string().contains("active_worker_stop_not_live"), "{refused}");
         }
         if msg["text"] == "Amend pending work and guide one worker" {
             let target = snapshot["live_attempts"].as_array().unwrap().iter().find(|t| t["node"] == "work").unwrap();
@@ -240,10 +262,27 @@ async fn steering_fixture(
                 "request_key":"cycle","expected_plan":snapshot["plan_digest"],"plan":cycle}});
             let refused = rpc(&mut input, &mut output, 10, "tools/call", cyclic).await;
             assert!(refused.to_string().contains("dependency_cycle"), "{refused}");
-            let third = plan["tasks"].as_array().unwrap().iter().find(|n| n["id"] == "third").unwrap();
+            let third = plan["tasks"].as_array_mut().unwrap().iter_mut().find(|n| n["id"] == "third").unwrap();
+            third["delivers"].as_array_mut().unwrap().push(json!("owner_addition"));
             let routed = json!({"name":"steer_plan","arguments":{"source_request":request,
                 "request_key":"amend","expected_plan":snapshot["plan_digest"],
-                "changes":{"cancel_tasks":["obsolete"],"upsert_tasks":[third]}}});
+                "changes":{"cancel_tasks":["obsolete"],"upsert_tasks":[third],"add_outcomes":[
+                    {"id":"owner_addition","statement":"The additional requirement is delivered"}
+                ]}}});
+            // The installed adapter emits this standalone approval when it
+            // has no preceding MCP item to correlate by call ID.
+            for (id, server_name, option) in [(702, "unattached", "cancel"), (703, "cortex", "allow_once")] {
+                wire::write_frame(acp_output, &json!({"jsonrpc":"2.0","id":id,"method":"session/request_permission",
+                    "params":{"sessionId":session,"toolCall":{"toolCallId":format!("elicitation:{session}:{server_name}:{id}"),"kind":"execute",
+                        "status":"pending","title":"MCP tool call approval",
+                        "rawInput":{"serverName":server_name,"description":"Run a tool?","schema":{"type":"object","properties":{}}}},
+                        "_meta":{"is_mcp_tool_approval":true},"options":[
+                            {"optionId":"allow_once","name":"Allow","kind":"allow_once"},
+                            {"optionId":"cancel","name":"Cancel","kind":"reject_once"}]}})).await.unwrap();
+                let approval = acp_input.recv().await.unwrap();
+                assert_eq!(approval["id"], id, "{approval}");
+                assert_eq!(approval["result"]["outcome"], json!({"outcome":"selected","optionId":option}));
+            }
             let amended = rpc(&mut input, &mut output, 4, "tools/call", routed.clone()).await;
             assert_eq!(amended["result"]["structuredContent"]["changed"], true, "{amended}");
             assert_eq!(amended["result"]["structuredContent"]["nodes"],
@@ -286,12 +325,42 @@ async fn steering_fixture(
             assert_eq!(accepted["result"], replay["result"]);
             std::fs::write(".git/steer-target", target["attempt"].as_str().unwrap()).unwrap();
         }
+        if msg["text"] == "Request an amendment on a stale plan" {
+            let refused = rpc(&mut input, &mut output, 12, "tools/call", json!({
+                "name":"steer_plan","arguments":{"source_request":request,
+                    "request_key":"refused-amendment","expected_plan":"0".repeat(64),
+                    "changes":{"add_outcomes":[{"id":"refused","statement":"Carry the requested change to the next plan","deferred":"Needs follow-up planning"}]}}
+            })).await;
+            assert!(refused.to_string().contains("active_plan_changed"), "{refused}");
+        }
+        if msg["text"] == "Add the burst follow-up" {
+            let amended = rpc(&mut input, &mut output, 13, "tools/call", json!({
+                "name":"steer_plan","arguments":{"source_request":request,
+                    "request_key":"burst-amendment","expected_plan":snapshot["plan_digest"],
+                    "changes":{"upsert_tasks":[{"id":"burst_followup","role":"general",
+                        "objective":"Keep the last request in the burst", "dependencies":["work"],
+                        "scope":["burst.txt"],"model":"auto","competencies":["testing"],"delivers":["burst_addition"]}],
+                        "add_outcomes":[{"id":"burst_addition","statement":"The burst follow-up is delivered"}]}}
+            })).await;
+            assert_eq!(amended["result"]["structuredContent"]["changed"], true, "{amended}");
+        }
         if msg["text"] == "Try the worker that finishes before tool admission" {
             let attempt = std::fs::read_to_string(".git/steer-target").unwrap();
             let args = json!({"name":"steer_worker","arguments":{"source_request":request,
                 "request_key":"finished-race","attempt":attempt,"text":"Do not deliver this."}});
             let refused = rpc(&mut input, &mut output, 8, "tools/call", args).await;
             assert!(refused.to_string().contains("native_worker_not_live"), "{refused}");
+            assert!(snapshot["locked_nodes"].as_array().unwrap().contains(&json!("work")));
+            let amended = rpc(&mut input, &mut output, 11, "tools/call", json!({
+                "name":"steer_plan","arguments":{"source_request":request,
+                    "request_key":"successive-amendment","expected_plan":snapshot["plan_digest"],
+                    "changes":{"upsert_tasks":[{"id":"fourth","role":"general",
+                        "objective":"Deliver the later owner requirement", "dependencies":["third"],
+                        "scope":["fourth.txt"],"model":"auto","competencies":["testing"],"delivers":["later_addition"]}],
+                        "add_outcomes":[{"id":"later_addition","statement":"The later requirement is delivered"}]}}
+            })).await;
+            assert_eq!(amended["result"]["structuredContent"]["nodes"],
+                json!({"added":["fourth"],"changed":[],"cancelled":[]}), "{amended}");
         }
     }
     format!("Steering reply: {}", messages.iter().filter_map(|m| m["text"].as_str()).collect::<Vec<_>>().join(" / "))
@@ -495,9 +564,13 @@ pub async fn main() {
                     let scenario = std::fs::read_to_string("scenario.txt").unwrap_or_default();
                     if (!scenario.contains("hold")
                         && !matches!(scenario.trim(), "rolling" | CHECKPOINT_SCENARIO))
-                            && scenario != "owner-language-probe"
+                            && scenario != "owner-language-probe" && scenario != "active-steering-stop"
                         || (scenario.trim() == "active-steering-regression-hold"
                             && std::path::Path::new(".git/steer-regression-release-workers").exists())
+                        || (scenario == "steering-planning-hold"
+                            && std::path::Path::new(".git/steer-planning-release").exists())
+                        || (scenario == "active-steering-stop"
+                            && std::path::Path::new(".git/steer-second-release").exists())
                         || (scenario == "owner-language-probe"
                             && std::path::Path::new(".git/owner-language-release").exists())
                     {
@@ -625,6 +698,11 @@ pub async fn main() {
             "session/new" => {
                 if mode == "session-hang" {
                     continue;
+                }
+                if mode == "desktop-coordinator" && std::path::Path::new(".git/steer-regression-slow-start").exists() {
+                    // This session starts more slowly than the steering prompt's
+                    // own deadline. Its reply budget starts after configuration.
+                    tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
                 }
                 if mode == "relay" {
                     let entry = &r["params"]["mcpServers"][0];
@@ -1075,6 +1153,31 @@ pub async fn main() {
                 }
                 let steering_regression = full_scenario.trim() == "active-steering-regression-hold";
                 let active_steering = full_scenario.trim() == "active-steering-hold";
+                let coordinator_stop = full_scenario.trim() == "active-steering-stop";
+                if mode == "desktop-coordinator" && full_scenario == "steering-planning-hold" {
+                    if let Some((_, guidance)) = raw.rsplit_once("\n\nOwner messages received while the work ran") {
+                        assert!(guidance.contains("\n\n1. Add the first planning requirement\n\n2. Add the second planning requirement; deny-write: locked.txt"), "{guidance}");
+                        let server = &servers[&sid];
+                        let proposal = contract_defaults(json!({"name":"plan_submit","arguments":{
+                            "request_key":"plan-from-planning-burst","plan":{
+                                "tasks":[{"id":"work","role":"general","objective":"Deliver both planning requirements",
+                                    "dependencies":[],"scope":["work.txt"],"model":"auto","delivers":["goal","first_owner","second_owner"]}],
+                                "outcomes":[{"id":"goal","statement":"The requested change is made"},
+                                    {"id":"first_owner","statement":"The first planning requirement is delivered"},
+                                    {"id":"second_owner","statement":"The second planning requirement is delivered"}],
+                                "verification":[["/usr/bin/cmp","/dev/null","/dev/null"]]}}}), mode);
+                        let result = terminal_fixture_call(server, proposal).await;
+                        assert!(result["structuredContent"]["revision"].is_number(), "{result}");
+                        wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})).await.unwrap();
+                        continue;
+                    }
+                    if !replayed && !std::path::Path::new(".git/steer-planning-release").exists() {
+                        std::fs::write(".git/steer-planning-entered", "").unwrap();
+                        releasable.insert(sid.clone(), r.clone());
+                        held.insert(sid, id);
+                        continue;
+                    }
+                }
                 if let Some((_, snapshot)) = raw.rsplit_once("\n\nLive steering snapshot (runtime facts; targets may settle before tool use):\n") {
                     let snapshot: Value = serde_json::from_str(snapshot).unwrap();
                     if steering_regression {
@@ -1115,6 +1218,7 @@ pub async fn main() {
                     }
                     // Owner task settings changed during execution reach the next coordinator
                     // session, here the live steering session that takes the owner's prompt.
+                    let cancelled_burst = snapshot["owner_messages"][0]["text"] == "Cancel the first burst handoff";
                     let text = if language_fixture {
                         assert_eq!(snapshot["owner_messages"][0]["text"], "Language fixture steering");
                         "Steering reply observed.".to_owned()
@@ -1128,7 +1232,8 @@ pub async fn main() {
                     };
                     wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,
                         "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}}})).await.unwrap();
-                    wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})).await.unwrap();
+                    let stop_reason = if cancelled_burst { "cancelled" } else { "end_turn" };
+                    wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":stop_reason}})).await.unwrap();
                     continue;
                 }
                 if active_steering && mode == "desktop-worker" && is_third {
@@ -1142,10 +1247,47 @@ pub async fn main() {
                     assert!(raw.contains("Use the directed output."));
                     std::fs::write(".git/steer-guided", "same-session").unwrap();
                 }
-                if (active_steering || steering_regression) && mode == "desktop-worker"
-                    && (is_second || assignment["node"] == "work") && *n == 1 && !replayed
+                if coordinator_stop && mode == "desktop-worker" && assignment["node"] == "work"
+                    && assignment["objective"] == "Change work.txt" && *n == 1
+                {
+                    let server = &servers[&sid];
+                    let command = terminal_fixture_call(server, json!({"name":"command_run","arguments":{
+                        "argv":["/bin/sleep","90"],"request_key":"stop-live-command","allow_wait":true,
+                        "timeout_seconds":100}})).await;
+                    let reference = &command["structuredContent"]["tool_call_ref"];
+                    assert!(reference.is_string(), "{command}");
+                    terminal_fixture_call(server, json!({"name":"command_wait","arguments":{
+                        "tool_call_ref":reference,"request_key":"park-stopped-worker"}})).await;
+                    wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})).await.unwrap();
+                    continue;
+                }
+                if (active_steering || steering_regression || (coordinator_stop && is_second))
+                    && mode == "desktop-worker" && (is_second || assignment["node"] == "work") && *n == 1 && !replayed
                 {
                     std::fs::write(if is_second {".git/steer-second-held"} else {".git/steer-first-worker-held"}, "ready").unwrap();
+                    releasable.insert(sid.clone(), r.clone());
+                    held.insert(sid, id);
+                    continue;
+                }
+                // Local handoff journey (`handoff-*`): the independent branch `c` keeps its
+                // original assignment running (held) until the scenario drops `hold`.
+                let handoff_fixture = full_scenario.starts_with("handoff-");
+                if handoff_fixture && full_scenario.contains("hold") && mode == "desktop-worker"
+                    && assignment["node"] == "c" && !replayed
+                {
+                    std::fs::write(".git/handoff-c-entered", "ready").unwrap();
+                    releasable.insert(sid.clone(), r.clone());
+                    held.insert(sid, id);
+                    continue;
+                }
+                // `handoff-restart-*`: the coordinator's handoff turn itself stays open (held) so the
+                // wait branches (A: handoff, B: dependency) can be read from the live service, and
+                // across a real service restart, until the scenario drops `hold`.
+                if handoff_fixture && full_scenario.contains("restart") && full_scenario.contains("hold")
+                    && mode == "desktop-coordinator" && !replayed
+                    && raw.contains("A failed worker needs a scoped handoff.")
+                {
+                    std::fs::write(".git/handoff-coordinator-held", "ready").unwrap();
                     releasable.insert(sid.clone(), r.clone());
                     held.insert(sid, id);
                     continue;
@@ -1421,6 +1563,34 @@ pub async fn main() {
                         json!({"name":"synthesis_submit","arguments":{"text":summary,
                             "not_verified":[{"item":"Live behavior","description":description,"blocker":blocker}]},
                             "__fixture_expect":{"/result/structuredContent/recorded":true}})
+                    } else if mode == "desktop-coordinator" && handoff_fixture
+                        && raw.contains("A failed worker needs a scoped handoff.")
+                    {
+                        if full_scenario.contains("interrupt") {
+                            // The coordinator's process vanishes before it calls handoff_retry.
+                            std::fs::write(".git/handoff-coordinator-interrupted", "exit").unwrap();
+                            std::process::exit(17);
+                        }
+                        let previous = raw
+                            .split("previous assignment ")
+                            .nth(1)
+                            .and_then(|rest| rest.split(',').next())
+                            .unwrap_or_default()
+                            .trim()
+                            .to_owned();
+                        json!({"name":"handoff_retry","arguments":{"request_key":"handoff-a","node":"a",
+                            "previous_assignment":previous,"role":"general",
+                            "objective":"Finish the producer output","scope":["a.txt"]}})
+                    } else if mode == "desktop-coordinator" && handoff_fixture
+                        && context["state"] == "PLANNING" && context["revision"].as_u64() == Some(0)
+                    {
+                        // A is planned for the read-only explorer and will report that another
+                        // role must produce a.txt; B waits for A; C is independent.
+                        json!({"name":"plan_submit","arguments":{"request_key":"plan","plan":{"tasks":[
+                            {"id":"a","role":"explorer","objective":"Prepare the producer output","dependencies":[],"scope":["a.txt"],"model":"auto"},
+                            {"id":"b","role":"general","objective":"Consume the producer output","dependencies":["a"],"scope":["b.txt"],"model":"auto"},
+                            {"id":"c","role":"general","objective":"Do independent work","dependencies":[],"scope":["c.txt"],"model":"auto"}],
+                            "verification":[["/usr/bin/cmp","/dev/null","/dev/null"]]}}})
                     } else if let Some(params) =
                         reconciliation_fixture(mode, &full_scenario, &context)
                     {
@@ -1509,14 +1679,18 @@ pub async fn main() {
                             tasks[0]["scope"] = json!(["work.txt", CHECKPOINT_ANSWER_LOG]);
                         }
                         if full_scenario.trim() == "stop-siblings"
-                            || rolling || active_steering || steering_regression
+                            || rolling || active_steering || steering_regression || (coordinator_stop && context["revision"] == 0)
                             || full_scenario == "reconcile-worker-replan"
                         {
                             tasks.as_array_mut().unwrap().push(json!({"id":"second","role":"general","objective":"Change other.txt","dependencies":[],"scope":["other.txt"],"model":"auto"}));
                         }
-                        if rolling || active_steering {
+                        if rolling || active_steering || (coordinator_stop && context["revision"] == 0) {
                             let id = if active_steering { "obsolete" } else { "third" };
                             tasks.as_array_mut().unwrap().push(json!({"id":id,"role":"general","objective":"Change third.txt after work.txt","dependencies":["work"],"scope":["third.txt"],"model":"auto"}));
+                        }
+                        if coordinator_stop && context["revision"] == 1 {
+                            assert!(raw.contains("Stop the first worker and replan"), "the original request must reach ordinary planning");
+                            tasks[0]["objective"] = json!("Replace the stopped work with the requested approach");
                         }
                         // Owner messages handed over after verified work: this fixture's
                         // messages need no further change, so it answers directly.
@@ -1536,7 +1710,7 @@ pub async fn main() {
                                 .unwrap_or_default();
                             json!({"name":"answer_submit","arguments":{"text":format!("Owner guidance applied ({first}); the verified work needs no further change."),"request_key":"guided-answer"}})
                         } else {
-                            json!({"name":"plan_submit","arguments":{"request_key":"plan","plan":{
+                            json!({"name":"plan_submit","arguments":{"request_key":if coordinator_stop && context["revision"] == 1 {"stop-replacement-plan"} else {"plan"},"plan":{
                             "tasks":tasks,
                             "verification":if slow {json!([["/bin/sh", VERIFICATION_STOP_SCRIPT]])} else if (full_scenario=="reconcile-repair" || full_scenario=="reconcile-repair-late") && context["revision"]==0 { json!([["/bin/false"]]) } else {json!([["/usr/bin/cmp","/dev/null","/dev/null"]])}}}})
                         }
@@ -1607,9 +1781,20 @@ pub async fn main() {
                         if consultant {
                             assert!(raw.contains("CONSULTATION_REQUIRED"));
                         }
+                        // The read-only explorer planned for `a` reports that another role must
+                        // produce a.txt; it writes nothing.
+                        let failing_explorer = handoff_fixture && mode == "desktop-worker"
+                            && assignment["node"] == "a"
+                            && assignment["role"].as_str().is_some_and(|r| r.contains("explorer"));
                         if language_fixture && mode == "desktop-worker" && assignment["node"] != "first" {
                             // A material change is needed to exercise independent review, not its no-change waiver.
                             std::fs::write("work.txt", assignment["node"].as_str().unwrap()).unwrap();
+                        } else if handoff_fixture && mode == "desktop-worker" && !consultant {
+                            if !failing_explorer {
+                                let node = assignment["node"].as_str().unwrap_or("work");
+                                let file = if ["a", "b", "c"].contains(&node) { format!("{node}.txt") } else { "work.txt".to_owned() };
+                                std::fs::write(file, "handoff").unwrap();
+                            }
                         } else if mode == "desktop-worker" && !consultant && !language_fixture
                             && full_scenario != "typed-deliverables-auto"
                         {
@@ -1618,6 +1803,10 @@ pub async fn main() {
                                     "other.txt"
                                 } else if is_third {
                                     "third.txt"
+                                } else if assignment["node"] == "fourth" {
+                                    "fourth.txt"
+                                } else if assignment["node"] == "burst_followup" {
+                                    "burst.txt"
                                 } else {
                                     "work.txt"
                                 },
@@ -1695,8 +1884,22 @@ pub async fn main() {
                         if language_fixture && mode == "desktop-worker" && assignment["node"] == "first" {
                             arguments["assignment_outcome"] = json!("failed");
                             arguments["objective_status"] = json!("partial");
-                            arguments["blocker"] = json!({"kind":"other_role_work","detail":"Fixture technical failure"});
+                            // A plain technical failure (no named host, no handoff): the owner-language journey
+                            // expects the ordinary coordinator continuation after it, not a handoff turn.
+                            arguments["blocker"] = json!({"kind":"tool_unavailable","detail":"Fixture technical failure"});
                             arguments["remaining"] = json!(["Deliver fixture work"]);
+                        }
+                        if failing_explorer {
+                            arguments["assignment_outcome"] = json!("failed");
+                            arguments["objective_status"] = json!("partial");
+                            arguments["blocker"] = if full_scenario.contains("outage") {
+                                // `handoff-restart-outage-*`: an outage of a supported host instead of a handoff;
+                                // the runtime parks A in an external wait with a scheduled recheck.
+                                json!({"kind":"tool_unavailable","detail":"curl: (7) Failed to connect to api.github.com port 443: Connection refused"})
+                            } else {
+                                json!({"kind":"other_role_work","detail":"A writer role must produce the output; the explorer is read-only."})
+                            };
+                            arguments["remaining"] = json!(["Finish the producer output"]);
                         }
                         if mode == "desktop-reviewer" {
                             arguments["verdict"] = json!("APPROVE");
@@ -1819,8 +2022,11 @@ pub async fn main() {
                     .unwrap();
                     let listing = wire::read_frame(&mut stdout).await.unwrap().unwrap();
                     let tools = listing["result"]["tools"].as_array().unwrap();
-                    assert!(tools.iter().all(|v| [
+                    for tool in tools {
+                        let name = tool["name"].as_str().expect("tool name");
+                        assert!([
                         "read_skill",
+                        "list_project_skills",
                         "answer_submit",
                         "synthesis_submit",
                         "verification_submit",
@@ -1830,6 +2036,7 @@ pub async fn main() {
                         "ask_question",
                         "user_question_request",
                         "owner_decision_retry",
+                        "handoff_retry",
                         "plan_submit",
                         "sprint_plan_submit",
                         "list_route_options",
@@ -1859,6 +2066,7 @@ pub async fn main() {
                         "external_job_wait",
                         "read_large_output",
                         "access_request",
+                        "shared_file_coordination",
                         "project_mkdir",
                         "project_delete",
                         "project_skill_link",
@@ -1870,7 +2078,8 @@ pub async fn main() {
                         "sprint_revision_submit",
                         "read_batch"
                     ]
-                    .contains(&v["name"].as_str().unwrap())));
+                        .contains(&name), "unexpected fixture tool: {name}");
+                    }
                     if mode == "native-host" && params["name"] == "__fixture_pipelined_calls" {
                         // Distinct newline-delimited MCP requests on one relay during
                         // this one ACP prompt. Deliberately send every frame before any
@@ -2209,6 +2418,19 @@ pub async fn main() {
                             assert!(reply.get("error").is_none() && reply["result"]["isError"] != true, "{reply}");
                             reply["result"]["structuredContent"].clone()
                         };
+                        // An incomplete typed publication is rejected before the
+                        // report is written. The worker stays on the same
+                        // authenticated channel and corrects it in place.
+                        let call_expect_refusal = async |input: &mut tokio::process::ChildStdin,
+                                                         output: &mut BufReader<tokio::process::ChildStdout>,
+                                                         id: u64,
+                                                         name: &str,
+                                                         arguments: Value| {
+                            wire::write_frame(input, &json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}})).await.unwrap();
+                            let reply = wire::read_frame(output).await.unwrap().unwrap();
+                            assert!(reply["error"].is_object() || reply["result"]["isError"] == true, "expected refusal: {reply}");
+                            reply.to_string()
+                        };
                         let renew = full_scenario == "typed-deliverables-renew";
                         let omit = (renew && assignment["node"] == "typed-replan-1")
                             || (automatic_producer && assignment["node"] == "work");
@@ -2241,9 +2463,31 @@ pub async fn main() {
                         let artifacts = if omit { json!([]) } else {
                             json!([{"kind":"json","name":"sample","version":"1.0","data":{"answer":if renew {43} else {42}}}])
                         };
-                        let published = call(&mut stdin, &mut stdout, 803, "write_report",
-                            json!({"draft_id":draft_id,"request_key":"typed-publish","title":"Typed output",
-                                "summary":"Fixture JSON object.","author":"worker","artifacts":artifacts})).await;
+                        let publish_args = json!({"draft_id":draft_id,"request_key":"typed-publish","title":"Typed output",
+                            "summary":"Fixture JSON object.","author":"worker","artifacts":artifacts});
+                        if omit {
+                            // Each wrong shape is refused before any report is published.
+                            let mut duplicate = publish_args.clone();
+                            duplicate["request_key"] = json!("duplicate-output");
+                            duplicate["artifacts"] = json!([{ "kind":"json", "name":"sample", "version":"1.0", "data":{} }, { "kind":"json", "name":"sample", "version":"1.0", "data":{} }]);
+                            let refusal = call_expect_refusal(&mut stdin, &mut stdout, 805, "write_report", duplicate).await;
+                            assert!(refusal.contains("deliverable_output_duplicate"), "{refusal}");
+                            let mut foreign = publish_args.clone();
+                            foreign["request_key"] = json!("foreign-output");
+                            foreign["artifacts"] = json!([{ "kind":"json", "name":"foreign", "version":"1.0", "data":{} }]);
+                            let refusal = call_expect_refusal(&mut stdin, &mut stdout, 806, "write_report", foreign).await;
+                            assert!(refusal.contains("deliverable_output_wrong_node"), "{refusal}");
+                            let refusal = call_expect_refusal(&mut stdin, &mut stdout, 803, "write_report", publish_args.clone()).await;
+                            assert!(refusal.contains("deliverable_output_missing"), "{refusal}");
+                        }
+                        let published = if omit {
+                            let mut corrected = publish_args;
+                            corrected["request_key"] = json!("typed-publish-corrected");
+                            corrected["artifacts"] = json!([{"kind":"json","name":"sample","version":"1.0","data":{"answer":if renew {43} else {42}}}]);
+                            call(&mut stdin, &mut stdout, 804, "write_report", corrected).await
+                        } else {
+                            call(&mut stdin, &mut stdout, 803, "write_report", publish_args).await
+                        };
                         params["arguments"]["report"] = json!(published["report_id"].as_str().unwrap());
                     }
                     if mode == "desktop-reviewer" && params["name"] == "result_submit" {

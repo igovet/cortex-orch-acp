@@ -71,6 +71,8 @@ pub(crate) use task_facts_work::withdrawn as withdrawn_checks;
 pub(crate) mod task_lifecycle;
 mod task_merge;
 pub(crate) mod merge_control;
+pub(crate) mod pull_handoff;
+mod paste_file;
 mod task_resolution;
 pub(crate) mod task_review;
 mod worker_history;
@@ -111,7 +113,10 @@ pub(crate) fn start_worktree(
     .map_err(|e| CoreError::Refused(e.code))?;
     let directory = worktree_directory(state)?;
     task_rework::with_plain_start_guard(state, project, request, queued.map(|expected| (store, expected)), || {
-        cortex_core::workspace::start_native_worktree_with_policy(store, project, actor, request, &directory, policy)
+        cortex_core::workspace::start_native_worktree_with_policy(
+            store, project, actor, request, &directory, policy,
+            queued.is_some_and(|expected| expected.isolated_worktrees),
+        )
     })
 }
 
@@ -204,6 +209,7 @@ const PROJECT_OPERATIONS: &[&str] = &[
     "repo.context",
     "repo.file",
     "repo.file.save",
+    "project.paste_file",
     "repo.file.lease.acquire",
     "repo.file.lease.renew",
     "repo.file.lease.release",
@@ -323,6 +329,9 @@ impl Default for Helper {
 
 impl crate::Service {
     pub async fn machine(&self, mut call: MachineCall) -> io::Result<Value> {
+        if call.op == "git" && call.params["action"] == "pull_resolve" {
+            return Ok(native::envelope(self.resolve_project_pull(&call, false).await));
+        }
         if call.op == "product.task" && call.params["action"] == "rework" {
             return Ok(native::envelope(self.rework_task(call).await));
         }
@@ -364,9 +373,10 @@ impl crate::Service {
         }
         // Owner Git mutations share the execution control lane: a Resume or
         // Request changes cannot start a new writer between the quiet check and Git.
-        let runtime = if call.op == "product.task" && matches!(
+        let runtime = if (call.op == "project.paste_file" && call.params["action"] == "save")
+            || (call.op == "product.task" && matches!(
             call.params["action"].as_str(), Some("finish_merge" | "abort_merge" | "resolve_block" | "restore")
-        ) {
+        )) {
             let state = self.state.lock().await;
             call.project_id.as_ref().and_then(|project| state.native.get(project)).cloned()
         } else {
@@ -383,7 +393,19 @@ impl crate::Service {
         let releases_lease = call.op == "repo.file.lease.release";
         let fact_bundle = call.op == "product.facts";
         let task_facts = fact_bundle || matches!(call.op.as_str(), "product.board" | "product.read");
+        let auto_pull = (call.op == "git" && call.params["action"] == "pull" && call.params["mode"] == "merge"
+            && call.params["resolveConflicts"] == true && call.params["confirmed"] == true
+            && call.params["requestId"].is_string()).then(|| MachineCall {
+                op: call.op.clone(), project_id: call.project_id.clone(), params: call.params.clone(),
+            });
         let mut reply = self.machine_helper(call, false).await;
+        if let Some(call) = auto_pull.as_ref().filter(|_| reply.as_ref().is_ok_and(|r| r["code"] == "pull_conflict")) {
+            reply = match self.resolve_project_pull(call, true).await {
+                Ok(result) => Ok(native::envelope(Ok(result))),
+                Err(e) => Ok(native::envelope(Err(native::refuse("pull_conflict",
+                    format!("Pull stopped at a merge conflict. {}", pull_handoff::failed(e.code)))))),
+            };
+        }
         if let (true, Some(project), Ok(reply)) = (graph_read, project.as_deref(), &mut reply) {
             if reply["ok"] == true && !self.state.lock().await.native.contains_key(project) {
                 if let Some(rows) = reply["result"]["order"]["notStarted"].as_array_mut() {
@@ -435,6 +457,29 @@ impl crate::Service {
         reply
     }
 
+    async fn resolve_project_pull(&self, call: &MachineCall, auto: bool) -> native::Result<Value> {
+        self.accepting().map_err(|_| native::refuse("service_stopping", "Workspace is stopping."))?;
+        let project = call.project_id.as_deref().ok_or_else(pull_handoff::stale)?;
+        if call.params["confirmed"] != true
+            || call.params["checkoutId"] != format!("{project}:main")
+            || (!auto && !call.params["conflictId"].is_string())
+        {
+            return Err(native::refuse("confirmation_required", "Confirm which project pull Cortex may resolve."));
+        }
+        let (root, runtime) = {
+            let state = self.state.lock().await;
+            let root = state.projects.iter().find(|p| p.project_id == project)
+                .ok_or_else(pull_handoff::stale)?.canonical_root.clone();
+            (root, state.native.get(project).cloned())
+        };
+        crate::project_guard::check(&root)?;
+        let runtime = runtime.ok_or_else(|| native::refuse("project_inactive", pull_handoff::failed("project_inactive")))?;
+        let reply = runtime.resolve_pull(project.to_owned(), root, call.params.clone(), auto).await;
+        self.notifier.touch(project);
+        self.project_changed(project);
+        reply
+    }
+
     async fn rework_task(&self, call: MachineCall) -> native::Result<Value> {
         self.accepting().map_err(|_| task_rework::error("service_stopping"))?;
         let project = call.project_id.ok_or_else(|| task_rework::error("invalid_project"))?;
@@ -470,7 +515,7 @@ impl crate::Service {
                 return Err(task_rework::error("invalid_request"));
             }
         }
-        if !request["text"].as_str().is_some_and(|text| !text.trim().is_empty() && text.chars().count() <= 32_000) {
+        if !request["text"].as_str().is_some_and(|text| !text.trim().is_empty() && text.chars().count() <= workspace_protocol::TEXT_CHARACTERS) {
             return Err(task_rework::error("invalid_message"));
         }
         let runtime = {
@@ -880,8 +925,14 @@ impl crate::Service {
             | "product.read" | "product.facts" | "product.board" | "workers" | "command.output" => self.helper.reads.clone(),
             _ => self.helper.actions.clone(),
         };
+        let background_fetch = call.op == "git" && call.params["action"] == "fetch_background";
         let sprint_link = call.op == "product.task" && call.params["action"] == "sprint";
-        let slot = if sprint_link {
+        let slot = if background_fetch {
+            match slots.try_acquire_owned() {
+                Ok(slot) => slot,
+                Err(_) => return Ok(json!({"ok":true,"result":{"fetched":false,"reason":"busy"}})),
+            }
+        } else if sprint_link {
             // Membership updates need neither a generic Git slot nor an
             // unbounded queue of threads blocked on the machine-state lock.
             self.helper.sprint_links.clone().try_acquire_owned()
@@ -917,7 +968,7 @@ impl crate::Service {
                 if (owner_accept || probe) && send.is_closed() {
                     return Err(failure("machine_tool_cancelled"));
                 }
-                let intent = if matches!(call.op.as_str(), "git" | "git_init") {
+                let intent = if !background_fetch && matches!(call.op.as_str(), "git" | "git_init") {
                     if send.is_closed() { return Err(failure("machine_tool_cancelled")); }
                     match ledger::Intent::begin(&state, &call.op, call.project_id.as_deref().unwrap_or(""), root.as_deref(), &call.params) {
                         Ok(ledger::Begin::Replay(reply)) => return Ok(reply),

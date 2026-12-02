@@ -51,6 +51,7 @@ const MACHINE_OPERATIONS: &[&str] = &[
     "repo.snapshot",
     "repo.file",
     "repo.file.save",
+    "project.paste_file",
     "repo.file.lease.acquire",
     "repo.file.lease.renew",
     "repo.file.lease.release",

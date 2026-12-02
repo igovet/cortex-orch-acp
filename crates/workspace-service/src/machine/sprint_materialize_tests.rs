@@ -318,7 +318,9 @@ fn the_planning_model_is_not_a_sprint_model_unless_the_owner_picked_it() {
 #[test]
 fn no_profile_route_leaves_the_task_on_the_default_coordinator() {
     let env = env("unrouted", 2);
-    reshape(&env, json!({"model":"","effort":"","mode":"auto","language":"en"}), &[]);
+    let mut product = env.saved();
+    product["sprints"][0]["taskRoute"] = json!("automatic");
+    settings::write_json(&product_path(&env.state, "p").unwrap(), &product).unwrap();
     materialize_routed(
         &env.root,
         "p",
@@ -327,8 +329,14 @@ fn no_profile_route_leaves_the_task_on_the_default_coordinator() {
         &|_| None,
     )
     .unwrap();
-    for (_, _, options) in env.drafts() {
+    let store = Store::open(context::key(&env.root).unwrap(), OpenMode::LiveReadOnly).unwrap();
+    for (task, _, options) in env.drafts() {
         assert!(options.get("settings").is_none());
+        assert_eq!(options["sprintMemberDefaults"], json!({"mode":"auto","language":"en"}));
+        assert_eq!(
+            core_workspace::draft_settings(&store, "p", &crate::actor(), &task).unwrap(),
+            Some(json!({"mode":"auto","language":"en"})),
+        );
     }
 }
 

@@ -7,7 +7,7 @@ it("fits an ordinary screenshot and maximum description in the bounded local fra
   expect(MAX_ATTACHMENT_FILES).toBe(8);
   const attachments = [{name:"screen.png",mimeType:"image/png",data:btoa("x".repeat(MAX_ATTACHMENT_BYTES))}];
   expect(wireAttachments(attachments)).toEqual(attachments);
-  const payload = {description:"😀".repeat(32000),attachments};
+  const payload = {description:"😀".repeat(LIMITS.textCharacters),attachments};
   expect(() => validate("CreatePayload", payload)).not.toThrow();
   expect(decodeFrame(encodeFrame(payload))).toEqual(payload);
   expect(encodeFrame(payload).length).toBeLessThan(LIMITS.frameBytes);

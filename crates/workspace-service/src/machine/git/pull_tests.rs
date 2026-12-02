@@ -1,4 +1,4 @@
-//! Pull with fast-forward, merge or rebase, and a stopped pull's Continue and Abort,
+//! Pull with fast-forward or merge, and a stopped operation's Continue and Abort,
 //! against real repositories in temporary folders with a local bare remote.
 use super::*;
 
@@ -109,9 +109,63 @@ impl Repo {
         Self::commit(&self.local, "a.txt", "local\ntwo\nthree\n", "Local change");
         run(&self.local, &["fetch", "-q"]);
     }
+    async fn stop_at_conflict(&self, mode: &str) {
+        if mode == "merge" {
+            let refused = self.pull(mode).await.unwrap_err();
+            assert_eq!(refused.code, "pull_conflict");
+            assert!(refused.message.contains("The merge stopped at 1 conflicting file"));
+        } else {
+            // A rebase started by the owner in a shell remains recoverable even
+            // though Workspace no longer starts a history rewrite.
+            let out = std::process::Command::new(git_program())
+                .args(["rebase", "origin/main"])
+                .current_dir(&self.local)
+                .env("LC_ALL", "C")
+                .output()
+                .unwrap();
+            assert!(!out.status.success());
+            assert!(String::from_utf8_lossy(&out.stdout).contains("CONFLICT"));
+        }
+    }
     fn status(&self) -> String {
         run(&self.local, &["status", "--porcelain"])
     }
+}
+
+#[tokio::test]
+async fn background_fetch_updates_tracking_without_moving_head_and_shares_the_repository_lock() {
+    let r = Repo::new("background");
+    r.remote("incoming.txt", "upstream only\n");
+    let head = r.head();
+    let before = run(&r.local, &["rev-parse", "origin/main"]);
+    let snapshot = || async {
+        Git::new().snapshot(&r.local, "p", &r.state, Some(&json!({"tasks":{}})))
+            .await.unwrap()
+    };
+    assert_eq!(snapshot().await["checkouts"][0]["behind"], 0);
+    let fetch = || r.act(json!({"action":"fetch_background"}));
+    let lock = Lock::long(&r.state, &repo_lock(&r.local), "git_in_progress", "Fixture fetch in progress.").unwrap();
+    assert_eq!(fetch().await.unwrap(), json!({"fetched":false,"reason":"busy"}));
+    assert_eq!(run(&r.local, &["rev-parse", "origin/main"]), before);
+    drop(lock);
+    let git_path = r.local.join(".git");
+    let fetch_head = fs::read(git_path.join("FETCH_HEAD")).ok();
+    assert_eq!(fetch().await.unwrap(), json!({"fetched":true}));
+    assert_eq!(r.head(), head);
+    assert_eq!(r.status(), "");
+    assert_eq!(fs::read(git_path.join("FETCH_HEAD")).ok(), fetch_head);
+    let checkout = &snapshot().await["checkouts"][0];
+    assert_eq!(checkout["behind"], 1);
+    assert_eq!(checkout["incoming"][0]["subject"], "Remote change");
+
+    r.remote("later.txt", "not fetched\n");
+    run(&r.local, &["config", "credential.helper", "!false"]);
+    assert_eq!(fetch().await.unwrap(), json!({"fetched":false,"reason":"repository_credential_helper"}));
+    run(&r.local, &["config", "--unset", "credential.helper"]);
+
+    run(&r.local, &["config", "--add", "remote.origin.fetch", "+refs/heads/main:refs/heads/another"]);
+    assert_eq!(fetch().await.unwrap(), json!({"fetched":false,"reason":"unsafe_tracking_refspec"}));
+    assert_eq!(snapshot().await["checkouts"][0]["behind"], 1);
 }
 
 #[tokio::test]
@@ -119,7 +173,7 @@ async fn behind_only_fast_forwards_and_diverged_refuses_a_fast_forward() {
     let r = Repo::new("ff");
     r.remote("b.txt", "remote\n");
     run(&r.local, &["fetch", "-q"]);
-    r.act(json!({"action":"pull"})).await.unwrap();
+    r.pull("merge").await.unwrap();
     assert_eq!(r.head(), run(&r.local, &["rev-parse", "origin/main"]));
     // Diverged: the fast-forward pull changes nothing and says why.
     r.remote("c.txt", "remote\n");
@@ -163,14 +217,18 @@ async fn diverged_pull_with_merge_makes_one_merge_commit_of_both_sides() {
 }
 
 #[tokio::test]
-async fn diverged_pull_with_rebase_replays_the_local_commit_on_the_remote() {
-    let r = Repo::new("rebase");
+async fn pull_never_rebases_even_with_rebase_configured() {
+    let r = Repo::new("rebase-refused");
     r.remote("b.txt", "remote\n");
     Repo::commit(&r.local, "c.txt", "local\n", "Local");
-    r.pull("rebase").await.unwrap();
+    let local = r.head();
+    assert_eq!(r.pull("rebase").await.unwrap_err().code, "unsupported_action");
+    assert_eq!(r.head(), local);
+    run(&r.local, &["config", "pull.rebase", "true"]);
+    run(&r.local, &["config", "pull.ff", "only"]);
+    r.pull("merge").await.unwrap();
     let remote = run(&r.local, &["rev-parse", "origin/main"]);
-    assert_eq!(run(&r.local, &["rev-parse", "HEAD^"]), remote);
-    assert_eq!(run(&r.local, &["log", "-1", "--format=%s"]), "Local");
+    assert_eq!(run(&r.local, &["show", "-s", "--format=%P", "HEAD"]), format!("{local} {remote}"));
     assert_eq!(run(&r.local, &["branch", "--show-current"]), "main");
     assert_eq!(r.status(), "");
     assert!(r.operation().await.is_null());
@@ -183,15 +241,7 @@ async fn a_conflicted_pull_aborts_back_to_exactly_where_it_started() {
         r.conflicting();
         fs::write(r.local.join("untracked.txt"), "kept\n").unwrap();
         let (head, index) = (r.head(), run(&r.local, &["write-tree"]));
-        let refused = r.pull(mode).await.unwrap_err();
-        assert_eq!(refused.code, "pull_conflict", "{mode}: {}", refused.message);
-        assert!(
-            refused
-                .message
-                .contains(&format!("The {mode} stopped at 1 conflicting file")),
-            "{}",
-            refused.message
-        );
+        r.stop_at_conflict(mode).await;
         let stopped = r.operation().await;
         assert_eq!(stopped["kind"], mode);
         assert_eq!(stopped["conflicts"], json!(["a.txt"]));
@@ -203,7 +253,7 @@ async fn a_conflicted_pull_aborts_back_to_exactly_where_it_started() {
         assert_eq!(snapshot["checkouts"][0]["operation"]["kind"], mode);
         // Another pull, and Continue before the conflict is resolved, are refused.
         assert_eq!(
-            r.pull(mode).await.unwrap_err().code,
+            r.pull("merge").await.unwrap_err().code,
             "operation_in_progress"
         );
         assert_eq!(
@@ -252,7 +302,7 @@ async fn a_resolved_conflict_continues_to_a_merge_commit_or_the_end_of_the_rebas
         let r = Repo::new(&format!("continue-{mode}"));
         r.conflicting();
         let local = r.head();
-        assert_eq!(r.pull(mode).await.unwrap_err().code, "pull_conflict");
+        r.stop_at_conflict(mode).await;
         // Marked resolved with its markers still in: refused, nothing committed.
         run(&r.local, &["add", "a.txt"]);
         assert_eq!(
@@ -292,7 +342,7 @@ async fn uncommitted_changes_no_upstream_and_a_detached_head_are_refused_before_
     Repo::commit(&r.local, "c.txt", "local\n", "Local");
     let head = r.head();
     fs::write(r.local.join("a.txt"), "uncommitted\n").unwrap();
-    for mode in ["merge", "rebase"] {
+    for mode in ["merge", "ff"] {
         let refused = r.pull(mode).await.unwrap_err();
         assert_eq!(refused.code, "dirty_checkout", "{}", refused.message);
         assert!(

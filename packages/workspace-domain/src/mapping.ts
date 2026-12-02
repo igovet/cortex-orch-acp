@@ -163,7 +163,7 @@ export function mapTask(task: WireTask, context: { projectId: string }, result?:
   // `process_exit_pending` hold the runtime settles by itself, never a recorded recovery that waits for the owner.
   const replanStop = task.warnings.includes("cancelled_worker_stopping");
   const pending = consistent && !!continuation && task.phase === "recovery" && task.runtimeState === "RECOVERING"
-    && task.executionState === "recovering" && task.waitReason === "automatic_continuation_pending";
+    && task.executionState === "recovering" && (task.waitReason === "automatic_continuation_pending" || task.warnings.includes("waiting_for_files"));
   const paused = consistent && !!continuation?.pause && task.phase === "paused" && task.executionState === "paused"
     && task.runtimeState === "RECOVERING";
   const interrupted = !pending && !replanStop && task.executionId !== null && task.phase === "recovery" && task.runtimeState === "RECOVERING"
@@ -177,12 +177,16 @@ export function mapTask(task: WireTask, context: { projectId: string }, result?:
   const binding = task.draftBinding as Task["draftBinding"] | undefined;
   return {
     id: task.taskId, projectId: context.projectId, sprintId: null, description: task.description, sourceVersion: task.version,
+    ...(task.warnings.includes("description_unavailable:page_limit")
+      ? { descriptionPreview: typeof task.descriptionPreview === "string" ? task.descriptionPreview : "" } : {}),
     ...(task.executionId && typeof binding?.runtimeTaskId === "string" && typeof binding.sessionId === "string" && typeof binding.ownerEpoch === "string" ? { draftBinding: binding } : {}),
     ...(typeof task.planningSprintId === "string" && task.planningSprintId.length > 0 ? { planningSprintId: task.planningSprintId } : {}),
-    title: task.title ?? descriptionLabel(task.description), titleState: task.title === null ? "pending" : "generated",
+    title: task.title ?? descriptionLabel(task.description || (typeof task.descriptionPreview === "string" ? task.descriptionPreview : "")), titleState: task.title === null ? "pending" : "generated",
     checkout: { kind: "main", branch: "" }, targetBranch: null, dependencies: [], status, resumeStatus: "working",
     ...(continuation ? { automaticContinuation: continuation } : {}),
     ...(task.warnings.includes("waiting_for_files") ? { filesWait: { message: task.waitReason, ...(task.filesWait ? { holder: task.filesWait } : {}) } } : {}),
+    ...(task.orchestrationWaits?.length
+      ? { orchestrationWaits: task.orchestrationWaits.map(wait => ({ ...wait, revision: Number(wait.revision) })) } : {}),
     observedPhase:phase, coordinatorRoute: task.coordinatorRoute ?? null, warnings:task.warnings, issue: task.waitReason, executionId: task.executionId, result: mapped, workspaceDigest: mapped?.digest ?? null, acceptance: null,
     conflict: "none", merge: null, resolvedBy: null, integration: null, closedAs: closedUnconfirmed ? "unconfirmed" : ownerResolved ? (task.warnings.includes("owner_completed_externally") ? "external" : "as_is") : null, notVerifiedByCortex: ownerResolved || closedUnconfirmed, doneAt: ownerResolved || closedUnconfirmed ? lastConfirmed(task.lastConfirmedAt) : null,
     archive: null, work: "unmerged",

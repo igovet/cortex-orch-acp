@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
-import { capabilityOf, type RepoCheckout } from "@cortex/workspace-domain";
+import { acceptedVersionSuffix, capabilityOf, type RepoCheckout } from "@cortex/workspace-domain";
 import { useWs, type Ws } from "./ctx";
 import { A, I, Keyed, MenuItem, place, Pop } from "./kit";
 import { draftNotice, WRITING_CHANGES } from "./copy";
@@ -108,7 +108,7 @@ export function GitButton(props: Scope & { whyId?: string }) {
     return r.ok;
   };
   const fetch = () => void step("fetch", () => command({ type: "git_fetch", projectId: s.projectId(), now: ws.store.clock() }, fetch));
-  const pull = () => { const c = s.checkout(); if (c) void step("pull", () => command({ type: "git_pull", checkoutId: c.id, now: ws.store.clock() }, pull)); };
+  const pull = () => { const c = s.checkout(); if (c) void step("pull", () => command({ type: "git_pull", checkoutId: c.id, mode: "merge", now: ws.store.clock() }, pull)); };
   // Pull first, fast-forward only. If it cannot, nothing is pushed and the pull's own reason is what the owner reads.
   const pullAndPush = () => {
     const c = s.checkout();
@@ -137,8 +137,8 @@ export function GitButton(props: Scope & { whyId?: string }) {
     const c = s.checkout(), v = props.view;
     if (id === "commit" && c) return ws.open({ kind: "commit", checkoutId: c.id, ...(v ? { taskId: v.id } : {}) });
     if (id === "fetch") return fetch();
-    // Diverged histories: the owner chooses merge or rebase; otherwise Pull only fast-forwards.
-    if (id === "pull" && c && c.ahead > 0 && c.behind > 0) return ws.open({ kind: "pull", checkoutId: c.id, ...(v ? { taskId: v.id } : {}) });
+    // The local project Pull always confirms before it can launch an agent.
+    if (id === "pull" && c && (c.pullHandoffAvailable || c.ahead > 0 && c.behind > 0)) return ws.open({ kind: "pull", checkoutId: c.id, ...(v ? { taskId: v.id } : {}) });
     if (id === "pull") return pull();
     if (id === "push" && c) return ws.open({ kind: "push", checkoutId: c.id });
     if (id === "pull_push") return pullAndPush();
@@ -284,34 +284,42 @@ export function PullDialog(props: { checkoutId: string; taskId?: string; onClose
   const ws = useWs();
   const found = useCheckout(props.checkoutId);
   const c = () => found()?.c ?? null;
-  const [mode, setMode] = createSignal<"merge" | "rebase">("merge");
   const [failure, setFailure] = createSignal("");
   const writer = createMemo(() => { const at = c(), project = found()?.repo.projectId; return at ? ws.store.index().views.find(v => v.task.process === "live" && v.project.id === project && (at.taskId === v.id || (at.kind === "main" && v.task.checkout.kind === "main"))) ?? null : null; });
   const upstream = () => c()?.upstream || c()?.base || "the upstream";
+  const canHandoff = () => c()?.pullHandoffAvailable === true && ws.can("workspace.git_pull_resolve");
+  const [resolveConflicts, setResolveConflicts] = createSignal(true);
   const why = () => !c() ? "This checkout is no longer in the last Git read" : c()!.operation ? "A pull is already stopped in this checkout. Continue or abort it first." : !c()!.branch ? "This checkout is not on a branch (detached HEAD)" : trackedChanges(c()!) ? DIRTY : writer() ? `${LIVE_WRITER} Stop it first.` : ws.gate("git_pull");
-  const fetched = () => { const at = found()?.repo.fetchedAt; return at ? `Counted at the last fetch, ${new Date(at).toLocaleString()}.` : "Counted at the last fetch."; };
   const gitPage = (): Route | null => { const r = found()?.repo; const p = ws.store.state().projects.find(x => x.id === r?.projectId); return r && p ? { name: "project", machine: p.machineId, project: r.projectId, view: "git", scope: { kind: "all" }, checkout: props.checkoutId } : null; };
   let working = false;
   const go = (e: MouseEvent) => {
     if (why() || working) return;
     working = true; setFailure("");
-    void ws.busy(ws.run({ type: "git_pull", checkoutId: props.checkoutId, mode: mode(), now: ws.store.clock() }).then(r => { if (r.ok) props.onClose(); else setFailure(r.message); }).finally(() => { working = false; }), e.currentTarget as HTMLElement);
+    void ws.busy(ws.run({ type: "git_pull", checkoutId: props.checkoutId, mode: "merge",
+      ...(canHandoff() ? { confirmed: true, resolveConflicts: resolveConflicts() } : {}), now: ws.store.clock() }).then(r => {
+        if (r.ok) {
+          props.onClose();
+          const to = gitPage();
+          if (r.outcome === "pull_handoff" && to) ws.go(to);
+        } else setFailure(r.message);
+      }).finally(() => { working = false; }), e.currentTarget as HTMLElement);
   };
   return <>
     <div class="dlg-h"><h2>Pull into <span class="mono">{c()?.branch ?? ""}</span></h2><button data-tooltip="" class="ib" aria-label="Cancel" onClick={() => props.onClose()}><I n="x" /></button></div>
     <div class="dlg-b">
-      <Show when={c()}>{x => <div class="cap muted">The histories diverged: this branch has {n(x().ahead, "commit")} that <span class="mono">{upstream()}</span> does not, and <span class="mono">{upstream()}</span> has {n(x().behind, "commit")} that this branch does not. {fetched()}</div>}</Show>
-      <div class="ws-fields" role="radiogroup" aria-label="How to bring in the remote commits">
-        <label class="rc"><input type="radio" name="pull-how" checked={mode() === "merge"} onChange={() => setMode("merge")} /><span><span class="t">Merge</span><span class="d">One merge commit joins both sides. Nothing is rewritten, so the push afterwards is a plain push.</span></span></label>
-        <label class="rc"><input type="radio" name="pull-how" checked={mode() === "rebase"} onChange={() => setMode("rebase")} /><span><span class="t">Rebase</span><span class="d">Replays this branch's {n(c()?.ahead ?? 0, "commit")} on top of <span class="mono">{upstream()}</span> for a straight history. Those commits get new identities; they are not on <span class="mono">{upstream()}</span>, so nothing published there is rewritten.</span></span></label>
-      </div>
-      <div class="cap muted">Pull fetches <span class="mono">{upstream()}</span> again first, so it can bring in commits newer than these counts. If both sides changed the same lines it stops at the conflict: resolve it in Git and continue, or abort, which returns this checkout exactly to where it is now. Nothing is pushed, stashed, reset or forced.</div>
+      <Show when={c() && c()!.ahead > 0 && c()!.behind > 0 && c()}>{x => <div class="cap muted">The histories diverged: this branch has {n(x().ahead, "commit")} that <span class="mono">{upstream()}</span> does not, and <span class="mono">{upstream()}</span> has {n(x().behind, "commit")} that this branch does not. These counts use the last fetched tracking refs.</div>}</Show>
+      <p class="cap muted">Pull fast-forwards when possible. Otherwise, a merge commit joins both sides without rewriting either history.</p>
+      <p class="cap muted">Pull fetches <span class="mono">{upstream()}</span> again first. If the merge stops at conflicts, you can resolve them in Git or abort. Pull never pushes, stashes or forces.</p>
+      <Show when={canHandoff()}>
+        <label><input type="checkbox" checked={resolveConflicts()} onChange={e => setResolveConflicts(e.currentTarget.checked)} /> Resolve conflicts with the configured model automatically</label>
+        <p class="cap muted">If a merge stops at conflicts, confirming with this checked starts a task in this checkout. It may use your configured model and commit the resolved merge. Uncheck to pull without starting a task.</p>
+      </Show>
       <Show when={c() && trackedChanges(c()!) > 0}><Strip tone="warn" icon={<I n="alert" s={14} class="st-warn" />} action={<button class="btn btn-line btn-sm" onClick={() => ws.open({ kind: "commit", checkoutId: props.checkoutId, ...(props.taskId ? { taskId: props.taskId } : {}) })}>Commit…</button>}>{DIRTY}</Strip></Show>
       <Show when={failure()}><div role="alert" class="cap st-warn">{failure()} <Show when={c()?.operation && gitPage()}>{to => <A class="lnk" to={to()} onClick={() => props.onClose()}>Resolve conflicts</A>}</Show></div></Show>
     </div>
     <ActionBar place="dialog" hint="Nothing is pulled until you confirm.">
       <button class="btn btn-line btn-lg" data-autofocus onClick={() => props.onClose()}>Cancel</button>
-      <button class="btn btn-primary btn-lg" aria-disabled={why() ? "true" : undefined} data-why={why()} onClick={go}>{mode() === "merge" ? "Pull with merge" : "Pull with rebase"}</button>
+      <button class="btn btn-primary btn-lg" aria-disabled={why() ? "true" : undefined} data-why={why()} onClick={go}>Pull with merge</button>
     </ActionBar>
   </>;
 }
@@ -344,7 +352,7 @@ export function UpdateDialog(props: { taskId: string; onClose: () => void }) {
     <div class="dlg-b">
       <ul class="conseq">
         <li><I n="merge" s={14} /><span>Merges {behind() ? n(behind()!, "new commit") : "the new commits"} of <span class="mono">{target()}</span> into <span class="mono">{v().task.checkout.branch}</span>, in the task's worktree. <span class="mono">{target()}</span> is not changed, and no commit is rewritten.</span></li>
-        <li><I n="alert" s={14} /><span>Result v{v().task.result?.version} was reviewed on the tree before this, so it is no longer current afterwards{v().task.acceptance ? <>: your acceptance of v{v().task.acceptance!.version} is withdrawn</> : ""}. Request changes for fresh checks before it can be merged.</span></li>
+        <li><I n="alert" s={14} /><span>Result v{v().task.result?.version} was reviewed on the tree before this, so it is no longer current afterwards{v().task.acceptance ? <>: your acceptance{acceptedVersionSuffix(v().task.acceptance) ? ` of result${acceptedVersionSuffix(v().task.acceptance)}` : ""} is withdrawn</> : ""}. Request changes for fresh checks before it can be merged.</span></li>
         <li><I n="pencil" s={14} /><span>If both changed the same lines, the update stops at the conflict in this task: resolve it there, or abort it, which returns the worktree exactly to how it is now.</span></li>
       </ul>
       <Show when={checkout() && trackedChanges(checkout()!) > 0}><Strip tone="warn" icon={<I n="alert" s={14} class="st-warn" />} action={<button class="btn btn-line btn-sm" onClick={() => ws.open({ kind: "commit", checkoutId: checkout()!.id, taskId: v().id })}>Commit…</button>}>The task's worktree has uncommitted changes. Commit them first; a merge over them could not be aborted exactly, and nothing is stashed.</Strip></Show>

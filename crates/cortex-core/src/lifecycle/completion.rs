@@ -492,6 +492,36 @@ pub(super) fn diagnostic_exit(argv: &[String], code: i64) -> bool {
         _ => false,
     }
 }
+fn inline_shell_script(words: &[String]) -> Option<&str> {
+    let (head, args) = words.split_first()?;
+    if !matches!(base(head), "sh" | "bash" | "dash" | "zsh" | "ksh") {
+        return None;
+    }
+    let mut args = args.iter();
+    let mut inline = false;
+    while let Some(word) = args.next() {
+        if word == "-o" || word == "+o" {
+            args.next();
+        } else if word.starts_with('-') && !word.starts_with("--") {
+            inline |= word[1..].contains('c');
+        } else if !word.starts_with("--") && !word.starts_with('+') {
+            return inline.then_some(word);
+        }
+    }
+    // Preserve the trivial classification for a missing inline script.
+    inline.then_some("")
+}
+
+/// Even an opaque inline shell may need a revision observation for failure
+/// closure. This does not make it admissible as a verification pass.
+pub fn observes_check_revision(argv: &[String]) -> bool {
+    !trivial_command(argv) || inline_shell_script(command_words(argv)).is_some_and(|s| !s.is_empty())
+}
+
+pub(super) fn unproved_inline_shell(argv: &[String]) -> bool {
+    inline_shell_script(command_words(argv)).is_some_and(|s| !s.is_empty()) && trivial_command(argv)
+}
+
 /// Whether a command cannot verify a check: its exit status is not proven to come
 /// from a nontrivial command (see `command_words`, `trivial_script`). A script file
 /// is an ordinary project check, not an inline program.
@@ -541,26 +571,11 @@ pub fn trivial_command(argv: &[String]) -> bool {
             .contains(&s),
         };
     }
-    if ["sh", "bash", "dash", "zsh", "ksh"].contains(&program) {
-        let mut words = w[1..].iter();
-        let mut inline = false;
-        while let Some(word) = words.next() {
-            if word == "-o" || word == "+o" {
-                words.next();
-            } else if word.starts_with('-') && !word.starts_with("--") {
-                inline |= word[1..].contains('c');
-            } else if !word.starts_with("--") && !word.starts_with('+') {
-                if !inline {
-                    // A script file is an ordinary project check.
-                    return false;
-                }
-                // zsh and ksh scripts stay outside the recognized grammar.
-                return !["sh", "bash", "dash"].contains(&program) || trivial_script(word);
-            }
-        }
-        return inline;
-    }
-    false
+    inline_shell_script(w).is_some_and(|script| {
+        // Script files are ordinary checks; zsh and ksh inline scripts are
+        // outside the recognized grammar.
+        !matches!(program, "sh" | "bash" | "dash") || trivial_script(script)
+    })
 }
 #[cfg(test)]
 mod evidence_policy_tests {
@@ -2394,10 +2409,9 @@ pub fn retain_check_tx(
 /// Environmental: an incomplete run (output that never reached its end, a launch
 /// or sandbox that failed, a process killed from outside before the verifier's own
 /// deadline); exit 126 or 127 (the program could not be executed or found where
-/// the verifier looked); a full disk or exceeded quota; and a failure of a command
-/// a worker of the task ran identically and passed on the same checkout
-/// (`worker_passed`: the verifier's environment differs, for example a loopback
-/// service its sandbox cannot reach). Real: exceeding the verifier's own deadline
+/// the verifier looked); a full disk or exceeded quota; and a refused loopback connection when a worker
+/// passed the same command on the same checkout. A prior pass alone cannot
+/// distinguish an environment failure from an intermittent project defect. Real: exceeding the verifier's own deadline
 /// (`command_timeout`), output past the retained limit (`command_output_limit`),
 /// a signal, and the owner stopping the command.
 pub fn verifier_environment(observation: &Value, worker_passed: bool) -> Option<&'static str> {
@@ -2451,11 +2465,9 @@ pub fn verifier_environment(observation: &Value, worker_passed: bool) -> Option<
             .iter()
             .any(|h| output.contains(h));
         let refused = output.contains("ECONNREFUSED") || output.contains("Connection refused");
-        return Some(if refused && loopback {
-            "network_refused"
-        } else {
-            "environment_difference"
-        });
+        if refused && loopback {
+            return Some("network_refused");
+        }
     }
     None
 }

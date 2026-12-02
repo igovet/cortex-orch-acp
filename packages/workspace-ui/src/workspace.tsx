@@ -5,7 +5,7 @@ import { MachineBoard, ProjectPage, TaskMenu } from "./board";
 import { UnsavedOnClose } from "./code";
 import { ReviewDialogs, type WsDialog } from "./dialogs";
 import { AttachmentViewer } from "./attachment-viewer";
-import { nativeHistoryKey } from "./markdown-field";
+import { nativeHistoryKey, shortcutKey } from "./markdown-field";
 import { createBuffers } from "./editor-buffers";
 import { QuestionNotifications } from "./notifications";
 import { NewPage } from "./newtask";
@@ -17,7 +17,7 @@ import { installSidebarSwipe } from "./sidebar-swipe";
 import { workspaceCopy, type CopyKey } from "./copy";
 import { useWs, WsContext, type DemoSlot, type Shell, type WindowChrome, type Ws } from "./ctx";
 import { FrameMenus, Inspector, Nav, PhoneBar, PhoneConnection, PhoneDrawerHead, Terminal, TitleBar } from "./frame";
-import { onScreen, ScreenActive, UnsentRegistry } from "./freshness";
+import { onScreen, ScreenActive, TabRetention, UnsentRegistry } from "./freshness";
 import { Home } from "./home";
 import { archiveBlocked } from "./git-actions-model";
 import { I, keepInside, place } from "./kit";
@@ -47,6 +47,7 @@ import { SettingsPage } from "./settings";
 import { createSettingsState } from "./settings-state";
 import { SprintPage } from "./sprint";
 import { createWorkspaceStore, SAVE_ATTACHMENT, type StoreOptions } from "./store";
+import type { FirstViewPort } from "./port/real";
 import { createLocalDrafts } from "./local-drafts";
 import { CloseDialog, ExternalDoneDialog } from "./task-chrome";
 import { sprintView } from "./selectors";
@@ -178,8 +179,9 @@ function createTabLocal(): TabLocal {
 }
 type TabScoped = Pick<Ws, "router" | "machine" | "go" | "terminalAvailable" | "toggleTerminal" | "inspectable" | "selected" | "select" | "codeLeft" | "setCodeLeft" | "codeMode" | "setCodeMode" | "newItem" | "reworkIntent" | "returnForRework" | "dismissRework">;
 
-/** One screen's content. Its body runs only once the tab has been shown, so a restored tab costs nothing until it is opened. */
-function TabBody(props: { make: () => Ws; shown: Accessor<boolean>; unsent: (check: () => boolean) => () => void }) {
+/** A restored or released tab builds its screen only when shown. */
+type TabCheck = (check: () => boolean) => () => void;
+function TabBody(props: { make: () => Ws; shown: Accessor<boolean>; unsent: TabCheck; retain: TabCheck }) {
   const ws = props.make();
   // Redirects replace the entry, so Back never lands on a page that bounces forward again.
   createEffect(() => {
@@ -210,26 +212,43 @@ function TabBody(props: { make: () => Ws; shown: Accessor<boolean>; unsent: (che
   }));
   // A preview belongs to the view it was made in.
   createEffect(on(() => ws.router.path(), () => ws.select(null), { defer: true }));
-  return <WsContext.Provider value={ws}><ScreenActive.Provider value={props.shown}><UnsentRegistry.Provider value={props.unsent}>
+  return <WsContext.Provider value={ws}><ScreenActive.Provider value={props.shown}><UnsentRegistry.Provider value={props.unsent}><TabRetention.Provider value={props.retain}>
     <Content />
     <Show when={ws.terminalAvailable()}><Terminal /></Show>
-  </UnsentRegistry.Provider></ScreenActive.Provider></WsContext.Provider>;
+  </TabRetention.Provider></UnsentRegistry.Provider></ScreenActive.Provider></WsContext.Provider>;
 }
 
-/**
- * Stays mounted while another tab is on view, so typed text, scroll and expanded rows are simply still there.
- * Parked means out of sight with its work stopped: no ticks, no reads of the store, no animation. It keeps its size, so nothing inside it re-measures.
- */
-function TabPane(props: { id: number; shown: Accessor<boolean>; make: () => Ws; unsent: (check: () => boolean) => () => void; keepFocus: () => boolean; home: () => HTMLElement | undefined }) {
+// Keep the view and its DOM for quick switches, but do not retain all visited histories
+// (and their old store snapshots) just because their routes are still in the strip.
+const RECENT_PANES = 3;
+function canReleasePane(r: Route) {
+  switch (r.name) {
+    case "home": case "board": case "inbox": case "archive": return true;
+    case "project": return r.view === "board" || r.view === "list";
+    case "task": return !r.tab || r.tab === "workers" || r.tab === "changes";
+    default: return false;
+  }
+}
+function TabPane(props: { id: number; shown: Accessor<boolean>; recent: Accessor<readonly number[]>; mayRelease: () => boolean;
+  make: () => Ws; unsent: TabCheck; retain: TabCheck; keepFocus: () => boolean; home: () => HTMLElement | undefined }) {
   let pane!: HTMLDivElement, last: HTMLElement | null = null;
   const [mounted, setMounted] = createSignal(untrack(props.shown));
   createEffect(on(props.shown, shown => {
     if (shown) setMounted(true);
     parkPane(pane, !shown);
-    if (shown && !props.keepFocus()) queueMicrotask(() => (last?.isConnected ? last : props.home())?.focus({ preventScroll: true }));
+    if (shown && !props.keepFocus()) queueMicrotask(() => {
+      if (props.shown() && pane.isConnected) (last?.isConnected ? last : props.home())?.focus({ preventScroll: true });
+    });
   }, { defer: true }));
+  createEffect(on(props.recent, recent => {
+    if (!props.shown() && !recent.includes(props.id) && mounted() && props.mayRelease()) {
+      // The pane remains as a route slot, not a reference to the detached screen.
+      last = null;
+      setMounted(false);
+    }
+  }));
   return <div ref={pane} class="ws-pane" role="tabpanel" aria-labelledby={`ws-tab-${props.id}`} data-parked={props.shown() ? undefined : ""} onFocusIn={e => { last = e.target as HTMLElement; }}>
-    <Show when={mounted()}><TabBody make={props.make} shown={props.shown} unsent={props.unsent} /></Show>
+    <Show when={mounted()}><TabBody make={props.make} shown={props.shown} unsent={props.unsent} retain={props.retain} /></Show>
   </div>;
 }
 
@@ -242,6 +261,7 @@ export function Workspace(props: WorkspaceProps) {
   const phone = around.kind === "phone" ? around : undefined;
   // The shell may supply a JSX getter. Sidebar availability belongs to the same port the store negotiates.
   const port = props.port;
+  (port as Partial<FirstViewPort>).declareConversationViews?.();
   const store = createWorkspaceStore(port, { now: props.now, initial: props.initial, track: press.track, ...(phone ? { withhold: PHONE_WITHHELD } : {}) });
   const tabs = createTabs(props.shell && props.draftNamespace ? JSON.stringify(props.draftNamespace) : undefined);
   // The phone shell marks the root, so its touch sizes apply there and nowhere else.
@@ -426,12 +446,21 @@ export function Workspace(props: WorkspaceProps) {
     const state = held(store.state), index = held(store.index);
     return { ...ws, ...scopedTo(tabs.routerOf(id), () => localOf(id), state), store: { ...store, state, index } };
   };
-  const unsent = new Map<number, Set<() => boolean>>();
-  const unsentIn = (id: number) => (check: () => boolean) => {
-    const set = unsent.get(id) ?? new Set<() => boolean>();
-    unsent.set(id, set.add(check));
-    return () => set.delete(check);
+  const [recentPanes, setRecentPanes] = createSignal([tabs.activeId()]);
+  createEffect(on(tabs.activeId, id => setRecentPanes(held => [id, ...held.filter(v => v !== id).slice(0, RECENT_PANES - 1)])));
+  const paneChecks = () => {
+    const checks = new Map<number, Set<() => boolean>>();
+    return {
+      add: (id: number): TabCheck => check => {
+        const set = checks.get(id) ?? new Set<() => boolean>();
+        checks.set(id, set.add(check));
+        return () => { if (set.delete(check) && !set.size) checks.delete(id); };
+      },
+      any: (id: number) => [...(checks.get(id) ?? [])].some(check => check()),
+    };
   };
+  const unsent = paneChecks(), retained = paneChecks();
+  const mayRelease = (id: number) => canReleasePane(tabs.routerOf(id).route()) && !unsent.any(id) && !retained.any(id);
   const titleOf = (id: number) => {
     const r = tabs.routerOf(id), index = store.index();
     return tabTitle(parseRoute(r.path(), r.search()), {
@@ -439,9 +468,9 @@ export function Workspace(props: WorkspaceProps) {
       sprint: s => { const found = store.state().sprints.find(x => x.id === s); return found && sprintView(index, found).title; },
     });
   };
-  const closeNow = (id: number) => { tabs.close(id); locals.delete(id); unsent.delete(id); };
+  const closeNow = (id: number) => { tabs.close(id); locals.delete(id); setRecentPanes(held => held.filter(v => v !== id)); };
   const askClose = (id: number) => {
-    if (![...(unsent.get(id) ?? [])].some(check => check())) return closeNow(id);
+    if (!unsent.any(id)) return closeNow(id);
     setDialog({ kind: "confirm", title: `Close ${titleOf(id)}?`, note: "This tab has text you have not sent yet.", action: "Close tab", danger: true, go: () => { closeNow(id); return true; } });
   };
   let keepStripFocus = false;
@@ -457,8 +486,9 @@ export function Workspace(props: WorkspaceProps) {
   createEffect(() => shell?.toggleAttribute("inert", modal()));
 
   const onKey = (e: KeyboardEvent) => {
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.getModifierState("AltGraph")) return;
     if (nativeHistoryKey(e) || !store.ready() || document.querySelector("dialog[open]")) return;
-    const ctrl = e.ctrlKey || e.metaKey, key = e.key.toLowerCase();
+    const ctrl = e.ctrlKey || e.metaKey, key = shortcutKey(e);
     const act = (run: () => void) => { e.preventDefault(); run(); };
     if (e.altKey && !ctrl && !e.shiftKey && e.key === "ArrowLeft") return act(() => { if (router.canBack()) router.back(); });
     if (e.altKey && !ctrl && !e.shiftKey && e.key === "ArrowRight") return act(() => { if (router.canForward()) router.forward(); });
@@ -469,8 +499,8 @@ export function Workspace(props: WorkspaceProps) {
     if (ctrl && !e.altKey && !e.shiftKey && key === "n") return act(() => ws.newItem("task"));
     if (ctrl && e.shiftKey && !e.altKey && key === "n") return act(() => ws.newItem("sprint"));
     if (ctrl && !e.altKey && !e.shiftKey && key === "i") return act(() => go({ name: "inbox", machine: machine().id }));
-    if (ctrl && !e.altKey && e.key === ",") return act(() => go({ name: "settings", section: "appearance", machine: null }));
-    if (ctrl && !e.altKey && !e.shiftKey && e.key === ".") {
+    if (ctrl && !e.altKey && (e.key === "," || (!e.shiftKey && e.code === "Comma"))) return act(() => go({ name: "settings", section: "appearance", machine: null }));
+    if (ctrl && !e.altKey && !e.shiftKey && (e.code === "Period" || (!e.code && e.key === "."))) {
       const r = route();
       if (r.name === "task" && sessionModel(store.index(), r.task)?.mode === "live") act(() => ws.stopTask(r.task));
       return;
@@ -488,11 +518,12 @@ export function Workspace(props: WorkspaceProps) {
   onCleanup(() => document.removeEventListener("keydown", onKey));
   // Before the terminal and the editor see the key. Ctrl+T and Ctrl+W stay the shell's own while typing there.
   const onTabKey = (e: KeyboardEvent) => {
-    if (!store.ready() || !(e.ctrlKey || e.metaKey) || e.altKey || document.querySelector("dialog[open]")) return;
+    if (!store.ready() || e.defaultPrevented || e.isComposing || e.keyCode === 229 || !(e.ctrlKey || e.metaKey) || e.altKey || document.querySelector("dialog[open]")) return;
     const act = (run: () => void) => { e.preventDefault(); e.stopPropagation(); run(); };
     if (e.key === "Tab") return act(() => tabs.cycle(e.shiftKey ? -1 : 1));
     if (e.shiftKey) return;
-    if (/^[1-9]$/.test(e.key)) return act(() => tabs.jump(Number(e.key)));
+    const key = shortcutKey(e);
+    if (/^[1-9]$/.test(key)) return act(() => tabs.jump(Number(key)));
     if ((document.activeElement as Element | null)?.closest?.(".terminal")) return;
     if (e.code === "KeyT" || e.key === "t") return act(tabs.add);
     if (e.code === "KeyW" || e.key === "w") return act(() => askClose(tabs.activeId()));
@@ -632,7 +663,7 @@ export function Workspace(props: WorkspaceProps) {
             {/* In a fixed order: moving a mounted pane in the document would lose its scroll positions. */}
             <TaskWorkspaceDock.Provider value={visibleTaskDock}><div class="ws-panes"><For each={[...tabs.ids()].sort((a, b) => a - b)}>{id => {
               const shown = createMemo(() => tabs.activeId() === id);
-              return <TabPane id={id} shown={shown} make={() => paneWs(id, shown)} unsent={unsentIn(id)} keepFocus={() => keepStripFocus} home={() => main} />;
+              return <TabPane id={id} shown={shown} recent={recentPanes} mayRelease={() => mayRelease(id)} make={() => paneWs(id, shown)} unsent={unsent.add(id)} retain={retained.add(id)} keepFocus={() => keepStripFocus} home={() => main} />;
             }}</For></div></TaskWorkspaceDock.Provider>
           </main>
           <Show when={store.ready()}><Inspector taskWorkspaceDock={setTaskWorkspaceDock} taskWorkspaceVisible={taskWorkspaceVisible()} /></Show>

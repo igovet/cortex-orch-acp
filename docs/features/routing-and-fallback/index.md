@@ -95,7 +95,9 @@ Automatic review routing (`review_candidates` in
 `crates/workspace-service/src/native_routes/policy.rs`, used for every node whose
 work kind is `review`) keeps only the models the owner marked `preferred_for:
 review` (with their `preferred_when` condition) whenever one is usable: enabled,
-automatic, not blocked and below 100 % of its quota. A mandatory review keeps its independent reviewer role and change binding when its preferred connection becomes unavailable.
+automatic, not blocked and not exhausted (below 100 % of its quota, or at 100 % with purchased credits available, see below). A mandatory review keeps its independent reviewer role and change binding when its preferred connection becomes unavailable.
+
+**Purchased credits.** A route at 100 % plan usage stays usable when the provider reports available credits for its connection (today only Codex reports this); with no credits, or an unknown credit state, it is blocked. The provider observation is read once per route decision, for usage and credits together, and only when a matching quota-limit event needs the credits or the usage reaches the decision. A quota-limit event (`provider_quota_limited`, `engine_quota_exhausted`) is superseded only by credits observed after it. Every other unexpired hold on the route (expired login, rate limit, outage) still blocks, and the route menu and automatic routing use the same hold decision.
 
 **Availability failover.** When every otherwise eligible preferred route has an observed outage, an exhausted quota, a provider hold or a confirmed expired login, automatic routing can select another enabled model on an authorized connection. Mandatory reviews apply the normal independence ranking to this fallback pool. Quality failures, hard denials and unsupported efforts do not open this pool. It must sit in the target tier; only when the target
 tier has none, one adjacent tier is allowed (flagship: deep; deep: standard;
@@ -380,8 +382,9 @@ category (low: light then standard; normal: standard, deep, light; high:
 flagship (Frontier), then deep when no Frontier model is usable). The models
 of that category come from `coordinator_models` (a profile without the list:
 the worker tiers). They are ranked by the same provider usage the worker
-ranking reads (an exhausted route is skipped, a route at 95% or more goes
-last, then the least used, then configured order) and the effort is the
+ranking reads. A known usage reading below 95% comes first, lowest first,
+then unknown usage, then usable routes at 95% or more. Equal readings follow
+the coordinator list's order. Exhausted routes are skipped. The effort is the
 category target (light low, standard medium, deep and Frontier high) moved
 into that model's range for the category.
 The task's draft settings receive the exact route id and effort, together
@@ -394,7 +397,8 @@ model there or later in the sprint's route bar (the sprint records
 `taskRoute: "sprint"`). Otherwise the form records `taskRoute: "automatic"` and
 each task gets its route by complexity. A sprint saved without `taskRoute`
 keeps the earlier rule (any saved model is the sprint model). When no listed model of those categories is usable, the
-task starts on the owner's default coordinator. The choice reads the usage
+task starts on the owner's default coordinator with the sprint's access mode
+and language. The choice reads the usage
 known when the tasks are created; it does not refresh quota or reserve
 capacity.
 
@@ -1180,7 +1184,7 @@ historical family field holds the exact identity.
 
 Hard deny/disabled/provider/route-profile/recipient authorization, a missing
 observed identity or tier/effort policy, engine unavailability and 100% exhausted
-quota refuse with user_requested_route_unavailable and a concrete corrective
+quota (with no purchased credits available) refuse with user_requested_route_unavailable and a concrete corrective
 reason before dispatch. There is no ordinary-tier substitution. Failure
 fallback also refuses a different model identity; an authorized alternate
 connection offering the same exact engine/model can still qualify.
@@ -1242,7 +1246,7 @@ an exact `engine/model` route label from `list_route_options`. A non-`auto`
 recommendation requires a short `model_reason`; it is optional for `auto`. This is a recommendation only. A model hint is
 considered only within the runtime-computed tier (except a
 [user-requested route](#user-requested-flagship-route)) and cannot
-override pin, deny, providers, availability, or the 100% quota exclusion. A hint from another tier is recorded as `ignored:tier_mismatch`;
+override pin, deny, providers, availability, or the 100% quota exclusion (a route at 100% with purchased credits available is not excluded). A hint from another tier is recorded as `ignored:tier_mismatch`;
 using `auto` delegates all selection to ranking. Legacy stored plans without
 `model` retain their old `provider` preference behavior; new plans use `model`.
 
@@ -1293,7 +1297,7 @@ affinity, coordinator hint) and on each engine's subscription plan usage.
 How often an engine was chosen before is **not** an input: frequency is not
 evidence of fit, so there is no count-based balance, window or in-flight
 count. Hard exclusions are applied before ranking: unavailable routes, `deny`,
-`providers`, superseded older versions, strict pins, and quota at 100%. Among
+`providers`, superseded older versions, strict pins, and quota at 100% without purchased credits. Among
 eligible candidates the rank criteria are, first difference wins:
 
 1. Honoured legacy provider preference for a stored pre-model plan (ignored
@@ -1561,7 +1565,8 @@ Choosing and refusing:
   model's tier. Selection otherwise follows the usual tier fallback order, so
   the next usable route may be another provider.
 - The existing rule still applies: a route whose engine-reported plan window
-  is at 100% is never chosen.
+  is at 100% is never chosen, unless the provider reports purchased credits
+  for that connection (see Purchased credits above).
 - When routes are configured but none is usable, `choose` raises
   `no_available_route` (non-retryable). Its remediation names every
   unavailable route, with the reason and expiry. It never silently falls

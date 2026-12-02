@@ -614,6 +614,18 @@ pub(super) fn read_tool(
     Ok((value, receipt))
 }
 /// Authenticated, schema-checked operation; no filesystem effect crosses a SQL transaction.
+pub(super) fn worker_outputs(db: &rusqlite::Connection, i: &Identity) -> CoreResult<Option<Vec<cortex_core::deliverables::Output>>> {
+    if i.stage.as_deref() != Some("execution") {
+        return Ok(None);
+    }
+    let (revision, node): (i64, String) = db.query_row(
+        "SELECT n.revision,n.node_id FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
+         WHERE n.task_id=? AND n.assignment_ref=? AND n.revision=t.revision",
+        (&i.task, &i.assignment), |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    cortex_core::deliverables::assigned_outputs(db, &i.task, revision, &node)
+}
+
 pub(super) fn execute(
     store: &Store,
     c: &Credential,
@@ -643,6 +655,9 @@ pub(super) fn execute(
             waits::check_mutation_tx(db, &i.task, a)?;
         }
         if name == "write_report" {
+            if let Some(owned) = worker_outputs(db, i)? {
+                cortex_core::deliverables::check_output_set(&owned, args.get("artifacts").unwrap_or(&json!([])), true)?;
+            }
             let typed: Vec<_> = args["artifacts"].as_array().into_iter().flatten()
                 .filter(|a| a.get("kind").is_some())
                 .map(|a| cortex_core::deliverables::artifact(a)

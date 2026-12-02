@@ -292,7 +292,7 @@ enum Settle {
     Unobservable(String),
 }
 const WORKTREE_UNAVAILABLE: &str =
-    "Automatic cannot start in a separate worktree. It runs only in the project folder.";
+    "Automatic could not confirm the sprint checkout. Check the sprint's checkout settings.";
 const NOT_SENT_BACK_ASK: &str = "The agent could not be sent back to this task. Close it as is, or check its work details first.";
 const UNKNOWN_EFFECT_ASK: &str = "An action of this task may or may not have finished, so no agent is sent back to repeat it. Check the project folder, then close the task as is.";
 /// A failed commit, in words that match the actions the owner is offered.
@@ -504,7 +504,7 @@ fn default_ask(action: &str) -> &'static str {
         "retry" => "Fix the cause named above, then let Automatic try again.",
         "confirm_integration" => "Confirm how to bring this result into the target branch.",
         "resolve_conflict" => "Resolve the conflict with the target branch.",
-        "change_run_mode" => "Automatic runs only in the project folder. Switch this sprint to Hybrid or Manual to use a separate worktree.",
+        "change_run_mode" => "Check the sprint's checkout settings and run mode.",
         _ => "Close the task as is. The queue then continues with the next task.",
     }
 }
@@ -891,7 +891,7 @@ fn automatic_queue_step<'a>(
     members: &'a [String], tasks: &HashMap<String, Value>, records: &Value,
     disposition: &Disposition, hybrid: bool,
 ) -> QueueStep<'a> {
-    queue_step_in_order(members, members, tasks, records, disposition, hybrid)
+    queue_step_in_order(members, members, tasks, records, disposition, hybrid, None)
 }
 
 fn queue_step_in_order<'a>(
@@ -901,6 +901,7 @@ fn queue_step_in_order<'a>(
     records: &Value,
     disposition: &Disposition,
     hybrid: bool,
+    isolated_slots: Option<usize>,
 ) -> QueueStep<'a> {
     let done = |id: &str| dependency_settled(id, records, disposition, hybrid);
     let pending: Vec<_> = members
@@ -1004,7 +1005,7 @@ fn queue_step_in_order<'a>(
             &none,
         ));
     }
-    if waiting {
+    if waiting && isolated_slots.is_none() {
         return QueueStep::Wait;
     }
     if pending.is_empty() {
@@ -1020,14 +1021,19 @@ fn queue_step_in_order<'a>(
     };
     // A draft that a proposed sprint revision holds back waits for it, without a hold.
     let held = |id: &str| records[id]["revisionPending"] == true;
-    let eligible: BTreeSet<_> = pending.iter().copied().filter(|id| !held(id)).collect();
+    if isolated_slots == Some(0) {
+        return QueueStep::Wait;
+    }
+    let eligible: BTreeSet<_> = pending.iter().copied()
+        .filter(|id| !held(id) && tasks[*id]["phase"] == "not_started")
+        .collect();
     if let Some(id) = priority.iter().map(String::as_str)
         .find(|id| eligible.contains(id) && records[*id]["deliverableBlocker"].is_null()
             && dependencies_ready(&records[*id], done))
     {
         return QueueStep::Start(id);
     }
-    if pending.iter().any(|id| held(id)) {
+    if waiting || pending.iter().any(|id| held(id)) {
         return QueueStep::Wait;
     }
     if let Some(id) = pending.iter().copied().find(|id| {
@@ -1123,15 +1129,61 @@ fn queue_disposition(snapshot: &Snapshot) -> Disposition {
 }
 
 fn automatic_checkout_unavailable(sprint: &Value) -> bool {
-    // Automatic runs in the project folder or in one worktree shared by the whole sprint.
     sprint["checkout"]["kind"].as_str().is_some_and(|kind| {
-        kind != "main" && !(kind == "worktree" && sprint["checkout"]["shared"] == true)
+        kind != "main" && !(kind == "worktree" && sprint["checkout"]["shared"].is_boolean())
     })
 }
 
-fn observed_step<'a>(snapshot: &'a Snapshot, disposition: &Disposition, hybrid: bool) -> QueueStep<'a> {
+fn working_for_parallel_start(phase: &Value) -> bool {
+    matches!(phase.as_str(), Some("planning" | "execution" | "review" | "verification" | "finalizing"))
+}
+
+fn staged_for_owner(snapshot: &Snapshot, id: &str) -> bool {
+    snapshot.isolated_worktree_sprint() && snapshot.isolated_checkout(id)
+        && snapshot.tasks.get(id).is_some_and(|task| task["phase"] == "result")
+        && snapshot.records[id]["status"] == "ready_to_merge"
+        && snapshot.records[id]["acceptance"].is_object()
+        && snapshot.records[id]["integration"].is_null()
+}
+
+fn isolated_slots(snapshot: &Snapshot, disposition: &Disposition, limit: usize) -> Option<usize> {
+    if !snapshot.isolated_worktree_sprint() {
+        return None;
+    }
+    let mut active = 0usize;
+    for id in &snapshot.roster {
+        let record = &snapshot.records[id];
+        if dependency_settled(id, &snapshot.records, disposition, false)
+            || automatic_skip(record, disposition.get(id))
+        {
+            continue;
+        }
+        // A mixed checkout roster retains sequential admission even if it
+        // contains isolated tasks. Never infer isolation from a sprint setting.
+        if !snapshot.isolated_checkout(id) {
+            return None;
+        }
+        let phase = &snapshot.tasks.get(id)?["phase"];
+        if working_for_parallel_start(phase) {
+            active += 1;
+        } else if phase != "not_started" && !staged_for_owner(snapshot, id) {
+            return Some(0);
+        }
+    }
+    Some(limit.saturating_sub(active))
+}
+
+fn observed_step_with_limit<'a>(
+    snapshot: &'a Snapshot, disposition: &Disposition, hybrid: bool, limit: usize,
+) -> QueueStep<'a> {
     queue_step_in_order(&snapshot.roster, &snapshot.priority, &snapshot.tasks,
-        &snapshot.records, disposition, hybrid)
+        &snapshot.records, disposition, hybrid,
+        if hybrid { None } else { isolated_slots(snapshot, disposition, limit) })
+}
+
+fn observed_step<'a>(snapshot: &'a Snapshot, disposition: &Disposition, hybrid: bool) -> QueueStep<'a> {
+    let limit = if snapshot.isolated_worktree_sprint() { crate::native_resources::sprint_task_limit() } else { 1 };
+    observed_step_with_limit(snapshot, disposition, hybrid, limit)
 }
 
 pub(crate) fn selected_now<'a>(snapshot: &'a Snapshot) -> Option<&'a str> {
@@ -1236,7 +1288,9 @@ pub(crate) fn live_execution_order(snapshot: &Snapshot) -> Value {
         };
         let Some(id) = candidate else { break; };
         if !pending.contains(id) { break; }
-        if mode == "automatic" && snapshot.sprint["checkout"]["shared"] != true && snapshot.projection_member(id).is_some_and(|(_, _, _, checkout)| checkout == Some("worktree")) {
+        if mode == "automatic" && snapshot.sprint["checkout"]["shared"] != true && !snapshot.isolated_worktree_sprint()
+            && snapshot.projection_member(id).is_some_and(|(_, _, _, checkout)| checkout == Some("worktree"))
+        {
             unranked.insert(id, "native_worktree_unavailable");
             pending.remove(id);
             stop = Some("queue_blocked");
@@ -2533,7 +2587,7 @@ impl Service {
                         .filter(|id| !settled(id))
                         .find_map(|id| tasks.get(id).and_then(|t| continuation_hold(id, t)));
                     let next = hold.unwrap_or_else(|| {
-                        match queue_step_in_order(members, &observed.priority, tasks, records, disposition, false)
+                        match observed_step(observed, disposition, false)
                         {
                             QueueStep::Hold(hold) => hold,
                             _ => Value::Null,
@@ -2670,6 +2724,7 @@ impl Service {
         for task in members.iter().filter(|id| !settled(id)) {
             let record = &records[task];
             if tasks.get(task).is_none_or(|t| t["phase"] != "result")
+                || staged_for_owner(observed, task)
                 || awaiting_owner_merge_checks(record)
                 || matches!(
                     record["conflict"].as_str(),
@@ -2696,6 +2751,11 @@ impl Service {
             if let Some(reason) = blocked {
                 self.acceptance_blocked(project, runtime, observed, task, &reason)
                     .await?;
+                return Ok(true);
+            }
+            if observed.isolated_worktree_sprint() && observed.isolated_checkout(task) {
+                // Automatic acceptance changed the overlay. Re-read it before
+                // admitting more work or offering the owner an integration.
                 return Ok(true);
             }
             self.automatic_finish(
@@ -2905,12 +2965,23 @@ impl Service {
                 if self.automatic_pass(project, runtime, &observed, &disposition).await? {
                     return Ok(());
                 }
-                match queue_step_in_order(&observed.roster, &observed.priority, &observed.tasks,
-                    &observed.records, &disposition, false)
-                {
+                match observed_step(&observed, &disposition, false) {
                     QueueStep::Hold(hold) => self.hold_or_repair(project, runtime, &observed, hold).await,
                     QueueStep::Complete => self.complete_queue(project, &observed).await,
-                    QueueStep::Wait => Ok(()),
+                    QueueStep::Wait => {
+                        // Wait for independent draft admissions and active work before
+                        // promoting a staged result into the single owner queue hold.
+                        let running = observed.roster.iter().any(|id| {
+                            observed.tasks.get(id).is_some_and(|task| working_for_parallel_start(&task["phase"]))
+                        });
+                        if !running && !matches!(observed_step_with_limit(&observed, &disposition, false, 1), QueueStep::Start(_)) {
+                            if let Some(task) = observed.priority.iter().find(|id| staged_for_owner(&observed, id)) {
+                                self.automatic_finish(project, runtime, sprint, task,
+                                    &observed.tasks[task]["executionId"], false).await?;
+                            }
+                        }
+                        Ok(())
+                    }
                     QueueStep::Start(task) =>
                         self.start_queue_task(project, runtime, &observed, task, true).await,
                 }
@@ -3045,7 +3116,7 @@ impl Service {
                 }
             }
         }
-        match queue_step_in_order(members, &observed.priority, tasks, records, &disposition, true) {
+        match observed_step(observed, &disposition, true) {
             QueueStep::Hold(hold) => {
                 let same = hold["code"] == prior["code"] && hold["taskId"] == prior["taskId"];
                 if hold["code"] == "task_failed" && same && !prior["allowedAt"].is_i64() {
@@ -3091,6 +3162,11 @@ impl Service {
         };
         if code == sprint_live::STALE || code == "stale_version" {
             self.sprint_wake.project(project);
+            return Ok(());
+        }
+        if matches!(code.as_str(), "git_in_progress" | "native_capacity_unavailable") {
+            // Both are refused before Start's durable intent. Reconsider them
+            // on the next queue tick without pausing for an owner decision.
             return Ok(());
         }
         let reason = start_reason(&code);

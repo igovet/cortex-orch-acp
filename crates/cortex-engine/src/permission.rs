@@ -195,6 +195,17 @@ pub fn classify(request: &Value, facts: &Facts<'_>) -> Verdict {
         .iter()
         .any(|(_, c)| matches!(c, PathClass::Private | PathClass::LiveStore));
     let outside = targets.unclassified || targets.paths.iter().any(|(inside, _)| !inside);
+    if kind == Some("search") && matches!(name, "Glob" | "Grep") {
+        let input = &request["toolCall"]["rawInput"];
+        if skill_discovery(name, input, &targets) {
+            return verdict(refuse, "skill_catalogue_required");
+        }
+        // The native Claude launch asks for searches, including searches for
+        // ordinary files. A checked checkout target can be allowed silently.
+        if !outside && !private && !credential && facts.runtime_answers_native {
+            return verdict(Action::Allow, "native_project_search");
+        }
+    }
     // Auto allows the remaining native requests without an owner card.
     if auto {
         let rule = if deletion {
@@ -283,7 +294,44 @@ pub fn classify(request: &Value, facts: &Facts<'_>) -> Verdict {
 struct Targets {
     paths: Vec<(bool, PathClass)>,
     unclassified: bool,
+    skill_directory: bool,
 }
+
+fn skill_directory(path: &Path) -> bool {
+    let mut previous = None;
+    for part in path.components() {
+        let Component::Normal(name) = part else {
+            previous = None;
+            continue;
+        };
+        if name == "skills" && matches!(previous, Some(".agents" | ".claude" | ".codex")) {
+            return true;
+        }
+        previous = name.to_str();
+    }
+    false
+}
+
+fn skill_discovery(tool: &str, input: &Value, targets: &Targets) -> bool {
+    let scope = input["path"].as_str().unwrap_or("");
+    // Grep's pattern is source text. Only its filename filter or directory
+    // indicates discovery. Inspecting one named skill file is ordinary work.
+    if tool == "Grep"
+        && Path::new(scope).file_name().is_some_and(|name| name == "SKILL.md")
+        && !scope.contains(['*', '?', '[', '{'])
+    {
+        return false;
+    }
+    let filename_filter = if tool == "Glob" { "pattern" } else { "glob" };
+    targets.skill_directory
+        || input[filename_filter].as_str().is_some_and(|pattern| {
+            pattern.split(['/', ',', '{', '}']).any(|part| {
+                let part = part.trim_start_matches('*');
+                part.eq_ignore_ascii_case("SKILL.md") || part.eq_ignore_ascii_case("SKILL.*")
+            }) || skill_directory(&Path::new(scope).join(pattern))
+        })
+}
+
 /// Paths a native request names: ACP `locations`, the tool's
 /// `path`/`file_path`/`notebook_path`, and the literal leading directories of a
 /// Glob `pattern` or Grep `glob`. A relative path is taken from the project
@@ -292,6 +340,7 @@ fn targets(request: &Value, facts: &Facts<'_>) -> Targets {
     let mut out = Targets {
         paths: Vec::new(),
         unclassified: false,
+        skill_directory: false,
     };
     let Some(root) = resolved(facts.root) else {
         out.unclassified = true;
@@ -362,7 +411,9 @@ fn targets(request: &Value, facts: &Facts<'_>) -> Targets {
                 // Preserve private names along the declared path as well as
                 // the resolved target when a symlink changes classification.
                 let class = (facts.class)(&real).max((facts.class)(&path));
-                out.paths.push((real.starts_with(&root), class));
+                let inside = real.starts_with(&root);
+                out.skill_directory |= skill_directory(&real) || skill_directory(&path);
+                out.paths.push((inside, class));
             }
             None => out.unclassified = true,
         }
@@ -884,6 +935,54 @@ mod tests {
                     (allow, "outside_read"),
                     (allow, "auto_outside_read"),
                 ],
+            ),
+            (
+                json!({"toolCall":{"name":"Glob","kind":"search","rawInput":{"path":home,"pattern":"**/SKILL.md"}}}),
+                [(refuse, "skill_catalogue_required"); 3],
+            ),
+            (
+                json!({"toolCall":{"name":"Glob","kind":"search","rawInput":{"pattern":"~/.codex/skills/**"}}}),
+                [(refuse, "skill_catalogue_required"); 3],
+            ),
+            (
+                json!({"toolCall":{"name":"Glob","kind":"search","rawInput":{"path":home.join(".claude"),"pattern":"skills/**"}}}),
+                [(refuse, "skill_catalogue_required"); 3],
+            ),
+            (
+                json!({"toolCall":{"name":"Grep","kind":"search","rawInput":{"path":home.join(".agents/skills"),"pattern":"description"}}}),
+                [(refuse, "skill_catalogue_required"); 3],
+            ),
+            (
+                json!({"toolCall":{"name":"Grep","kind":"search","rawInput":{"path":"src","pattern":"next"}}}),
+                [(allow, "native_project_search"); 3],
+            ),
+            (
+                json!({"toolCall":{"name":"Glob","kind":"search","rawInput":{"path":".agents/skills","pattern":"**/SKILL.md"}}}),
+                [(refuse, "skill_catalogue_required"); 3],
+            ),
+            (
+                json!({"toolCall":{"name":"Glob","kind":"search","rawInput":{"pattern":"**/SKILL.md"}}}),
+                [(refuse, "skill_catalogue_required"); 3],
+            ),
+            (
+                json!({"toolCall":{"name":"Grep","kind":"search","rawInput":{"path":".claude/skills","pattern":"description"}}}),
+                [(refuse, "skill_catalogue_required"); 3],
+            ),
+            (
+                json!({"toolCall":{"name":"Grep","kind":"search","rawInput":{"pattern":"description","glob":"**/{README.md,SKILL.md}"}}}),
+                [(refuse, "skill_catalogue_required"); 3],
+            ),
+            (
+                json!({"toolCall":{"name":"Grep","kind":"search","rawInput":{"path":"src","pattern":"SKILL.md","glob":"*.rs"}}}),
+                [(allow, "native_project_search"); 3],
+            ),
+            (
+                json!({"toolCall":{"name":"Grep","kind":"search","rawInput":{"path":".agents/skills/example/SKILL.md","pattern":"description"}}}),
+                [(allow, "native_project_search"); 3],
+            ),
+            (
+                read(&root.join(".agents/skills/example/SKILL.md")),
+                [(allow, "native_read"), (allow, "native_read"), (allow, "auto")],
             ),
             (
                 read(Path::new("~/notes.txt")),

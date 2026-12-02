@@ -205,20 +205,21 @@ fn failure(update: &Value, cortex: bool) -> Option<String> {
             .iter()
             .filter_map(|v| v.as_str()),
     );
-    let structured = [
-        &raw["structuredContent"],
-        &raw["result"]["structuredContent"],
-    ]
-    .into_iter()
-    .find_map(|v| v["message"].as_str().map(str::to_owned));
+    let reason = |v: &Value| {
+        v["message"].as_str()
+            .or_else(|| v["hint"].as_str())
+            .or_else(|| cortex.then(|| command_failure_hint(v)).flatten())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+    };
+    let structured = [&raw["structuredContent"], &raw["result"]["structuredContent"], raw]
+        .into_iter()
+        .find_map(reason);
     let message = structured
         .or_else(|| {
             texts.iter().find_map(|t| {
                 let v: Value = serde_json::from_str(unfenced(t)).ok()?;
-                v["message"]
-                    .as_str()
-                    .filter(|m| !m.trim().is_empty())
-                    .map(str::to_owned)
+                reason(&v)
             })
         })
         .or_else(|| {
@@ -229,6 +230,74 @@ fn failure(update: &Value, cortex: bool) -> Option<String> {
         })?;
     Some(redacted(message.trim(), 1000))
 }
+/// A command may have produced effects before failing. Use a fixed display hint
+/// for known terminal receipts instead of dumping the raw result into the error.
+fn command_failure_hint(v: &Value) -> Option<&'static str> {
+    if v["settled"] != true
+        || !v["tool_call_ref"].as_str().is_some_and(|r| r.starts_with("native-command:"))
+    {
+        return None;
+    }
+    Some(match v["failure"].as_str()? {
+        "timeout" => "The command exceeded its time limit. Check its retained output and any effects before retrying.",
+        "process_signalled" => "A signal ended the command. Check its retained output and any effects before retrying.",
+        "owner_stopped" => "The command was stopped. Check its retained output and any effects; do not automatically restart it.",
+        "authority_changed" => "The command lost authority while running. Check its retained output and any effects; do not rerun it through another route.",
+        "wait_failed" | "interrupted_or_timeout" => "Cortex could not confirm a normal command exit. Inspect the retained receipt and reconcile any effects before retrying.",
+        _ => return None,
+    })
+}
+
+/// Retain a diagnostic category even when the adapter only sent status=failed.
+fn failure_detail(update: &Value, prior: &Value, cortex: bool) -> Value {
+    fn code(v: &Value) -> Option<&str> {
+        v.as_str().filter(|s| {
+            (1..=64).contains(&s.len())
+                && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                && !crate::machine::secret_name(s)
+                && redacted(s, 64) == *s
+        })
+    }
+
+    let raw = &update["rawOutput"];
+    let result = &raw["result"];
+    let parsed = cortex.then(|| {
+        output_text(raw, 0)
+            .or_else(|| output_text(&update["content"], 0))
+            .filter(|text| text.len() <= TEXT_LIMIT)
+            .and_then(|text| serde_json::from_str::<Value>(unfenced(&text)).ok())
+    }).flatten().unwrap_or(Value::Null);
+    let envelope = [&result["structuredContent"], &raw["structuredContent"], &parsed, raw];
+    let reported = cortex.then(|| {
+        [&raw["error"]["data"]["code"], &raw["error"]["code"]]
+            .into_iter()
+            .chain(envelope.iter().map(|v| &v["code"]))
+            .chain(envelope.iter().map(|v| &v["error"]))
+            .chain(envelope.iter().map(|v| &v["failure"]))
+            .find_map(code)
+    }).flatten();
+    let kind = update["kind"].as_str().or_else(|| prior["kind"].as_str());
+    let exit = [&raw["exitCode"], &raw["exit_code"], &result["exit_code"],
+        &result["structuredContent"]["exit_code"], &raw["structuredContent"]["exit_code"],
+        &parsed["exit_code"]]
+        .into_iter().find_map(Value::as_i64);
+    let (code, reason) = if let Some(code) = reported {
+        (code, "tool_reported_code")
+    } else if exit.is_some_and(|exit| exit != 0) {
+        ("command_exit_nonzero", "command_reported_exit_code")
+    } else if raw["error"]["code"].is_number() {
+        ("tool_rpc_failed", "rpc_error_without_tool_code")
+    } else {
+        (match (cortex, kind) {
+            (true, _) => "cortex_tool_failed",
+            (_, Some("edit")) => "native_edit_failed",
+            (_, Some("execute")) => "native_command_failed",
+            _ => "native_tool_failed",
+        }, "engine_reported_failure_without_code")
+    };
+    json!({"code":code,"reason":reason,"exit_code":exit})
+}
+
 /// Display only the meaning of a batch envelope, not its read bodies. Inspect the
 /// full observed reply before the normal display output can be clipped.
 fn batch_display(update: &Value, safe: &mut Value) -> bool {
@@ -262,7 +331,8 @@ fn batch_display(update: &Value, safe: &mut Value) -> bool {
     }
     let Some(items) = envelope["results"].as_array().filter(|a| (1..=8).contains(&a.len()))
         else { return false };
-    let (mut paged, mut deferred, mut errors, mut unrun) = (0, 0, Vec::new(), Vec::new());
+    let (mut paged, mut deferred, mut images, mut errors, mut unrun) =
+        (0, 0, 0, Vec::new(), Vec::new());
     for item in items {
         let (Some(id), Some(tool)) = (item["id"].as_str(), item["tool"].as_str())
             else { return false };
@@ -275,6 +345,7 @@ fn batch_display(update: &Value, safe: &mut Value) -> bool {
                     paged += 1;
                 }
             }
+            Some("deferred") if item["reason"] == "image_requires_individual_read" => images += 1,
             Some("deferred") => deferred += 1,
             Some("error") => {
                 let code = item["error"]["code"].as_str().unwrap_or("tool_error");
@@ -293,6 +364,9 @@ fn batch_display(update: &Value, safe: &mut Value) -> bool {
     }
     if deferred > 0 {
         notices.push(format!("Results retained for a separate read ({deferred})."));
+    }
+    if images > 0 {
+        notices.push(format!("Images require an individual read ({images})."));
     }
     if !notices.is_empty() {
         safe["batchNotice"] = json!(notices.join(" "));
@@ -313,12 +387,37 @@ fn batch_display(update: &Value, safe: &mut Value) -> bool {
     true
 }
 
+/// A successful wait can report a failed command. Only an explicit MCP success
+/// reply for this exact tool and a settled bound receipt can correct the display
+/// status. Opaque engine failures and contradictory RPC errors stay failed.
+fn observed_command_wait(update: &Value, title: Option<&str>) -> bool {
+    if !matches!(title, Some("mcp__cortex__command_wait" | "mcp.cortex.command_wait")) {
+        return false;
+    }
+    let raw = &update["rawOutput"];
+    if !raw["error"].is_null() || raw["isError"] == true || raw["result"]["isError"] == true {
+        return false;
+    }
+    [raw, &raw["result"]].into_iter().any(|reply| {
+        let v = &reply["structuredContent"];
+        reply["isError"] == false
+            && v["settled"] == true
+            && v["tool_call_ref"].as_str().is_some_and(|r| r.starts_with("native-command:"))
+            && matches!(v["operation"].as_str(), Some("command_run" | "outside_command"))
+            && match v["state"].as_str() {
+                Some("exited") => v["complete"] == true && v["exit_code"].as_i64().is_some(),
+                Some("incomplete") => v["complete"] == false,
+                _ => false,
+            }
+    })
+}
+
 /// What a row shows of one tool update: its kind, its input, its result, file
 /// locations and the engine's own diff blocks. Every text is bounded and
 /// credential-redacted; no call is hidden as a whole.
 /// `prior` is the title and kind of the call's retained announcement: an engine
 /// (claude-agent-acp) sends the input and result in later untitled updates.
-fn selected(update: &Value, safe: &mut Value, prior: &Value) {
+fn selected(update: &Value, safe: &mut Value, prior: &Value, role: &str) {
     let own = update["kind"].as_str().filter(|k| KINDS.contains(k));
     if let Some(kind) = own {
         safe["kind"] = json!(kind);
@@ -326,10 +425,18 @@ fn selected(update: &Value, safe: &mut Value, prior: &Value) {
     let title = update["title"].as_str().or_else(|| prior["title"].as_str());
     let cortex = title.is_some_and(|t| t.contains("mcp__cortex__") || t.contains("mcp.cortex."));
     let batch = title.is_some_and(|t| t.ends_with("mcp__cortex__read_batch") || t.ends_with("mcp.cortex.read_batch"));
-    if !(batch && batch_display(update, safe)) {
+    let tool = update["title"].as_str().or_else(|| {
+        prior["title"].as_str()?.strip_prefix(role)?.strip_prefix(": ")
+    });
+    if safe["status"] == "failed" && observed_command_wait(update, tool) {
+        safe["status"] = json!("completed");
+    } else if !(batch && batch_display(update, safe)) {
         if let Some(reason) = failure(update, cortex) {
             safe["failure"] = json!(reason);
         }
+    }
+    if safe["status"] == "failed" {
+        safe["_meta"]["cortexToolFailure"] = failure_detail(update, prior, cortex);
     }
     if let Some(raw) = update.get("rawInput").and_then(input) {
         safe["rawInput"] = raw;
@@ -424,9 +531,12 @@ fn display(
             // of its input, its locations and an edit's diff. Outputs, thoughts,
             // permission envelopes, read bodies and private report/draft bodies
             // are deliberately not copied into display history.
-            selected(update, &mut safe, prior);
+            selected(update, &mut safe, prior, role);
             if let Some(notice) = update["_meta"].get("cortexMcpServerStatus") {
-                safe["_meta"] = json!({"cortexMcpServerStatus":notice});
+                safe["_meta"]["cortexMcpServerStatus"] = notice.clone();
+            }
+            if let Some(failure) = safe.get_mut("_meta").and_then(|meta| meta.get_mut("cortexToolFailure")).and_then(Value::as_object_mut) {
+                failure.insert("role".into(), json!(role));
             }
             Some(Display::Update(safe))
         }
@@ -451,14 +561,13 @@ fn prior_call(
     attempt: &str,
     update: &Value,
 ) -> CoreResult<Value> {
-    let selectable = ["rawInput", "content", "rawOutput"]
-        .iter()
-        .any(|k| !update[*k].is_null());
+    let selectable = ["rawInput", "content", "rawOutput"].iter().any(|k| !update[*k].is_null());
+    let failed = update["status"] == "failed";
     let call = update["toolCallId"]
         .as_str()
         .filter(|s| !s.is_empty() && s.len() <= 512);
     let (true, Some(call), None) = (
-        update["sessionUpdate"] == "tool_call_update" && selectable,
+        update["sessionUpdate"] == "tool_call_update" && (selectable || failed),
         call,
         update.get("title"),
     ) else {
@@ -499,6 +608,7 @@ pub(crate) async fn record(
     executor: &Arc<StoreExecutor>,
     credential: &Credential,
     engine_session: &str,
+    engine: cortex_engine::environment::EngineKind,
     params: Value,
 ) -> CoreResult<()> {
     let credential = credential.clone();
@@ -514,6 +624,7 @@ pub(crate) async fn record(
                     &engine_session,
                     &Value::Null,
                     Some((text, engine_id)),
+                    None,
                 )
                 .map(|_| ())
             })?;
@@ -521,7 +632,7 @@ pub(crate) async fn record(
         }
         Some(Display::Update(_)) => executor
             .write(move |db| {
-                record_tx(db, &credential, &engine_session, &params, None).map(|_| ())
+                record_tx(db, &credential, &engine_session, &params, None, Some(engine)).map(|_| ())
             })?
             .await
             .map_err(|_| CoreError::Refused("native_host_closed"))?,
@@ -549,7 +660,7 @@ pub(crate) async fn record_steering_reply(
     executor.write(move |db| {
         let identity = cortex_core::channels::authenticate(db, &credential.channel_id, credential.secret(), true)?;
         let Some((session, seq)) = record_tx(
-            db, &credential, &engine_session, &Value::Null, Some((text, engine_id)),
+            db, &credential, &engine_session, &Value::Null, Some((text, engine_id)), None,
         )? else {
             return Ok(None);
         };
@@ -567,6 +678,7 @@ fn record_tx(
     engine_session: &str,
     params: &Value,
     message: Option<(String, Option<String>)>,
+    engine: Option<cortex_engine::environment::EngineKind>,
 ) -> CoreResult<Option<(String, i64)>> {
     // Final updates may arrive after result_submit revoked the channel. Bind
     // them to the persisted exact attempt/session/current epoch, not readiness
@@ -595,9 +707,14 @@ fn record_tx(
         Some((text, engine_id)) => Display::Message(text, engine_id),
         None => {
             let prior = prior_call(db, task, attempt, &params["update"])?;
-            let Some(item) = display(params, engine_session, attempt, role, &prior)? else {
+            let Some(mut item) = display(params, engine_session, attempt, role, &prior)? else {
                 return Ok(None);
             };
+            if let (Display::Update(update), Some(engine)) = (&mut item, engine) {
+                if let Some(failure) = update.get_mut("_meta").and_then(|meta| meta.get_mut("cortexToolFailure")).and_then(Value::as_object_mut) {
+                    failure.insert("engine".into(), json!(engine.name()));
+                }
+            }
             item
         }
     };
@@ -805,14 +922,14 @@ mod tests {
         async fn chunk(&self, text: &str) {
             let update = json!({"sessionId":"wire","update":{"sessionUpdate":"agent_message_chunk",
                 "content":{"type":"text","text":text}}});
-            record(self.executor(), &self.credential, "wire", update)
+            record(self.executor(), &self.credential, "wire", cortex_engine::environment::EngineKind::Claude, update)
                 .await
                 .unwrap();
         }
         async fn tool(&self, call: &str) {
             let update = json!({"sessionId":"wire","update":{"sessionUpdate":"tool_call",
                 "toolCallId":call,"title":"Read","status":"pending"}});
-            record(self.executor(), &self.credential, "wire", update)
+            record(self.executor(), &self.credential, "wire", cortex_engine::environment::EngineKind::Claude, update)
                 .await
                 .unwrap();
         }
@@ -930,7 +1047,7 @@ mod tests {
         assert!(convert(invalid, EngineKind::Claude, "ru").is_none());
         let safe = convert(raw, EngineKind::Claude, "ru").unwrap();
         assert!(!safe.to_string().contains("/mcp"));
-        record(f.executor(), &f.credential, "wire", safe).await.unwrap();
+        record(f.executor(), &f.credential, "wire", EngineKind::Claude, safe).await.unwrap();
         f.executor().write(|db| {
             let count: i64 = db.query_row("SELECT count(*) FROM host_transcript", [], |r| r.get(0))?;
             assert_eq!(count, 0);
@@ -946,6 +1063,77 @@ mod tests {
             assert!(text.contains("Не удалось запустить сервер MCP"), "{text}");
             assert!(text.contains("mcpServerStatus"), "{text}");
             assert!(!text.contains("/mcp"), "{text}");
+            Ok(())
+        }).unwrap().await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn command_wait_activity_distinguishes_tool_success_from_command_outcome() {
+        let prior = json!({"title":"worker: mcp__cortex__command_wait"});
+        for (state, complete, failure, exit_code) in [
+            ("exited", true, None, Some(7)),
+            ("incomplete", false, Some("process_signalled"), None),
+            ("incomplete", false, Some("owner_stopped"), None),
+        ] {
+            let body = json!({"state":state,"tool_call_ref":"native-command:fixture",
+                "operation":"outside_command","settled":true,"complete":complete,
+                "exit_code":exit_code,"failure":failure});
+            let mut update = json!({"sessionUpdate":"tool_call_update","toolCallId":"wait",
+                "status":"failed","rawOutput":{"isError":false,"structuredContent":body}});
+            let project = |update: &Value, prior: &Value| {
+                let Some(Display::Update(row)) = display(
+                    &json!({"sessionId":"wire","update":update}), "wire","attempt","worker",prior,
+                ).unwrap() else { panic!("missing tool row") };
+                row
+            };
+            let row = project(&update, &prior);
+            assert_eq!(row["status"], "completed");
+            assert!(row["_meta"]["cortexToolFailure"].is_null());
+            assert!(row["failure"].is_null());
+            assert!(row["rawOutput"].as_str().unwrap().contains(state));
+            let shell = project(&update, &json!({"title":"worker: mcp__cortex__command_run"}));
+            assert_eq!(shell["status"], "failed");
+            if let Some(code) = failure {
+                assert_eq!(shell["_meta"]["cortexToolFailure"]["code"], code);
+                assert!(shell["failure"].as_str().unwrap().contains("retained output"));
+            } else {
+                assert_eq!(shell["_meta"]["cortexToolFailure"]["code"], "command_exit_nonzero");
+            }
+            update["rawOutput"]["isError"] = json!(true);
+            assert_eq!(project(&update,&prior)["status"],"failed");
+            update["rawOutput"].as_object_mut().unwrap().remove("isError");
+            assert_eq!(project(&update,&prior)["status"],"failed");
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_tool_activity_keeps_code_and_exact_producer_binding() {
+        use cortex_engine::environment::EngineKind;
+        let f = Streaming::new();
+        let reply = json!({"code":"unknown_command_ref"}).to_string();
+        for update in [
+            json!({"sessionUpdate":"tool_call","toolCallId":"edit","title":"Edit","kind":"edit","status":"pending"}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"edit","status":"failed"}),
+            json!({"sessionUpdate":"tool_call","toolCallId":"wait","title":"mcp__cortex__command_wait","status":"pending"}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"wait","status":"failed",
+                "content":[{"type":"content","content":{"type":"text","text":format!("```\n{reply}\n```")}}]}),
+        ] {
+            record(f.executor(), &f.credential, "wire", EngineKind::Claude,
+                json!({"sessionId":"wire","update":update})).await.unwrap();
+        }
+        f.executor().read(|db| {
+            let rows: Vec<String> = db.prepare("SELECT update_json FROM host_updates
+                WHERE session_id='display' AND json_extract(update_json,'$.status')='failed' ORDER BY seq")?
+                .query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            assert_eq!(rows.len(), 2);
+            for (row, (code, reason)) in rows.iter().zip([
+                ("native_edit_failed", "engine_reported_failure_without_code"),
+                ("unknown_command_ref", "tool_reported_code"),
+            ]) {
+                let row: Value = serde_json::from_str(row)?;
+                assert_eq!(row["_meta"]["cortexToolFailure"], json!({"code":code,"reason":reason,
+                    "role":"orchestrator","engine":EngineKind::Claude.name(),"exit_code":null}));
+            }
             Ok(())
         }).unwrap().await.unwrap().unwrap();
     }

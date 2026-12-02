@@ -1,7 +1,7 @@
-import { automaticQueueOf, readableCheckReason, ACCESS_MODES, effortLabel, emptySession, engineLabel, isOpen, LANGUAGES, machineDefaults } from "@cortex/workspace-domain";
+import { acceptedVersionSuffix, automaticQueueOf, readableCheckReason, ACCESS_MODES, effortLabel, emptySession, engineLabel, isOpen, LANGUAGES, machineDefaults } from "@cortex/workspace-domain";
 import type { Check, Decision, EngineKey, Machine, Message, SessionOptions, TaskSession, TaskSettings, Worker, WorkerRoute, WorkerStatus } from "@cortex/workspace-domain";
 import { automaticAcceptanceHold, automaticStaleResultHold, staleResult, clock, interruptedTurn, ownerHold, currentModelId, plainChoice, readyLabel, readyStep, replanStopping, sameBranch, type TaskView, type WorkspaceIndex } from "./selectors";
-import { inTask, plainReason, STATUS_SETTINGS_PAGE } from "./status-text";
+import { inTask, plainReason, resourceWaitLabel, STATUS_SETTINGS_PAGE } from "./status-text";
 import { workspaceCopy } from "./copy";
 
 /** Read models for the task session. Every count on the screen comes from these lists; nothing here changes state. */
@@ -27,9 +27,14 @@ const FAILED_AS: Record<string, Face> = {
 /** A finished worker whose check failed never reads as a clean finish. A cancelled worker whose session is still being
  *  stopped reads as stopping; an attempt a newer plan replaced says so rather than reading as a current failure. */
 export function workerState(w: Worker): Face {
+  const resource = resourceWaitLabel(w.resourceWait);
+  if (resource || w.waitLabel) return { label: resource ?? w.waitLabel!, tone: "st-warn", icon: "hourglass" };
   if (w.externalWait?.open && (w.status === "working" || w.status === "unknown") && !w.stale && !w.superseded && w.replacedIn === undefined)
     return { label: w.externalWait.historical ? "Last recorded external wait" : "Waiting for external job", tone: "st-idle", icon: "hourglass" };
   if (w.status === "cancelled" && w.stopping) return { label: "Stopping…", tone: "st-warn", icon: "loader", spin: true };
+  if (w.status === "cancelled" && w.endedReason === "stopped_by_coordinator")
+    return w.stopUnconfirmed ? { label: "Stop not confirmed", tone: "st-warn", icon: "help" }
+      : { label: "Stopped by coordinator", tone: "st-idle", icon: "x-circle" };
   if (w.status === "failed" && w.replacedIn !== undefined) return { label: `Replaced in plan v${w.replacedIn}`, tone: "st-idle", icon: "refresh" };
   if (w.status === "failed" && w.blockerKind && Object.hasOwn(FAILED_AS, w.blockerKind)) return FAILED_AS[w.blockerKind];
   const failed = w.status === "completed" ? w.result?.checks.filter(c => c.outcome === "failed").length ?? 0 : 0;
@@ -105,8 +110,8 @@ export function sessionModel(index: WorkspaceIndex, id: string): SessionModel | 
   const nodes = session.plan?.nodes ?? [], byId = new Map(workers.map(w => [w.id, w]));
   return {
     view, session, workers, messages, mode: composerMode(view),
-    active: workers.filter(w => ACTIVE.includes(w.status) && !w.stale), finished: workers.filter(isFinished), running: workers.filter(w => w.status === "working"),
-    queue: messages.filter(m => m.delivery === "queued"), open: view.task.closedAs === "unconfirmed" ? [] : session.decisions.filter(isOpen),
+    active: workers.filter(w => ACTIVE.includes(w.status) && !w.stale), finished: workers.filter(isFinished), running: workers.filter(w => w.status === "working" && !w.resourceWait && !w.waitLabel),
+    queue: messages.filter(m => m.mode === "queue" && m.delivery === "queued" && m.workerId === null), open: view.task.closedAs === "unconfirmed" ? [] : session.decisions.filter(isOpen),
     planDone: nodes.filter(n => n.workerId && byId.get(n.workerId)?.status === "completed").length, planTotal: nodes.length,
   };
 }
@@ -119,7 +124,7 @@ export const stoppedAt = (m: SessionModel) => {
 
 /** Whether work is going on right now: the task runs or a worker still does. A task that waits for an answer with nothing
  *  running is waiting for the owner, and says so wherever its state shows, never "Working". */
-export const workingNow = (m: SessionModel) => m.running.length > 0 || m.view.task.status === "working";
+export const workingNow = (m: SessionModel) => m.running.length > 0 || (m.view.task.status === "working" && !m.view.waitFact);
 /** The Conversation's live line, which speaks for the coordinator alone: while workers run it waits for them, and a worker's own
  *  step (its command, edit or read) is read on that worker's page, never here. */
 // Legacy servers and retained roles may not send a label.
@@ -167,6 +172,7 @@ function chipOf(m: SessionModel): Chip {
   if (m.view.unknown && task.status !== "stopping") return { icon: "alert", tone: "st-idle", text: m.mode === "unconfirmed" ? "Not confirmed" : m.view.fact.text };
   if (m.view.ownerDecision) return { icon: m.view.fact.icon ?? "question", tone: "st-warn", text: "Needs you" };
   if (m.view.ownerIntegration) return { icon: "merge", tone: "st-warn", text: "Needs you", next: "Confirm integration" };
+  if (m.view.waitFact) return { ...m.view.waitFact, icon: "hourglass" };
   if (m.view.automaticFact) return { ...m.view.automaticFact, icon: m.view.automaticFact.icon ?? "hourglass" };
   if (task.observedPhase === "recovery") {
     // A recovery whose stop or process exit is not confirmed does not wait for the owner: it waits for that evidence.
@@ -198,7 +204,7 @@ export function phases(m: SessionModel): Phase[] {
   if (closedAs === "external") return [{ label: "Done outside the app", state: "done" }];
   if (result && !closedAs && (conflict !== "none" || ["review", "ready_to_merge", "done"].includes(status))) {
     const finished = m.view.task.integration?.automatic ? "Done" : sameBranch(m.view.task, m.view.target) ? "Finished" : "Merged";
-    const held = acceptance ? `${acceptance.automatic ? "Automatically accepted" : "Accepted"} v${acceptance.version}` : `Result v${result.version}`;
+    const held = acceptance ? `${acceptance.automatic ? "Automatically accepted" : "Accepted"}${acceptedVersionSuffix(acceptance)}` : `Result v${result.version}`;
     const end: Phase[] = status === "review" ? [{ label: `Result v${result.version}`, state: "now" }]
       : (work === "merged" || (status === "done" && m.view.task.integration?.automatic)) ? [{ label: held, state: "done" }, { label: m.view.task.integration?.method === "commit" && m.view.task.integration.committed !== false ? "Committed" : finished, state: "done" }]
       : [{ label: conflict === "resolving" ? "Resolving conflict" : held, state: "now" }, { label: finished, state: "todo" }];

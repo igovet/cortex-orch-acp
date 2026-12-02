@@ -2138,6 +2138,99 @@ esac
     }
 
     #[tokio::test]
+    async fn board_and_details_show_the_same_task_route_and_accepted_result_number() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let base = std::env::temp_dir().join(format!("owner-board-facts-{}", crate::identity().unwrap()));
+        std::fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
+        let _cleanup = Cleanup(base.clone());
+        let root = base.join("project");
+        std::fs::create_dir(&root).unwrap();
+        let state = base.join("state");
+        let service = crate::Service::bind_native(crate::Config {
+            allowed_root: base.clone(), state_dir: state.clone(), runtime_dir: base.join("run"),
+            launch: crate::LaunchSpec::bare(), request_timeout: std::time::Duration::from_secs(10),
+            shutdown_timeout: std::time::Duration::from_millis(150), event_capacity: 32,
+        }, Arc::new(UnqualifiedRoutes)).await.unwrap();
+        let registration = service.register(&root, "Display fixture").await.unwrap();
+        let project = registration["projectId"].as_str().unwrap();
+        service.activate(project).await.unwrap();
+        let runtime = service.state.lock().await.native[project].clone();
+        runtime.followers.store(false, std::sync::atomic::Ordering::Relaxed);
+
+        let store = context::open(&root, OpenMode::RuntimeValidate).unwrap().unwrap();
+        let command = |key: &str, operation: &str, target: &str, version: &str, payload: Value| {
+            json!({"protocol":{"major":1,"minor":8},"requestId":key,"projectId":project,
+                "actorId":actor(),"operation":operation,"target":target,"expectedVersion":version,
+                "ownerEpoch":null,"payload":payload})
+        };
+        let settings_for = |model: &str| json!({"model":model,"effort":"high","mode":"guarded","language":"en"});
+        let astra = "codex:astra";
+        let opus = "claude:opus";
+        let create = workspace::create_draft(&store, project, &actor(), &command("create-display",
+            "tasks.create", project, "0", json!({"description":"Display fixture","settings":settings_for(astra)}))).unwrap().receipt;
+        let draft = create["target"].as_str().unwrap();
+        let started = workspace::start_native(&store, project, &actor(), &command("start-display",
+            "tasks.start", draft, create["entityVersion"].as_str().unwrap(), json!({}))).unwrap();
+        let task = started["task"].as_str().unwrap();
+
+        let machine = |op, params| service.machine(
+            serde_json::from_value(json!({"op":op,"projectId":project,"params":params})).unwrap(),
+        );
+        let update = |model: &str| {
+            let accepted = store.write(|db| {
+                lifecycle::event_tx(db, task, "NATIVE_TASK_SETTINGS", json!({"settings":settings_for(model)}))?;
+                let _ = lifecycle::event_tx(db, task, "TASK_STATE_CHANGED", json!({"previous":"RECONCILING","state":"COMPLETED"}))?;
+                db.query_row("SELECT max(id) FROM runtime_events WHERE task_id=?", [task], |row| row.get::<_, i64>(0))
+                    .map_err(Into::into)
+            }).unwrap();
+            let saved = json!({"tasks":{draft:{"settings":settings_for(astra),"status":"done","closedAs":"as_is",
+                "acceptance":{"version":accepted.to_string(),"digest":"fixture-result"}}},"sprints":[]});
+            let path = product_path(&state, project).unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            settings::write_json(&path, &saved).unwrap();
+            accepted.to_string()
+        };
+        for (model, number) in [(opus, 1), (astra, 2)] {
+            let event_id = update(model);
+            assert_ne!(event_id, number.to_string());
+            let board = machine("product.board", json!({})).await.unwrap();
+            let details = machine("product.facts", json!({"taskIds":[],"defer":true})).await.unwrap();
+            let card = &board["result"]["tasks"][draft];
+            let full = &details["result"]["product"]["tasks"][draft];
+            assert_eq!(full["settings"]["model"], model);
+            assert_eq!(full["acceptance"]["version"], event_id);
+            assert_eq!(full["acceptance"]["displayVersion"], number);
+            assert_eq!(full["acceptance"]["digest"], "fixture-result");
+            assert_eq!(card["settings"], full["settings"]);
+            assert_eq!(card["acceptance"], full["acceptance"]);
+            let fallback = super::super::task_facts::read(&root, &state, project, &mut Git::new())
+                .await.unwrap();
+            assert_eq!(fallback["tasks"][draft]["acceptance"], full["acceptance"]);
+            assert_eq!(fallback["tasks"][draft]["settings"], full["settings"]);
+            // Presentation never rewrites the concurrency identity in the saved decision.
+            assert_eq!(super::super::native::product(&state, project).unwrap()["tasks"][draft]["acceptance"]["version"], event_id);
+        }
+        // Publishing again does not relabel or replace the already accepted decision.
+        let saved = super::super::native::product(&state, project).unwrap()["tasks"][draft]["acceptance"].clone();
+        store.write(|db| {
+            lifecycle::event_tx(db, task, "TASK_STATE_CHANGED", json!({"previous":"RECONCILING","state":"COMPLETED"}))
+        }).unwrap();
+        let card = machine("product.board", json!({})).await.unwrap();
+        let acceptance = &card["result"]["tasks"][draft]["acceptance"];
+        assert_eq!(acceptance["displayVersion"], 2);
+        assert_eq!(acceptance["version"], saved["version"]);
+        assert_eq!(acceptance["digest"], saved["digest"]);
+        service.stop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn finished_native_result_is_presented_acceptable_and_accept_records_it() {
         let (root, runtime, draft) = completed().await;
         let task = presented(&runtime, &draft).await;
@@ -3654,7 +3747,11 @@ esac
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(after["result"]["version"], result["version"]);
         assert_eq!(after["result"]["sourceVersion"], result["sourceVersion"]);
-        assert_eq!(after["acceptance"]["version"], result["version"]);
+        // The saved acceptance keeps the opaque native result identity used by
+        // Accept/Automatic finish.  The human-facing ordinal is projected
+        // separately as `displayVersion`.
+        assert_eq!(after["acceptance"]["version"], result["sourceVersion"]);
+        assert_eq!(after["acceptance"]["displayVersion"], result["version"]);
         assert_eq!(after["status"], "ready_to_merge");
         assert_eq!(after["result"]["checks"], result["checks"]);
         assert_eq!(after["result"]["digest"], result["digest"]);

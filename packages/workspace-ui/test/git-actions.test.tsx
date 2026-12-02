@@ -56,7 +56,7 @@ describe("the title band's Git action for each state", () => {
     const items = gitItems(facts(s));
     expect(items.map(i => i.id)).toEqual(["commit", "fetch", "pull", "push", "pull_push", "update", "merge", "pr", "archive"]);
     expect(Object.fromEntries(items.map(i => [i.id, i.why]))).toEqual({
-      commit: "Nothing to commit", fetch: undefined, pull: "Nothing to pull in the last fetched state. Fetch to check the upstream.", push: "Nothing to push", pull_push: "Nothing to pull in the last fetched state. Fetch to check the upstream.",
+      commit: "Nothing to commit", fetch: undefined, pull: undefined, push: "Nothing to push", pull_push: "Nothing to pull in the last fetched state. Fetch to check the upstream.",
       update: undefined, merge: "Result not accepted yet", pr: "Result not accepted yet", archive: undefined,
     });
     expect(items.find(i => i.id === "update")?.label).toBe("Update from main…");
@@ -98,6 +98,19 @@ describe("a stopped pull, Update from the target and View PR", () => {
     expect(why.abort_pull).toBeUndefined();
     const done = facts(world(checkout({ operation: { kind: "rebase", conflicts: [] } }), null));
     expect(gitPrimary(done)).toMatchObject({ id: "continue", label: "Continue rebase", why: undefined });
+  });
+  it("lists the stopped merge's exact files and sends Abort only after confirmation", async () => {
+    const s = world(checkout({ operation: op(["src/conflicting.ts"]), behind: 1 }), null);
+    const { root, p } = await open(s, "/m/local/p/p/git");
+    expect(root.querySelector(".side-pane")?.textContent).toContain("Conflicts");
+    expect(root.querySelector(".side-pane")?.textContent).toContain("conflicting.ts");
+    expect(root.textContent).toContain("stopped at 1 conflicting file");
+    press(root, "Abort merge…"); await settle();
+    expect(p.commands).toEqual([]);
+    press(dialogOf(root), "Abort merge"); await settle();
+    expect(p.commands.map(c => c.payload)).toEqual([
+      expect.objectContaining({ type: "git_pull_abort", checkoutId: "p:main", confirmed: true }),
+    ]);
   });
   it("leaves a task's own update conflict to the task", () => {
     const s = world(checkout({ id: "p:wt", kind: "worktree", branch: "task/fix", taskId: "t", operation: op(["a.ts"]) }), { ...ready, conflict: "conflict" });
@@ -189,6 +202,52 @@ it("lists main and linked checkout branches only in their checkout sections", as
   const rows = [...root.querySelectorAll('.hist[aria-label="Branches and worktrees"] .gr')];
   expect(rows.filter(row => row.textContent?.includes("No checkout")).map(row => row.querySelector(".mono")?.textContent)).toEqual(["spare"]);
   expect(rows.map(row => row.querySelector(".mono")?.textContent)).toEqual(["main", "linked", "spare"]);
+});
+
+describe("Cortex resolution of a project Pull", () => {
+  it.each([true, false])("asks before pulling even on a behind-only branch (auto: %s)", async automatic => {
+    const { root, p } = await open(world(checkout({ behind: 1, pullHandoffAvailable: true }), null), "/m/local/p/p/git");
+    root.querySelector<HTMLButtonElement>('.git-cmd[aria-label="Pull…"]')!.click();
+    await settle();
+    const dialog = dialogOf(root);
+    const toggle = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    expect(toggle.checked).toBe(true);
+    expect(p.commands).toEqual([]);
+    if (!automatic) toggle.click();
+    press(dialog, "Pull with merge"); await settle();
+    expect(p.commands.at(-1)?.payload).toMatchObject({
+      type: "git_pull", mode: "merge", checkoutId: "p:main", confirmed: true, resolveConflicts: automatic,
+    });
+  });
+
+  it.each(["resolved", "failed"] as const)("shows the resolving task and then the %s result", async state => {
+    const operation = { kind: "merge" as const, conflicts: ["work.txt"] };
+    const resolution = { conflictId: "pull-1", taskId: null, message: null };
+    const first = checkout({ pullHandoffAvailable: true, operation, pullResolution: { ...resolution, state: "available" } });
+    const { root, p } = await open(world(first, null), "/m/local/p/p/git");
+    const button = (label: string) => [...root.querySelectorAll<HTMLButtonElement>(".strip button")].find(b => b.textContent?.trim() === label);
+    expect(root.textContent).toContain("work.txt");
+    press(root, "Resolve conflicts with the configured model"); await settle();
+    expect(p.commands.map(c => c.payload)).toEqual([
+      { type: "git_pull_resolve", checkoutId: "p:main", conflictId: "pull-1", confirmed: true },
+    ]);
+    const active = { ...resolution, state: "resolving" as const, taskId: "resolver" };
+    p.emit(projection("2", world({ ...first, pullResolution: active }, null))); await settle();
+    expect(root.textContent).toContain("Conflict resolution is in progress.");
+    expect(root.querySelector('a[href="/m/local/t/resolver"]')?.textContent).toBe("Open resolving task");
+    expect(button("Abort merge…")?.disabled).toBe(true);
+    expect(button("Continue merge")?.disabled).toBe(true);
+    expect(button("Resolve conflicts with the configured model")).toBeUndefined();
+
+    p.emit(projection("3", world({
+      ...first, operation: state === "failed" ? operation : null,
+      pullResolution: { ...active, state, message: state === "failed" ? "Conflict resolution did not finish." : null },
+    }, null))); await settle();
+    expect(root.textContent).toContain(state === "failed"
+      ? "Conflict resolution did not finish." : "Conflicts were resolved and the merge was committed.");
+    if (state === "failed") expect(button("Abort merge…")?.disabled).toBe(false);
+    else expect(button("Abort merge…")).toBeUndefined();
+  });
 });
 
 describe("editable Git drafts", () => {
@@ -412,7 +471,7 @@ describe("the band on screen", () => {
     expect(confirm.getAttribute("aria-disabled")).toBeNull();
   });
 
-  it("on diverged histories asks merge or rebase in its own dialog, and pulls only after the owner confirms", async () => {
+  it("on diverged histories confirms a merge and never offers to rebase", async () => {
     const s = world(checkout({ ahead: 1, behind: 2 }), null);
     const p = port(() => ({}));
     const { root } = await open(s, "/m/local/p/p/board", p);
@@ -427,14 +486,13 @@ describe("the band on screen", () => {
     const dialog = root.querySelector<HTMLDialogElement>("dialog[open]")!;
     expect(dialog.textContent).toContain("this branch has 1 commit that");
     expect(dialog.textContent).toContain("has 2 commits that this branch does not");
-    const radios = [...dialog.querySelectorAll<HTMLInputElement>("input[type=radio]")];
-    expect(radios.map(r => r.checked)).toEqual([true, false]);
-    radios[1].click(); await settle();
-    [...dialog.querySelectorAll("button")].find(b => b.textContent === "Pull with rebase")!.click(); await settle();
-    expect(p.commands.map(c => c.payload)).toEqual([expect.objectContaining({ type: "git_pull", checkoutId: "p:main", mode: "rebase" })]);
+    expect(dialog.textContent).not.toContain("Rebase");
+    expect(dialog.textContent).toContain("without rewriting either history");
+    [...dialog.querySelectorAll("button")].find(b => b.textContent === "Pull with merge")!.click(); await settle();
+    expect(p.commands.map(c => c.payload)).toEqual([expect.objectContaining({ type: "git_pull", checkoutId: "p:main", mode: "merge" })]);
   });
 
-  it("refuses a merge or rebase pull over uncommitted tracked changes, and offers Commit… instead", async () => {
+  it("refuses a pull over uncommitted tracked changes, and offers Commit… instead", async () => {
     const s = world(checkout({ ahead: 1, behind: 2, files: [file("a.ts")] }), null);
     const f = facts(s);
     expect(gitItems(f).find(i => i.id === "pull")?.why).toBe(DIRTY);
@@ -444,9 +502,8 @@ describe("the band on screen", () => {
   });
 
   it("shows Git's classified refusal of a pull beside the button, and pushes nothing", async () => {
-    // Counts from the last fetch said behind only; the remote moved since, so the fast-forward pull is refused.
     const s = world(checkout({ behind: 2 }), null);
-    const why = "The local and remote histories diverged, so Git cannot fast-forward this branch. Nothing was pulled. Merge or rebase the remote branch in the terminal (Ctrl+J), then push.";
+    const why = "Git could not authenticate to the remote. Nothing was pulled. Check your credentials.";
     const p = port(c => c.payload.type === "git_pull" ? { ok: false, outcome: "refused", message: why } : {});
     const { root } = await open(s, "/m/local/p/p/board", p);
     gitPrimaryButton(root).click(); await settle();

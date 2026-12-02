@@ -1,5 +1,5 @@
 import { render } from "solid-js/web";
-import { emptyWorkspace, emptySession } from "@cortex/workspace-domain";
+import { emptyWorkspace, emptySession, type WorkspacePort } from "@cortex/workspace-domain";
 import { Workspace } from "../src";
 import "../src/fonts.css";
 import "../src/mockup-styles.css";
@@ -40,14 +40,23 @@ session.timeline = [
   { id: "reply", kind: "cortex", text: "Here is the command:\n\n```ts\nconst answer = await run({ fast: true });\nconsole.log(answer);\n```\n\n> A quote in a reply, with `code`." },
 ];
 s.sessions = [session];
-const listeners = new Set<(u: unknown) => void>();
+const listeners = new Set<Parameters<WorkspacePort["subscribe"]>[0]>();
+const sent: string[] = [];
 let version = 0;
 const emit = () => listeners.forEach(f => f({ kind: "projection", scope: "workspace", version: String(++version), state: structuredClone(s) }));
-const port: any = {
+const port: WorkspacePort = {
   mode: "real",
-  query: async (op: string) => ({ "capabilities.get": { everything: true, operations: [] }, "project.snapshot": [], "project.facts": [], "machine.facts": [] }[op]),
-  subscribe: (f: (u: unknown) => void) => { listeners.add(f); setTimeout(emit, 0); return () => listeners.delete(f); },
-  command: async (envelope: any) => ({ requestId: envelope.requestId, ok: false, outcome: "refused", message: "This fixture sends nothing" }),
+  async query(op) {
+    return { "capabilities.get": { everything: true, operations: [] }, "project.snapshot": [], "project.facts": [], "machine.facts": [], "machine.overview": [] }[op];
+  },
+  subscribe(f) { listeners.add(f); setTimeout(emit, 0); return () => listeners.delete(f); },
+  async command({ requestId, payload }) {
+    if (payload.type !== "send_message") return { requestId, ok: false, outcome: "refused", message: "Fixture supports only sending messages" };
+    sent.push(payload.text);
+    session.timeline.push({ id: requestId, kind: "said", text: payload.text });
+    emit();
+    return { requestId, ok: true, outcome: "recorded", message: "Recorded in the disposable fixture" };
+  },
 };
 const params = new URLSearchParams(location.search);
 document.documentElement.dataset.theme = params.get("theme") === "light" ? "light" : "dark";
@@ -58,4 +67,4 @@ if (params.get("align")) {
 }
 history.replaceState(null, "", "/m/local/t/t");
 render(() => <Workspace port={port} />, document.getElementById("root")!);
-(window as any).fixture = { message: MESSAGE };
+Object.assign(window, { fixture: { message: MESSAGE, sent } });

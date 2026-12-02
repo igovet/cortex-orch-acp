@@ -64,7 +64,7 @@ export function RunMode(props: { sprint: Sprint; describedBy?: string }) {
   const ws = useWs();
   const set = (runMode: Sprint["runMode"]) => { if (props.sprint.runMode !== runMode) ws.run({ type: "set_run_mode", sprintId: props.sprint.id, runMode }); };
   const described = () => ws.gate("set_run_mode") ? props.describedBy : undefined;
-  const blocked = (mode: Sprint["runMode"]) => mode !== "manual" && separateWorktrees(props.sprint) ? ws.t("separateWorktreesManualOnly") : undefined;
+  const blocked = (mode: Sprint["runMode"]) => mode === "hybrid" && separateWorktrees(props.sprint) ? ws.t("separateWorktreesManualOnly") : undefined;
   const id = createUniqueId();
   return <div class="seg" role="group" aria-label="Sprint run mode">
     <For each={SPRINT_RUN_MODES}>{mode => <>
@@ -144,7 +144,7 @@ export function createQueueStrip(sprint: Accessor<Sprint | null | undefined>, do
 }
 
 /** What automatic running means, kept out of the way of the work and one press from it. */
-const queueHelp = (sprint: Sprint) => `${sprintModeDescription[sprint.runMode]}${sprint.runMode === "automatic" ? " Finishing on a different target branch still needs confirmation." : ""}${sprint.queueState === "running" ? " Pause queue stops new starts; the task already running keeps going." : ""}`;
+const queueHelp = (sprint: Sprint) => `${sprintModeDescription[sprint.runMode]}${sprint.runMode === "automatic" ? separateWorktrees(sprint) ? " Each task stays on its own branch; review and merge each branch yourself." : " Finishing on a different target branch still needs confirmation." : ""}${sprint.queueState === "running" ? " Pause queue stops new starts; the task already running keeps going." : ""}`;
 export function QueueHelp(props: { sprint: Sprint }) {
   return <Show when={queueDrivenMode(props.sprint.runMode)}><Hint text={queueHelp(props.sprint)} label="the automatic queue" /></Show>;
 }

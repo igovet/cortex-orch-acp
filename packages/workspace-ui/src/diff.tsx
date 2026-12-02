@@ -22,7 +22,11 @@ function CommentForm(props: { value: string; files?: AttachmentInput[]; draft?: 
   const files = createAttachments(), mic = createDictation();
   files.set(props.files ?? []);
   createUnsent(() => text().trim() !== props.value.trim());
-  const save = () => { if (text().trim() && !files.busy()) props.onSave(text(), files.files()); };
+  const save = () => {
+    if (!text().trim() || files.busy()) return;
+    const prepared = files.prepare(text());
+    if (prepared) props.onSave(prepared.text, prepared.attachments);
+  };
   // A saved comment calls no model, so it has no model or effort choice.
   return <div class="cmt cmt-edit"><MessageComposer class="mc-inline" label="Comment" placeholder="Write a comment…" text={text()} onText={setText} files={files} mic={mic} autofocus onEscape={() => props.onCancel()}
     extra={<button type="button" class="btn" onClick={() => props.onCancel()}>Cancel</button>}

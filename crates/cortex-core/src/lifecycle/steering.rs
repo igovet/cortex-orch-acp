@@ -272,6 +272,8 @@ const PENDING: &str = "SELECT e.payload_json FROM runtime_events e WHERE e.task_
     AND json_extract(e.payload_json,'$.delivery')='boundary'
     AND NOT EXISTS(SELECT 1 FROM runtime_events a WHERE a.task_id=e.task_id AND a.type='STEERING_APPLIED'
         AND json_extract(a.payload_json,'$.request')=json_extract(e.payload_json,'$.request'))
+    AND NOT EXISTS(SELECT 1 FROM runtime_events a WHERE a.task_id=e.task_id AND a.type='STEERING_COORDINATION_REQUIRED'
+        AND json_extract(a.payload_json,'$.request')=json_extract(e.payload_json,'$.request'))
     ORDER BY e.id";
 fn rows(db: &Connection, sql: &str, task: &str) -> CoreResult<Vec<Value>> {
     let raw = db
@@ -283,6 +285,8 @@ fn rows(db: &Connection, sql: &str, task: &str) -> CoreResult<Vec<Value>> {
         .collect()
 }
 /// Owner messages recorded for boundary delivery and not applied yet, oldest first.
+/// A live prose-only reply is excluded after it has been marked for one ordinary
+/// coordinator decision; that marker is not a plan application.
 pub fn pending(db: &Connection, task: &str) -> CoreResult<Vec<Value>> {
     rows(db, PENDING, task)
 }
@@ -338,18 +342,29 @@ pub fn apply_pending_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
     }
     Ok(true)
 }
-/// Applied owner messages (boundary or restart) whose delivery the engine has not
-/// confirmed yet, oldest first: never handed to a coordinator turn, or handed to a
-/// turn whose prompt reply was never observed.
-const UNDELIVERED: &str = "SELECT json_set(e.payload_json,'$.repeated',json(CASE WHEN EXISTS(SELECT 1 FROM runtime_events h
+/// Applied owner messages (boundary or restart), plus live prose-only messages
+/// awaiting their ordinary coordinator decision, whose delivery the engine has
+/// not confirmed yet.
+const UNDELIVERED: &str = "SELECT json_set(json_set(e.payload_json,'$.repeated',json(CASE WHEN EXISTS(SELECT 1 FROM runtime_events h
         WHERE h.task_id=e.task_id AND h.type='STEERING_HANDED'
         AND json_extract(h.payload_json,'$.request')=json_extract(e.payload_json,'$.request')) THEN 'true' ELSE 'false' END))
+        ,'$.coordination_required',json(CASE WHEN EXISTS(SELECT 1 FROM runtime_events q
+          WHERE q.task_id=e.task_id AND q.type='STEERING_COORDINATION_REQUIRED'
+            AND json_extract(q.payload_json,'$.request')=json_extract(e.payload_json,'$.request')) THEN 'true' ELSE 'false' END))
     FROM runtime_events e WHERE e.task_id=?1 AND e.type='USER_STEERING'
     AND json_extract(e.payload_json,'$.delivery') IN ('boundary','restart')
-    AND EXISTS(SELECT 1 FROM runtime_events a WHERE a.task_id=e.task_id AND a.type='STEERING_APPLIED'
-        AND json_extract(a.payload_json,'$.request')=json_extract(e.payload_json,'$.request'))
-    AND NOT EXISTS(SELECT 1 FROM runtime_events d WHERE d.task_id=e.task_id AND d.type='STEERING_DELIVERED'
-        AND json_extract(d.payload_json,'$.request')=json_extract(e.payload_json,'$.request'))
+    AND (EXISTS(SELECT 1 FROM runtime_events a WHERE a.task_id=e.task_id AND a.type='STEERING_APPLIED'
+          AND json_extract(a.payload_json,'$.request')=json_extract(e.payload_json,'$.request'))
+      OR EXISTS(SELECT 1 FROM runtime_events q WHERE q.task_id=e.task_id AND q.type='STEERING_COORDINATION_REQUIRED'
+          AND json_extract(q.payload_json,'$.request')=json_extract(e.payload_json,'$.request')))
+    AND ((EXISTS(SELECT 1 FROM runtime_events a WHERE a.task_id=e.task_id AND a.type='STEERING_APPLIED'
+             AND json_extract(a.payload_json,'$.request')=json_extract(e.payload_json,'$.request'))
+          AND NOT EXISTS(SELECT 1 FROM runtime_events d WHERE d.task_id=e.task_id AND d.type='STEERING_DELIVERED'
+             AND json_extract(d.payload_json,'$.request')=json_extract(e.payload_json,'$.request')))
+      OR (EXISTS(SELECT 1 FROM runtime_events q WHERE q.task_id=e.task_id AND q.type='STEERING_COORDINATION_REQUIRED'
+             AND json_extract(q.payload_json,'$.request')=json_extract(e.payload_json,'$.request'))
+          AND NOT EXISTS(SELECT 1 FROM runtime_events qd WHERE qd.task_id=e.task_id AND qd.type='STEERING_COORDINATION_DELIVERED'
+             AND json_extract(qd.payload_json,'$.request')=json_extract(e.payload_json,'$.request'))))
     ORDER BY e.id";
 /// Applied owner messages the coordinator has not been confirmed to receive, oldest first.
 pub fn undelivered(db: &Connection, task: &str) -> CoreResult<Vec<Value>> {
@@ -363,9 +378,15 @@ pub fn confirm_tx(db: &Transaction<'_>, task: &str) -> CoreResult<usize> {
     let handed = db
         .prepare("SELECT json_extract(h.payload_json,'$.request'),max(h.id) FROM runtime_events h
             WHERE h.task_id=?1 AND h.type='STEERING_HANDED'
-            AND json_type(h.payload_json,'$.channel_id') IS NULL AND NOT EXISTS(SELECT 1 FROM runtime_events d
-                WHERE d.task_id=h.task_id AND d.type='STEERING_DELIVERED'
-                AND json_extract(d.payload_json,'$.request')=json_extract(h.payload_json,'$.request'))
+            AND json_type(h.payload_json,'$.channel_id') IS NULL
+            AND ((NOT EXISTS(SELECT 1 FROM runtime_events q WHERE q.task_id=h.task_id AND q.type='STEERING_COORDINATION_REQUIRED'
+                    AND json_extract(q.payload_json,'$.request')=json_extract(h.payload_json,'$.request'))
+                  AND NOT EXISTS(SELECT 1 FROM runtime_events d WHERE d.task_id=h.task_id AND d.type='STEERING_DELIVERED'
+                    AND json_extract(d.payload_json,'$.request')=json_extract(h.payload_json,'$.request')))
+              OR (EXISTS(SELECT 1 FROM runtime_events q WHERE q.task_id=h.task_id AND q.type='STEERING_COORDINATION_REQUIRED'
+                    AND json_extract(q.payload_json,'$.request')=json_extract(h.payload_json,'$.request'))
+                  AND NOT EXISTS(SELECT 1 FROM runtime_events qd WHERE qd.task_id=h.task_id AND qd.type='STEERING_COORDINATION_DELIVERED'
+                    AND json_extract(qd.payload_json,'$.request')=json_extract(h.payload_json,'$.request'))))
             GROUP BY json_extract(h.payload_json,'$.request') ORDER BY min(h.id)")?
         .query_map([task], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
         .collect::<Result<Vec<_>, _>>()?;
@@ -381,7 +402,16 @@ pub fn confirm_tx(db: &Transaction<'_>, task: &str) -> CoreResult<usize> {
             |r| r.get(0),
         )?;
         if replied {
-            event_tx(db, task, "STEERING_DELIVERED", json!({"request":request}))?;
+            let coordination: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtime_events q WHERE q.task_id=? AND q.type='STEERING_COORDINATION_REQUIRED'
+                    AND json_extract(q.payload_json,'$.request')=?)",
+                (task, &request), |r| r.get(0),
+            )?;
+            if coordination {
+                event_tx(db, task, "STEERING_COORDINATION_DELIVERED", json!({"request":request}))?;
+            } else {
+                event_tx(db, task, "STEERING_DELIVERED", json!({"request":request}))?;
+            }
             confirmed += 1;
         }
     }
@@ -415,8 +445,17 @@ const ACTIVE_INPUT: &str = "FROM runtime_events e WHERE e.task_id=?1 AND e.type=
         AND (a.type='STEERING_APPLIED' OR (a.type='STEERING_HANDED' AND json_type(a.payload_json,'$.channel_id')='text'))
         AND json_extract(a.payload_json,'$.request')=json_extract(e.payload_json,'$.request'))";
 
-pub fn active_watermark(db: &Connection, task: &str) -> CoreResult<Option<i64>> {
-    Ok(db.query_row(&format!("SELECT max(e.id) {ACTIVE_INPUT}"), [task], |r| r.get(0))?)
+const ACTIVE_PAGE_SIZE: usize = 16;
+
+/// The upper bound of the next handoff page, not of the entire backlog. If a
+/// turn fails before handoff, the pump may skip this page for the live lane,
+/// but must still serve newer requests that were outside that page.
+pub fn active_watermark(db: &Connection, task: &str, after: i64) -> CoreResult<Option<i64>> {
+    Ok(db.query_row(
+        &format!("SELECT max(id) FROM (SELECT e.id {ACTIVE_INPUT} AND e.id>?2 ORDER BY e.id LIMIT {ACTIVE_PAGE_SIZE})"),
+        (task, after),
+        |r| r.get(0),
+    )?)
 }
 
 pub fn hand_active_tx(
@@ -434,7 +473,7 @@ pub fn hand_active_tx(
         return refuse("active_steering_already_handed");
     }
     let messages = db.prepare(&format!(
-        "SELECT json_set(e.payload_json,'$.repeated',json('false')) {ACTIVE_INPUT} AND e.id>?2 AND e.id<=?3 ORDER BY e.id LIMIT 16"
+        "SELECT json_set(e.payload_json,'$.repeated',json('false')) {ACTIVE_INPUT} AND e.id>?2 AND e.id<=?3 ORDER BY e.id LIMIT {ACTIVE_PAGE_SIZE}"
     ))?.query_map((task, after, through), |r| r.get::<_, String>(0))?
         .map(|row| Ok(serde_json::from_str::<Value>(&row?)?))
         .collect::<CoreResult<Vec<_>>>()?;
@@ -494,9 +533,35 @@ pub fn confirm_active_tx(db: &Transaction<'_>, task: &str, channel: &str, reply:
              AND json_extract(payload_json,'$.handoff')=?)",
             (task, handoff, chunk, channel, request.as_str(), handoff), |r| r.get(0),
         )?;
-        if in_turn {
-            event_tx(db, task, "STEERING_APPLIED", json!({"request":request,"state":"EXECUTING","channel_id":channel}))?;
-            event_tx(db, task, "STEERING_DELIVERED", json!({"request":request,"channel_id":channel,"reply_event":reply}))?;
+        // A visible reply such as "the change was refused" does not resolve a
+        // source-bound plan proposal. Unless repaired in this turn, carry that
+        // input to the ordinary boundary without replaying the refused action.
+        let unresolved = in_turn && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_events f WHERE f.task_id=?1
+                AND f.type='NATIVE_ACTIVE_PLAN_REFUSED' AND f.id>?2 AND f.id<?3
+                AND json_extract(f.payload_json,'$.channel_id')=?4
+                AND json_extract(f.payload_json,'$.source_request')=?5
+                AND NOT EXISTS(SELECT 1 FROM runtime_events p WHERE p.task_id=f.task_id
+                    AND p.type='PLAN_AMENDED' AND p.id>f.id AND p.id<?3
+                    AND json_extract(p.payload_json,'$.source_request')=?5))",
+            (task, handoff, reply, channel, request.as_str()), |r| r.get::<_, bool>(0),
+        )?;
+        if in_turn && !unresolved {
+            let action: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtime_events a WHERE a.task_id=?1 AND a.id>?2 AND a.id<?3
+                    AND ((a.type='PLAN_AMENDED' AND json_extract(a.payload_json,'$.source_request')=?4)
+                      OR (a.type='NATIVE_COORDINATOR_GUIDANCE_QUEUED' AND json_extract(a.payload_json,'$.source_request')=?4)))",
+                (task, handoff, reply, request.as_str()), |r| r.get(0),
+            )?;
+            if action {
+                event_tx(db, task, "STEERING_APPLIED", json!({"request":request,"state":"EXECUTING","channel_id":channel}))?;
+            } else {
+                // The reply is visible and delivered, but prose is not evidence that
+                // the owner request changed the plan or reached a worker. Carry it to
+                // the next ordinary coordinator boundary for one structured decision.
+                event_tx(db, task, "STEERING_COORDINATION_REQUIRED", json!({"request":request,"channel_id":channel,"reply_event":reply}))?;
+            }
+            event_tx(db, task, "STEERING_DELIVERED", json!({"request":request,"channel_id":channel,"reply_event":reply,"action":action}))?;
             confirmed = true;
         }
     }
@@ -509,6 +574,70 @@ pub fn source_was_handed(db: &Connection, task: &str, channel: &str, request: &s
           AND json_extract(payload_json,'$.channel_id')=? AND json_extract(payload_json,'$.request')=?)",
         (task, channel, request), |r| r.get(0),
     )?)
+}
+
+/// Retain a gateway refusal after the attempted amendment's transaction rolled
+/// back. Only an authenticated channel's own source can be carried forward.
+pub fn record_amendment_refusal_tx(
+    db: &Transaction<'_>, identity: &crate::channels::Identity, channel: &str,
+    source: &str, code: &str,
+) -> CoreResult<()> {
+    if identity.role == "coordinator" && identity.stage.as_deref() == Some(ACTIVE_STAGE)
+        && source_was_handed(db, &identity.task, channel, source)?
+    {
+        event_tx(db, &identity.task, "NATIVE_ACTIVE_PLAN_REFUSED",
+            json!({"channel_id":channel,"source_request":source,"code":code}))?;
+    }
+    Ok(())
+}
+
+/// Fence the exact running execution attempt before the host signals its managed
+/// stop handle. The receipt is admission only, not a process observation.
+pub fn stop_worker_tx(
+    db: &Transaction<'_>,
+    identity: &crate::channels::Identity,
+    channel: &str,
+    args: &Value,
+    has_stop_handle: bool,
+) -> CoreResult<Value> {
+    use rusqlite::OptionalExtension;
+    let task = &identity.task;
+    let source = args["source_request"].as_str().unwrap_or_default();
+    let key = args["request_key"].as_str().unwrap_or_default();
+    if identity.role != "coordinator" || identity.stage.as_deref() != Some(ACTIVE_STAGE)
+        || !source_was_handed(db, task, channel, source)?
+    {
+        return refuse("active_steering_source_not_handed");
+    }
+    super::request_tx(db, task, &format!("active-steering:{source}"), key, "steer_worker_stop", args, || {
+        let node = args["node"].as_str().unwrap_or_default();
+        let assignment = args["assignment_ref"].as_str().unwrap_or_default();
+        let attempt = args["attempt"].as_str().unwrap_or_default();
+        let reason = args["reason"].as_str().unwrap_or_default().trim();
+        if reason.is_empty() || reason.chars().count() > 400 {
+            return refuse("active_worker_stop_reason");
+        }
+        let target: Option<(i64, String)> = db.query_row(
+            "SELECT n.revision,p.channel_id FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
+             JOIN delegation_provisioning p ON p.task_id=n.task_id AND p.idempotency_key=n.assignment_ref
+             JOIN trusted_channels c ON c.channel_id=p.channel_id AND c.attempt_id=p.attempt_id
+             WHERE n.task_id=? AND n.node_id=? AND n.assignment_ref=? AND p.attempt_id=?
+               AND p.owner_epoch=? AND c.owner_epoch=p.owner_epoch AND c.role='worker'
+               AND p.status='ready' AND c.revoked_at IS NULL AND t.state='EXECUTING'
+               AND n.revision=t.revision AND n.stage='execution' AND n.status='running' AND n.result_json IS NULL",
+            (task, node, assignment, attempt, identity.epoch), |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?;
+        let (revision, worker_channel) = target.ok_or(CoreError::Refused("active_worker_stop_not_live"))?;
+        if super::automatic::held(db, task)? || !has_stop_handle {
+            return refuse("active_worker_stop_not_live");
+        }
+        super::domain::stop_assignment_with_origin_tx(db, task, assignment, reason, Some(json!({
+            "source_request":source,"coordinator_channel":channel,"worker_channel":worker_channel,
+            "node":node,"attempt":attempt,"revision":revision,
+        })))?;
+        Ok(json!({"admitted":true,"node":node,"assignment_ref":assignment,"attempt":attempt,
+            "worker_channel":worker_channel,"next":"ordinary_planning_after_settlement"}))
+    })
 }
 
 /// Authenticated coordinator actions are keyed to a source in this exact turn.
@@ -530,7 +659,12 @@ pub fn active_action_tx(
     }
     super::request_tx(db, task, &format!("active-steering:{source}"), key, name, args, || {
         match name {
-            "steer_plan" => super::plan::amend_active_tx(db, task, args),
+            "steer_plan" => {
+                if super::domain::coordinator_stop_pending(db, task)? {
+                    return refuse("active_plan_replan_pending");
+                }
+                super::plan::amend_active_tx(db, task, args)
+            },
             "steer_worker" => {
                 let target = args["attempt"].as_str().unwrap_or_default();
                 let text = args["text"].as_str().unwrap_or_default();
@@ -605,6 +739,7 @@ const BOUNDARY_HEADER: &str = "Owner messages received while the work ran";
 /// engine as prompt content blocks with every coordinator prompt; they are named here.
 pub fn guidance_prompt(messages: &[Value]) -> String {
     let boundary = messages.iter().any(|m| m["delivery"] == BOUNDARY);
+    let coordination = messages.iter().any(|m| m["coordination_required"] == true);
     let mut out = if boundary {
         format!("{BOUNDARY_HEADER} (oldest first; they are also retained in the capsule). \
 Running work was not stopped for them. Apply them now: if one changes the work, submit a new plan through plan_submit; \
@@ -612,6 +747,9 @@ an explicit `deny-write:` path is already enforced by the runtime.")
     } else {
         String::from("Owner input (oldest first; also retained in the capsule):")
     };
+    if coordination {
+        out.push_str(" Some live-steering messages were answered in chat without a structured plan or worker action. They are delivered history, not evidence of a change: decide once at this ordinary coordinator boundary whether each requires an amendment or is informational, and do not replan solely because this notice is present.");
+    }
     if messages.iter().any(|m| m["repeated"] == true) {
         out.push_str(" A message marked (repeated) was handed to an earlier turn whose reply was not confirmed. Check retained state and do not repeat effects already committed.");
     }

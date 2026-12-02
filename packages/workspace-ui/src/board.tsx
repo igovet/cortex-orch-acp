@@ -55,6 +55,14 @@ function Card(props: { view: TaskView; named: boolean; showProject?: boolean }) 
   const actions = createMemo(() => taskActionsFor(v(), ws));
   const action = () => primaryAction(v(), actions());
   const descriptor = () => actions().find(a => a.id === action()?.kind);
+  const routeLine = () => {
+    const { sprintRoute, settings } = v().task;
+    if (!sprintRoute) return null;
+    // The sprint route records the plan. A later model or effort change belongs to the task.
+    if (settings.model && (settings.model !== sprintRoute.routeId && settings.model !== sprintRoute.model
+        || settings.effort && settings.effort !== sprintRoute.effort)) return ws.route(settings);
+    return sprintRouteLabel(v().machine.config.catalogue, sprintRoute);
+  };
   const cls = () => v().task.conflict === "conflict" || v().task.conflict === "failed" ? "card bad" : awaitsOwner(v()) ? "card need-you" : "card";
   // A result is reviewed inline in the conversation; Changes is one press from there.
   const goTo = () => v().column === "review" ? taskRoute(v()) : decisionRoute(v());
@@ -72,7 +80,7 @@ function Card(props: { view: TaskView; named: boolean; showProject?: boolean }) 
         <div class="card-t"><span data-tooltip-cut="">{v().task.title}</span></div>
         <Show when={props.showProject}><div class="card-project">{v().project.name}</div></Show>
         <Show when={v().task.checkout.branch}><div class="card-b"><I n={v().task.checkout.kind === "worktree" ? "branch" : "folder"} s={12} /><span data-tooltip-cut="" class="mono trunc">{v().task.checkout.branch}</span><span class="type">{v().task.checkout.kind === "worktree" ? "Worktree" : "Project folder"}</span></div></Show>
-        <Show when={v().task.sprintRoute}>{r => <div class="card-b"><I n="cpu" s={12} /><span data-tooltip-cut="" class="trunc">{sprintRouteLabel(v().machine.config.catalogue, r())}</span></div>}</Show>
+        <Show when={routeLine()}>{label => <div class="card-b"><I n="cpu" s={12} /><span data-tooltip-cut="" class="trunc">{label()}</span></div>}</Show>
         <div class="card-s"><FactLine fact={cardFact(v())} cutHint /></div>
       </div>
     </A>
@@ -349,7 +357,8 @@ export function ProjectPage(props: { summary: ProjectSummary; route: Extract<Rou
     const r = repo(), id = props.route.checkout;
     return r && !(id && unavailableCheckout(state(), r.projectId, id)) ? defaultCheckout(r, id) ?? null : null;
   };
-  const missingCheckout = () => !!props.route.checkout && !checkout();
+  const missingCheckout = () => !!props.route.checkout && !checkout() &&
+    (view() === "code" || (!!repo() && repo()?.hasGit !== false && ws.store.repositoryRead(props.summary.project.id)?.status !== "error"));
   const pickCheckout = (id: string) => ws.go({ ...props.route, checkout: id, file: undefined, line: undefined });
   const codeAt = (file: string, line?: number): Route => ({ ...at("code"), checkout: checkout()?.id, file, line });
   const areas = () => SECONDARY.filter(t => ws.store.mode === "demo" || ws.can(capabilityOf("git_fetch")) || (t.id === "code" ? ws.can(FEATURES.editFiles) : !["git", "worktrees"].includes(t.id)));

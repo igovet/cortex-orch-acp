@@ -256,8 +256,24 @@ export function createSuggest(props: { options: () => SuggestOptions | undefined
     return false;
   };
   const activeId = () => open() && options().length ? `${listId}-${Math.min(active(), options().length - 1)}` : undefined;
+  /**
+   * What a line-leading `/name` is in this field: a command of the screen, a known project or built-in skill, or (once the
+   * skills are read) nothing registered. Undefined while the answer is not known, so nothing is painted as wrong early.
+   */
+  const slashKind = (name: string): "command" | "skill" | "unknown" | undefined => {
+    const o = opts(), n = lower(name);
+    if (!o) return;
+    if ((o.commands?.() ?? []).some(c => lower(c.name) === n)) return "command";
+    if (!o.skills) return o.commands ? "unknown" : undefined;
+    // This workflow requires explicit invocation and is intentionally absent from repo.skills.
+    // Mark the typed token only: selecting a catalog skill would replace it with a read_skill instruction.
+    if (name === "skill-management") return "skill";
+    const s = skills();
+    if (!s) return;
+    return s.skills.some(k => lower(k.name) === n) || s.cortex.some(k => lower(k.id) === n) ? "skill" : "unknown";
+  };
   return {
-    listId, options, notice, open, active, setActive, accept, key, activeId, trigger,
+    listId, options, notice, open, active, setActive, accept, key, activeId, trigger, slashKind,
     onInput: () => update(),
     /** The caret moved without typing: a click, or the arrow keys the list did not use. */
     onCaret: () => update(),

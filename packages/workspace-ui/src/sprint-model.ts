@@ -42,6 +42,7 @@ function wordOf(view: TaskView, next: boolean, index: WorkspaceIndex): Word {
   const t = view.task;
   if (view.ownerDecision) return { text: "Needs you", tone: "st-warn", icon: view.fact.icon ?? "question", group: "needs" };
   if (view.ownerIntegration) return { text: humanStatus(view.ownerIntegration.reason), tone: "st-warn", icon: "merge", group: "needs" };
+  if (view.waitFact) return { ...view.waitFact, icon: "hourglass", group: "blocked" };
   if (view.automaticFact) return { ...view.automaticFact, icon: view.automaticFact.icon ?? "hourglass", group: view.automaticFact.spin ? "working" : "blocked" };
   if (t.conflict !== "none") return { text: "Conflict", tone: "st-bad", icon: "alert", group: "working" };
   if (view.unknown) return { text: view.fact.text, tone: "st-idle", icon: "help", group: "working" };

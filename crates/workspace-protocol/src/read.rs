@@ -20,6 +20,10 @@ pub struct TaskProjection {
     pub runtime_state: Option<String>,
     pub execution_state: String,
     pub wait_reason: Option<String>,
+    /// Open, assignment-local waits reconstructed from the durable runtime
+    /// events. This is display context only and carries no mutation authority.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orchestration_waits: Vec<OrchestrationWait>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files_wait: Option<FilesWait>,
     pub last_confirmed_at: Option<String>,
@@ -29,6 +33,22 @@ pub struct TaskProjection {
     pub warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description_availability: Option<String>,
+    /// Display only. The bounded projection leaves `description` empty when a detail read is needed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description_preview: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OrchestrationWait {
+    pub node: Option<String>,
+    pub revision: Version,
+    pub assignment_ref: Option<String>,
+    pub reason: String,
+    pub next_actor: String,
+    pub resume_when: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recheck_at: Option<String>,
 }
 /// Identity for a local draft field. It carries no mutation authority.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -144,9 +164,18 @@ pub enum QueryReply {
     Tasks(ReadPage<TaskProjection>),
     Board(ReadPage<TaskProjection>),
     Task(TaskProjection),
+    TaskDescription(TaskDescription),
     State(TaskProjection),
     History(ReadPage<HistoryRow>),
 }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TaskDescription {
+    pub task_id: String,
+    pub version: Version,
+    pub description: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReadReply {
@@ -186,6 +215,12 @@ impl ReadReply {
                 }
             }
             QueryReply::Task(t) | QueryReply::State(t) => check(t)?,
+            QueryReply::TaskDescription(detail) => {
+                crate::core::identity(&detail.task_id)?;
+                if detail.version.get() == 0 || detail.description.chars().count() > crate::TEXT_CHARACTERS {
+                    return Err("invalid_task_description");
+                }
+            }
             QueryReply::History(p) => {
                 crate::validate(
                     "HistoryPage",
@@ -194,10 +229,12 @@ impl ReadReply {
                 .map_err(|_| "invalid_history")?;
             }
         }
-        let budget = if matches!(self.data, QueryReply::Board(_)) {
-            786432
-        } else {
-            64 * 1024
+        let budget = match &self.data {
+            QueryReply::Board(_) => 768 * 1024,
+            // JSON escaping takes up to six bytes per character. Only this
+            // one-task read carries full text outside the ordinary page budget.
+            QueryReply::TaskDescription(_) => 6 * crate::TEXT_CHARACTERS + 64 * 1024,
+            _ => 64 * 1024,
         };
         if serde_json::to_vec(self).map_err(|_| "invalid_reply")?.len() > budget {
             return Err("page_too_large");

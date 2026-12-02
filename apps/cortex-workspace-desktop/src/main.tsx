@@ -5,6 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Workspace, createRealPort } from "../../../packages/workspace-ui/src";
 import { createDesktopTransport } from "./transport";
+import { nativeEditKey } from "./keyboard";
 import { EngineSetupNotice } from "../../../packages/workspace-ui/src/engine-setup-notice";
 import { createWindowChrome } from "./window";
 import { createTerminalPort } from "../../../packages/workspace-ui/src/terminal-client";
@@ -56,6 +57,8 @@ const settled = !logo || logo.complete ? Promise.resolve() : new Promise<void>(d
 });
 void settled.then(() => {
   render(() => <Desktop />, document.getElementById("root")!);
+  document.addEventListener("keydown", event => nativeEditKey(event,
+    code => { void invoke("workspace_edit_key", { code }).catch(() => {}); }));
   boot?.remove();
 });
 // The engine's page menu (Back, Reload) is not part of this app. Text fields and selectable text keep Copy and Paste.

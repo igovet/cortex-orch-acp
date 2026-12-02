@@ -191,9 +191,11 @@ function CommandDetail(props: { request: CommandOutputRead; pending: boolean; re
       if (run === generation) setBusy(false);
     }
   };
-  // A retained command going from running to settled needs a fresh preview, not polling.
-  createEffect(on(() => props.pending, () => {
-    if (!page()) void load();
+  // Snapshot updates rebuild the step's props even while the command is still running.
+  // Read once on open and once on settlement, not on every refresh of those facts.
+  const pending = createMemo(() => props.pending);
+  createEffect(on(pending, (running, wasRunning) => {
+    if (wasRunning === undefined || (wasRunning && !running && !page())) void load();
   }));
 
   const input = () => {
@@ -203,20 +205,21 @@ function CommandDetail(props: { request: CommandOutputRead; pending: boolean; re
   };
   const nextOffset = () => page()?.nextOffset;
   return <div class="ws-step-detail">
-    <RecordedText label="Input" text={input()} loading={busy()} missing={busy() ? "Loading command input…" : "No input was recorded."} />
+    <RecordedText label="Input" text={input()} loading={busy() && !receipt()} missing={receipt() || !busy() ? "No input was recorded." : "Loading command input…"} />
     <Show when={receipt()}>{r => <div>
       Command {r().status}{r().exitCode !== null ? `, exit ${r().exitCode}` : ""}{r().signal !== null ? `, signal ${r().signal}` : ""}
     </div>}</Show>
-    <RecordedText label="Output" box="Command output" text={page() && (text() || page()!.totalBytes === 0) ? maskSecrets(text()) : undefined} partial={nextOffset() != null} loading={busy()}
-      missing={busy() ? "Loading command output…" : failed() ? "Command output could not be loaded." : receipt()?.output.state === "pending" && props.pending ? "Waiting for output…" : page() ? "Load more bytes to decode the output." : "Command output is unavailable."} />
+    <RecordedText label="Output" box="Command output" text={page() && (text() || page()!.totalBytes === 0) ? maskSecrets(text()) : undefined} partial={nextOffset() != null} loading={busy() && !receipt()}
+      missing={failed() ? "Command output could not be loaded." : receipt()?.output.state === "pending" && (pending() || busy()) ? "Waiting for output…" : busy() ? "Loading command output…" : page() ? "Load more bytes to decode the output." : "Command output is unavailable."} />
     <Show when={page()}>{p => <>
       <div>{p().offset + p().byteLength} of {p().totalBytes} retained bytes loaded.</div>
       <Show when={p().truncated || !p().captureComplete}><div class="st-warn">{p().truncated ? "Output capture was truncated." : "Output capture is incomplete."}</div></Show>
       <Show when={decoding()}><div>Shown as UTF-8 text; invalid bytes are replaced.</div></Show>
     </>}</Show>
     <Show when={page() && failed()}><div role="alert">More output could not be loaded. Only previously loaded text is shown.</div></Show>
-    <Show when={busy() && page()}><LoadingBar label="Loading more output…" /></Show>
-    <Show when={failed() || nextOffset() != null || (!busy() && receipt()?.output.state === "pending")}>
+    <Show when={busy() && page() && nextOffset() != null}><LoadingBar label="Loading more output…" /></Show>
+    {/* The button keeps its place while a read runs, so the rows under it do not move. */}
+    <Show when={failed() || nextOffset() != null || receipt()?.output.state === "pending"}>
       <button type="button" class="lnk" disabled={busy()} onClick={() => void load(nextOffset() ?? undefined)}>
         {failed() ? "Retry output read" : nextOffset() != null ? "Load more output" : "Refresh output"}
       </button>

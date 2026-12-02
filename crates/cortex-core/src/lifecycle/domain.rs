@@ -247,6 +247,10 @@ pub fn infer_language(goal: &str) -> &'static str {
 /// internal stop with its code in parentheses, never as the bare code.
 pub(crate) fn owner_readable_blocker(blocker: &str, ru: bool) -> String {
     let (en, ruw) = match blocker {
+        "worker_stopped_by_coordinator" => (
+            "the coordinator stopped a worker so the plan can change",
+            "координатор остановил воркера, чтобы изменить план",
+        ),
         "worker_stopped_by_owner" => (
             "a worker was stopped and the remaining planned work depends on it or has nothing left to run",
             "воркер был остановлен, а оставшаяся запланированная работа зависит от него или выполнять больше нечего",
@@ -364,6 +368,31 @@ pub fn owner_stop_unhandled_tx(db: &Transaction<'_>, task: &str) -> CoreResult<b
         |r| r.get(0),
     )?)
 }
+/// A coordinator stop requests a fresh plan at the next safe boundary, rather
+/// than making the cancelled node claimable in place or dropping its history.
+pub fn coordinator_stop_pending(db: &Connection, task: &str) -> CoreResult<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events e JOIN runtime_tasks t USING(task_id)
+         WHERE e.task_id=? AND e.type='WORKER_STOPPED_BY_COORDINATOR'
+           AND json_extract(e.payload_json,'$.revision')=t.revision
+           AND e.id>coalesce((SELECT max(id) FROM runtime_events
+               WHERE task_id=e.task_id AND type='RETURNED_TO_COORDINATOR'),0))",
+        [task], |r| r.get(0),
+    )?)
+}
+
+/// Command cancellation is not confirmed just because its wait was cancelled.
+pub fn coordinator_stop_commands_settled(db: &Connection, task: &str, channel: &str) -> CoreResult<bool> {
+    Ok(db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM runtime_requests
+         WHERE task_id=? AND actor=? AND (operation IN ('outside_command','command_run')
+           OR (operation='project_git' AND json_type(result_json,'$.checkout')='object'))
+           AND ((json_extract(result_json,'$.settled') IS NOT 1 AND json_extract(result_json,'$.complete') IS NOT 1)
+             OR json_extract(result_json,'$.outcome')='unknown'))",
+        (task, channel), |r| r.get(0),
+    )?)
+}
+
 /// True when the current revision has an owner-stopped (`cancelled`) execution
 /// node, no node is running, and no pending node has all its dependencies
 /// completed. Dependents of a cancelled node are never runnable.
@@ -566,12 +595,23 @@ pub(crate) fn owner_rework_needs_plan(db: &rusqlite::Connection, task: &str) -> 
     )?)
 }
 
-/// A worker stop cancels only that worker's wait; its capacity is NOT released.
+/// A worker stop cancels only that worker's waits; its capacity is NOT released.
 pub fn stop_assignment_tx(
     db: &Transaction<'_>,
     task: &str,
     assignment: &str,
     reason: &str,
+) -> CoreResult<()> {
+    stop_assignment_with_origin_tx(db, task, assignment, reason, None)
+}
+
+/// Admission has already checked the exact active steering source and worker.
+pub(super) fn stop_assignment_with_origin_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    assignment: &str,
+    reason: &str,
+    coordinator: Option<Value>,
 ) -> CoreResult<()> {
     let found: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runtime_nodes WHERE task_id=? AND assignment_ref=?)",
@@ -593,21 +633,22 @@ pub fn stop_assignment_tx(
             "LIVE_ASSIGNMENTS_CANCELLED",
             json!({"assignment_refs":[assignment],"reason":reason}),
         )?;
-        // Only this event marks an owner stop; the cancellations the runtime makes
-        // when it returns to the coordinator carry no such mark.
-        event_tx(
-            db,
-            task,
-            "WORKER_STOPPED_BY_OWNER",
-            json!({"assignment_ref":assignment,"reason":reason}),
-        )?;
+        if let Some(mut diagnostic) = coordinator {
+            diagnostic["assignment_ref"] = json!(assignment);
+            diagnostic["reason"] = json!(reason);
+            diagnostic["accepted"] = json!(false);
+            event_tx(db, task, "WORKER_STOPPED_BY_COORDINATOR", diagnostic)?;
+        } else {
+            event_tx(db, task, "WORKER_STOPPED_BY_OWNER",
+                json!({"assignment_ref":assignment,"reason":reason}))?;
+        }
     }
     db.execute("INSERT OR IGNORE INTO task_events(task_id,event_type,assignment_ref,dedup_key,payload_json,origin,created_at)
         VALUES (?,'assignment_cancel_requested',?,?,?,'runtime',?)",
         (task,assignment,format!("stop:{assignment}"),json!({"reason":reason}).to_string(),crate::now()))?;
     Ok(())
 }
-pub fn pause_saved_tx(db: &Transaction<'_>, task: &str) -> CoreResult<Option<Value>> {
+pub fn pause_saved_tx(db: &Connection, task: &str) -> CoreResult<Option<Value>> {
     let row:Option<String>=db.query_row("SELECT payload_json FROM runtime_events WHERE task_id=? AND type='OWNER_TASK_PAUSED' ORDER BY id DESC LIMIT 1",
         [task],|r|r.get(0)).optional()?;
     row.map(|s| Ok(serde_json::from_str(&s)?)).transpose()
@@ -907,6 +948,14 @@ pub fn settle_recovery_tx(db: &Transaction<'_>, task: &str, target: TaskState) -
             (task,assignment),|r|r.get(0))?;
         if unconfirmed {
             return refuse("lost_worker_termination_unconfirmed");
+        }
+        let mut channels = db.prepare("SELECT json_extract(payload_json,'$.worker_channel') FROM runtime_events
+            WHERE task_id=? AND type='WORKER_STOPPED_BY_COORDINATOR'
+              AND json_extract(payload_json,'$.assignment_ref')=?")?;
+        for channel in channels.query_map((task, assignment), |r| r.get::<_, String>(0))? {
+            if !coordinator_stop_commands_settled(db, task, &channel?)? {
+                return refuse("lost_worker_action_outcome_unknown");
+            }
         }
         revoke_tx(db, task, Some(assignment))?;
         db.execute("INSERT OR IGNORE INTO task_events(task_id,event_type,assignment_ref,dedup_key,payload_json,origin,created_at)

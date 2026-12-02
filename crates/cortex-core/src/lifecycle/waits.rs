@@ -48,7 +48,7 @@ pub fn change_tx(db: &Transaction<'_>, wait: &mut Value) -> CoreResult<()> {
     event_tx(db, &task, "WORKER_WAIT_CHANGED", wait.clone())?;
     Ok(())
 }
-pub fn preserved_tx(db: &Transaction<'_>, w: &Value) -> CoreResult<bool> {
+pub fn preserved_tx(db: &Connection, w: &Value) -> CoreResult<bool> {
     // A command receipt is retained for the replacement worker, but delivery
     // remains bound to the worker session that opened the wait.
     if matches!(w["kind"].as_str(), Some("command" | "external_job")) {
@@ -92,7 +92,7 @@ pub fn preserved_tx(db: &Transaction<'_>, w: &Value) -> CoreResult<bool> {
         }),
     )
 }
-pub fn valid_tx(db: &Transaction<'_>, w: &Value) -> CoreResult<bool> {
+pub fn valid_tx(db: &Connection, w: &Value) -> CoreResult<bool> {
     let task = field(w, "task_id")?;
     let (state, revision) = domain::task_tx(db, task)?;
     let preserved = preserved_tx(db, w)?;

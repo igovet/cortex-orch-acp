@@ -187,6 +187,89 @@ fn matches(path: &str, scope: &str) -> bool {
     }
     dp[p.len()]
 }
+
+/// Validate the routing references in a review finding before the report is
+/// published. The reviewer can correct one malformed finding in the same
+/// assignment. A cross-cutting finding may name files outside one node, but it
+/// still needs a real plan node and safe relative paths.
+pub fn finding_scope_errors(
+    db: &rusqlite::Connection,
+    task: &str,
+    _assignment: &str,
+    findings: &[Value],
+) -> CoreResult<Vec<String>> {
+    let revision: i64 = db.query_row(
+        "SELECT revision FROM runtime_tasks WHERE task_id=?",
+        [task],
+        |r| r.get(0),
+    )?;
+    let rows = db
+        .prepare(
+            "SELECT node_id,scope_json,assignment_ref FROM runtime_nodes
+             WHERE task_id=? AND revision=? AND stage='execution'",
+        )?
+        .query_map((task, revision), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut scopes = BTreeMap::new();
+    for (node, scope, node_assignment) in rows {
+        scopes.insert(
+            node,
+            crate::scheduler::policy::effective_scope_tx(
+                db,
+                task,
+                node_assignment.as_deref(),
+                &scope,
+            )?,
+        );
+    }
+    let mut errors = Vec::new();
+    for (index, finding) in findings.iter().enumerate() {
+        let label = format!("finding {}", index + 1);
+        let Some(node) = finding["node"].as_str().filter(|n| !n.trim().is_empty()) else {
+            errors.push(format!("{label}: node must name one of {}", scopes.keys().cloned().collect::<Vec<_>>().join(", ")));
+            continue;
+        };
+        let Some(scope) = scopes.get(node) else {
+            errors.push(format!(
+                "{label}: unknown node {node}; allowed plan nodes: {}",
+                scopes.keys().cloned().collect::<Vec<_>>().join(", ")
+            ));
+            continue;
+        };
+        let Some(files) = finding["files"].as_array() else {
+            errors.push(format!("{label} ({node}): files must be a non-empty array"));
+            continue;
+        };
+        if files.is_empty() {
+            errors.push(format!("{label} ({node}): files must be a non-empty array"));
+            continue;
+        }
+        let cross_cutting = finding["cross_cutting"] == true;
+        for file in files {
+            let Some(path) = file.as_str().filter(|p| !p.trim().is_empty()) else {
+                errors.push(format!("{label} ({node}): every file must be a relative path"));
+                continue;
+            };
+            if path.starts_with('/')
+                || path.split('/').any(|part| matches!(part, ".." | ".git" | ".cortex" | ".cortex-dev"))
+            {
+                errors.push(format!("{label} ({node}): unsafe file path {path}"));
+            } else if !cross_cutting && !scope.iter().any(|allowed| matches(path, allowed)) {
+                errors.push(format!(
+                    "{label} ({node}): {path} is outside the effective scope [{}]",
+                    scope.join(", ")
+                ));
+            }
+        }
+    }
+    Ok(errors)
+}
 fn strings(v: &Value) -> CoreResult<Vec<String>> {
     v.as_array()
         .ok_or(CoreError::Refused("invalid_review_findings"))?
@@ -952,6 +1035,15 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
                 super::completion::undelivered_outcomes(db, task, &result)?
             };
             if !undelivered.is_empty() {
+                // Only an independent review finding fewer outstanding outcomes
+                // earns another direct return. Plan and node churn is not delivery.
+                let previous_best: Option<i64> = db.query_row(
+                    "SELECT min(json_array_length(payload_json,'$.undelivered')) FROM runtime_events
+                     WHERE task_id=?1 AND type='REVIEW_GOAL_NOT_MET' AND id>?2
+                     AND json_type(payload_json,'$.undelivered')='array'",
+                    (task, repeat_window_tx(db, task)?),
+                    |r| r.get(0),
+                )?;
                 let plan: Option<String> = db.query_row(
                     "SELECT plan_json FROM runtime_tasks WHERE task_id=?",
                     [task],
@@ -965,13 +1057,9 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
                     json!({"review":review,"revision":revision,"report_ref":result["report_ref"],
                         "undelivered":undelivered,"verification":plan["verification"]}),
                 )?;
-                event_tx(
-                    db,
-                    task,
-                    "TASK_PROGRESS",
-                    json!({"kind":"review_goal_not_met","node":review,"revision":revision}),
-                )?;
-                if !domain::return_to_coordinator_tx(db, task, "goal_not_met")? {
+                if !previous_best.is_none_or(|best| (undelivered.len() as i64) < best)
+                    || !domain::return_to_coordinator_tx(db, task, "goal_not_met")?
+                {
                     domain::stop_tx(db, task, "goal_not_met")?;
                 }
                 return Ok(());
@@ -1257,10 +1345,7 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
     if let Some(findings) = findings {
         for f in findings {
             let node = f["node"].as_str().unwrap_or("");
-            if f["cross_cutting"] != false {
-                fallback = Some("cross_cutting");
-                break;
-            }
+            let cross_cutting = f["cross_cutting"] == true;
             let Some(scope) = scopes.get(node) else {
                 fallback = Some("unknown_node");
                 break;
@@ -1271,13 +1356,37 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
                     p.starts_with('/')
                         || p.split('/')
                             .any(|s| ["..", ".git", ".cortex", ".cortex-dev"].contains(&s))
-                        || !scope.iter().any(|s| matches(p, s))
+                        || (!cross_cutting && !scope.iter().any(|s| matches(p, s)))
                 })
             {
                 fallback = Some("files_outside_scope");
                 break;
             }
-            grouped.entry(node.into()).or_default().push(f);
+            if cross_cutting {
+                // A systemic finding is routed only to branches whose verified
+                // scopes contain one of its files. A file that belongs to no
+                // branch remains an ambiguous contract and uses the existing
+                // conservative fallback. Keep the legacy one-branch fallback
+                // stable while enabling precise A+B repairs in larger plans.
+                let affected: Vec<String> = scopes
+                    .iter()
+                    .filter(|(_, candidate)| files.iter().any(|file| candidate.iter().any(|allowed| matches(file, allowed))))
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                if affected.is_empty() || files.iter().any(|file| !scopes.values().any(|candidate| candidate.iter().any(|allowed| matches(file, allowed)))) {
+                    fallback = Some("cross_cutting_unassigned");
+                    break;
+                }
+                if affected.len() == 1 {
+                    fallback = Some("cross_cutting");
+                    break;
+                }
+                for id in affected {
+                    grouped.entry(id).or_default().push(f);
+                }
+            } else {
+                grouped.entry(node.into()).or_default().push(f);
+            }
         }
     }
     let mut objectives = BTreeMap::new();

@@ -3,6 +3,27 @@ use serde_json::Value;
 use std::{collections::BTreeSet, path::Path};
 
 #[test]
+fn startup_skill_pages_follow_project_read_authority() {
+    for (role, profile, stage, expected) in [
+        ("coordinator", None, None, true),
+        ("worker", Some("worker-general"), Some("execution"), true),
+        ("worker", Some("worker-code-reviewer"), Some("review"), true),
+        ("worker", Some("worker-explorer"), Some("execution"), true),
+        ("worker", Some("worker-senior-consultant"), Some("execution"), false),
+    ] {
+        let tools = cortex_engine::schema::catalogue(role, profile, stage).unwrap();
+        let list = tools.iter().find(|tool| tool["name"] == "list_project_skills");
+        assert_eq!(list.is_some(), expected, "{role} {profile:?} {stage:?}");
+        let skill = tools.iter().find(|tool| tool["name"] == "read_skill").unwrap();
+        assert_eq!(skill["description"].as_str().unwrap().contains("startup catalogue"), expected);
+        if let Some(list) = list {
+            assert!(cortex_engine::schema::validate(&list["inputSchema"], &serde_json::json!({"cursor":"exact"})).is_ok());
+            assert!(cortex_engine::schema::validate(&list["inputSchema"], &serde_json::json!({"path":"."})).is_err());
+        }
+    }
+}
+
+#[test]
 fn sprint_planning_questions_are_grounded_in_project_rules_and_evidence() {
     let tools = cortex_engine::schema::catalogue("coordinator", None, None).unwrap();
     for name in ["user_question_request", "sprint_plan_submit"] {

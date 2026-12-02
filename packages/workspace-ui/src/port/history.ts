@@ -81,7 +81,9 @@ function fold(run: Steps): Dated | null {
  * call is several. Text joins back into the message it was, tool events fold into one line per turn, and a machine identifier
  * or a display update is never shown. Nothing here invents an event: every entry comes from the rows it replaces.
  */
-export function conversationOf(rows: FeedRow[], known: { description: string; answers: string[]; partial?: boolean; hasQuestion?: boolean; breaks?: readonly string[] }): Dated[] {
+export const REPLY_IN_EARLIER_HISTORY = "A reply starts in earlier history. Scroll up or choose Show earlier to read it.";
+
+export function conversationOf(rows: FeedRow[], known: { description: string; answers: string[]; partial?: boolean; hasQuestion?: boolean; breaks?: readonly string[]; noteCutReply?: boolean }): Dated[] {
   // Split ACP updates have one call id. Merge fields without losing the initial input.
   const calls = new Map<string, FeedRow>(), ordered: FeedRow[] = [];
   for (const row of rows) {
@@ -107,10 +109,12 @@ export function conversationOf(rows: FeedRow[], known: { description: string; an
   // With only the latest part of the conversation read (`partial`), its first message or turn of steps may have begun among
   // the rows not read: its text would read cut at its start and its fold would count only part of that work. It is left out
   // until the rows before it are read. An owner's message or an unreadable row ends that first part.
-  let leading = known.partial === true;
+  let leading = known.partial === true, cutReply: FeedRow | undefined;
   const endText = () => {
-    if (text && leading) leading = false;
-    else if (text) {
+    if (text && leading) {
+      if (text.row.kind === "assistant") cutReply = text.row;
+      leading = false;
+    } else if (text) {
       const body = text.parts.join("").trim(), id = `history:${text.row.historyId}:${text.row.revision}`;
       // The decision card already owns the question and its answer.
       const waiting = known.hasQuestion && text.row.kind === "assistant" && body === WAITING_FOR_ANSWER;
@@ -161,5 +165,11 @@ export function conversationOf(rows: FeedRow[], known: { description: string; an
     }
   }
   endText(); endSteps();
+  // Never show a suffix as a reply: without the start, even internal context
+  // echoed by a model could look like ordinary prose.
+  if (known.noteCutReply && cutReply && !out.some(({ entry }) => entry.kind === "cortex")) {
+    out.unshift({ ...position(cutReply), entry: { id: `history:cut-reply:${cutReply.historyId}`, kind: "line",
+      icon: "help", text: REPLY_IN_EARLIER_HISTORY, at: null, rule: false } });
+  }
   return out;
 }

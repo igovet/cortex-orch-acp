@@ -216,6 +216,25 @@ describe("the task's message field", () => {
     expect(el.value).toBe("Use the built-in skill design-workflow (read it with read_skill before acting). ");
   });
 
+  it("marks the explicit skill-management invocation without adding it to the skill picker", async () => {
+    const p = await mount(world(), { skills: [], omitted: 0, cortex: [{ id: "incident", description: "Work an incident" }] });
+    const el = field();
+    type(el, "/skill-management");
+    const mark = (kind: string) => $(`.mc-field[data-editing] .md-slash-${kind}`)?.textContent;
+    expect(mark("skill")).toBe("/skill-management");
+    await settle();
+    expect(p.listed).toHaveBeenCalledWith("p");
+    expect(mark("skill")).toBe("/skill-management");
+    expect(options()).toEqual([]);
+    expect(el.value).toBe("/skill-management");
+    expect(p.commands).toEqual([]);
+
+    type(el, "/skill-management-other");
+    await settle();
+    expect(mark("skill")).toBeUndefined();
+    expect(mark("unknown")).toBe("/skill-management-other");
+  });
+
   it("offers Resume, not Stop, on a paused task", async () => {
     await mount(world({ status: "paused", process: "stopped", executionId: "e" } as Partial<Task>));
     const el = field();

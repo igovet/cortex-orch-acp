@@ -356,6 +356,73 @@ fn decision_questions_survive_reopen_and_accept_only_the_current_assignment() {
     }
 }
 
+/// A structured owner question is durable across a store reopen and only retries
+/// the assignment that raised it. An independent node remains available in the
+/// same plan, so answering the question cannot restart the whole task or lose the
+/// other node.
+#[test]
+fn owner_question_reopen_retries_one_node_and_preserves_independent_work() {
+    let (project, s, task) = started();
+    plan(&s, &task, json!({"kind":"owner_decision","detail":"Keep the old API?"}));
+
+    let question = s.write(|db| {
+        obstacles::classify_failed_tx(db, &task)?;
+        let trigger = obstacles::decision_trigger(db, &task, None)?.unwrap();
+        let owner = db.query_row(
+            "SELECT owner_ref,epoch FROM task_owners WHERE task_id=?",
+            [&task],
+            |r| Ok(cortex_core::ownership::OwnerEpoch { owner:r.get(0)?, epoch:r.get(1)? }),
+        )?;
+        let channel = cortex_core::channels::issue_tx(
+            db,
+            &task,
+            &owner,
+            cortex_core::channels::Principal::OwnerDecision { obstacle: &trigger.obstacle },
+        )?;
+        let receipt = obstacles::ask_decision_tx(
+            db,
+            &task,
+            &channel.channel_id,
+            "owner-question",
+            &json!({"question":"Keep the old API?","options":["Keep it","Remove it"],"recommended":1}),
+        )?;
+        Ok(receipt["question_id"].as_str().unwrap().to_owned())
+    }).unwrap();
+
+    drop(s);
+    let s = project.open();
+    s.write(|db| {
+        let (a, b, c): (String, String, String) = db.query_row(
+            "SELECT\n                (SELECT status FROM runtime_nodes WHERE task_id=? AND node_id='a'),\n                (SELECT status FROM runtime_nodes WHERE task_id=? AND node_id='b'),\n                (SELECT status FROM runtime_nodes WHERE task_id=? AND node_id='c')",
+            (&task, &task, &task),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!((a.as_str(), b.as_str(), c.as_str()), ("failed", "pending", "pending"));
+        assert!(lifecycle::waits::answer_tx(db, &task, &question, "Keep it", "text", None)?);
+        Ok(())
+    }).unwrap();
+
+    assert_eq!(count(&s, &task, "USER_QUESTION_REQUESTED"), 1);
+    assert_eq!(count(&s, &task, "ASSIGNMENT_RETRIED"), 1);
+    s.read(|db| {
+        let statuses: Vec<(String, String)> = db.prepare(
+            "SELECT node_id,status FROM runtime_nodes WHERE task_id=? ORDER BY node_id",
+        )?.query_map([&task], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        assert_eq!(statuses, vec![
+            ("a".into(), "pending".into()),
+            ("b".into(), "pending".into()),
+            ("c".into(), "pending".into()),
+        ]);
+        let answer: String = db.query_row(
+            "SELECT answer_text FROM pending_questions WHERE id=? AND status='answered'",
+            [&question],
+            |r| r.get(0),
+        )?;
+        assert_eq!(answer, "Keep it");
+        Ok(())
+    }).unwrap();
+}
+
 #[test]
 fn fallback_decision_persists_all_question_and_option_text_in_the_task_language() {
     for (language, question, options) in [
@@ -669,6 +736,69 @@ fn a_technical_failure_is_not_parked_and_progress_is_marked() {
     }).unwrap();
     assert_eq!(kinds, ["plan_accepted", "check_passed", "node_completed"]);
     assert_eq!(latest(&s, &task, "TASK_PROGRESS")["node"], "b");
+}
+
+#[test]
+fn other_role_work_is_a_local_handoff_while_independent_nodes_remain_claimable() {
+    let (_p, s, task) = started();
+    plan(
+        &s,
+        &task,
+        json!({"kind":"other_role_work","detail":"the backend role must create the schema first"}),
+    );
+    s.write(|db| {
+        obstacles::classify_failed_tx(db, &task)?;
+        assert!(obstacles::unparked_failure(db, &task)?);
+        assert!(obstacles::has_local_handoff_failure(db, &task)?);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn scoped_handoff_preserves_independent_nodes_and_replays_without_duplicate_assignment() {
+    let (_p, s, task) = started();
+    plan(&s, &task, json!({"kind":"other_role_work","detail":"the explorer must collect the schema evidence"}));
+    s.write(|db| {
+        obstacles::classify_failed_tx(db, &task)?;
+        db.execute("UPDATE runtime_tasks SET plan_json=? WHERE task_id=?", (json!({"tasks":[{"id":"a","role":"worker-backend-dev","objective":"A","dependencies":[],"scope":["src"]}],"verification":[]}).to_string(), &task))?;
+        assert!(obstacles::return_handoff_to_coordinator_tx(db, &task)?);
+        let trigger = obstacles::handoff_trigger(db, &task)?.unwrap();
+        assert_eq!((trigger.node.as_str(), trigger.assignment.as_str()), ("a", "asg-a"));
+        let state: String = db.query_row("SELECT state FROM runtime_tasks WHERE task_id=?", [&task], |r| r.get(0))?;
+        assert_eq!(state, "EXECUTING");
+        let statuses: Vec<(String, String)> = db.prepare("SELECT node_id,status FROM runtime_nodes WHERE task_id=? ORDER BY node_id")?
+            .query_map([&task], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_,_>>()?;
+        assert_eq!(statuses, vec![("a".into(), "failed".into()), ("b".into(), "pending".into()), ("c".into(), "pending".into())]);
+        Ok(())
+    }).unwrap();
+    let credential = s.write(|db| {
+        let owner = db.query_row("SELECT owner_ref,epoch FROM task_owners WHERE task_id=?", [&task],
+            |r| Ok(cortex_core::ownership::OwnerEpoch { owner:r.get(0)?, epoch:r.get(1)? }))?;
+        cortex_core::channels::issue_tx(db, &task, &owner, cortex_core::channels::Principal::Handoff { node:"a" })
+    }).unwrap();
+    let args = json!({"node":"a","previous_assignment":"asg-a","role":"general","objective":"Collect the schema evidence in the assigned scope.","scope":["src"]});
+    let foreign = s.write(|db| obstacles::coordinator_handoff_retry_tx(db, &task, "foreign-channel", "foreign", &args));
+    assert!(foreign.is_err());
+    let first = s.write(|db| obstacles::coordinator_handoff_retry_tx(db, &task, &credential.channel_id, "handoff-1", &args)).unwrap();
+    assert_eq!(first["handoff"], true);
+    let replay = s.write(|db| obstacles::coordinator_handoff_retry_tx(db, &task, &credential.channel_id, "handoff-1", &args)).unwrap();
+    assert_eq!(replay, first);
+    let unknown = s.write(|db| obstacles::coordinator_handoff_retry_tx(db, &task, &credential.channel_id, "unknown-receipt", &json!({"node":"a","previous_assignment":"missing","role":"general","objective":"x","scope":["src"]})));
+    assert!(unknown.is_err());
+    s.read(|db| {
+        let (state, status, role, retries): (String,String,String,i64) = db.query_row(
+            "SELECT t.state,n.status,n.role,(SELECT count(*) FROM runtime_events WHERE task_id=? AND type='ASSIGNMENT_RETRIED') FROM runtime_tasks t JOIN runtime_nodes n ON n.task_id=t.task_id AND n.node_id='a' WHERE t.task_id=?",
+            (&task,&task), |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        let previous_report: Option<String> = db.query_row("SELECT json_extract(payload_json,'$.previous_report') FROM runtime_events WHERE task_id=? AND type='ASSIGNMENT_RETRIED'", [&task], |r| r.get(0))?;
+        assert_eq!((state,status,role,retries,previous_report), ("EXECUTING".into(),"pending".into(),"worker-general".into(),1,Some("r_aaaaaaaaaaaa".into())));
+        Ok(())
+    }).unwrap();
+    s.write(|db| {
+        lifecycle::event_tx(db, &task, "HANDOFF_COORDINATOR_FALLBACK", json!({"revision":1,"node":"a","assignment_ref":"asg-a"}))?;
+        assert!(obstacles::handoff_trigger(db, &task)?.is_none());
+        Ok(())
+    }).unwrap();
 }
 
 #[test]

@@ -204,7 +204,7 @@ pub fn window_start(db: &Connection, task: &str, key: &str, progress: bool) -> C
     }
     let moved: i64 = db.query_row(
         "SELECT coalesce(max(id),0) FROM runtime_events WHERE task_id=? AND type='TASK_PROGRESS'
-           AND coalesce(json_extract(payload_json,'$.kind'),'')!='plan_accepted'",
+           AND coalesce(json_extract(payload_json,'$.kind'),'') NOT IN ('plan_accepted','review_goal_not_met')",
         [task],
         |r| r.get(0),
     )?;

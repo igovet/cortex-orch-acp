@@ -13,6 +13,7 @@ Task conversations, sprint planning conversations and worker activity follow the
 
 ## Project pages
 
+- [Shared offline verification](shared-verification.md)
 - [Cortex Workspace (desktop application)](../cortex-workspace/index.md)
 - [Architecture overview](architecture.md)
 - [Adaptive worker profiles](adaptive-profiles.md)

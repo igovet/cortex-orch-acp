@@ -12,6 +12,19 @@ const EMBEDDED_CODE = /\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b/g;
 /** What an unrecognised bare code reads as: the code itself is never shown. */
 export const GENERIC_STATUS = "This step stopped for a reason the app cannot describe. Open the task for details";
 
+export function resourceWaitLabel(reason: string | undefined): string | undefined {
+  switch (reason) {
+    case "memory_critical":
+    case "memory_headroom":
+    case "waiting_for_memory": return "Waiting for memory";
+    case "engine_start_slot":
+    case "waiting_for_engine_start_slot": return "Waiting for another engine to start";
+    case "heavy_command_slot":
+    case "waiting_for_heavy_command_slot": return "Waiting for another heavy command to finish";
+    default: return undefined;
+  }
+}
+
 /** Reason codes the runtime and service record for a stop, pause, hold or wait, each as a sentence. */
 export const STATUS_TEXT: Record<string, string> = {
   turn_interrupted: "The turn was interrupted",

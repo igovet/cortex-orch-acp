@@ -1112,21 +1112,22 @@ fn render_file_read(
         }
         meta["mime"] = json!(mime);
         // A direct read delivers the image and is hash-bound coverage of its bytes.
-        // The batch refuses image replies (`batch_multimodal_unsupported`): the image
-        // never reaches the model there, so a batched read grants no coverage, for a
-        // write or for review (an unread changed image is a review limit instead).
-        if !batched {
-            save_verified_coverage(
-                store,
-                i,
-                c,
-                path,
-                &json!({"sha256":hash,"lines":[],"complete":true,"content":"image","file_identity":identity}),
-                binding,
-                &verify,
-            )?;
-            meta["read_coverage_complete"] = json!(true);
+        // A batch returns only image metadata, which grants neither write nor review
+        // coverage. An unread changed image remains a review limit.
+        if batched {
+            meta["image_deferred"] = json!(true);
+            return Ok(crate::native_sources::reply(meta));
         }
+        save_verified_coverage(
+            store,
+            i,
+            c,
+            path,
+            &json!({"sha256":hash,"lines":[],"complete":true,"content":"image","file_identity":identity}),
+            binding,
+            &verify,
+        )?;
+        meta["read_coverage_complete"] = json!(true);
         let mut r = crate::native_sources::reply(meta);
         r["content"].as_array_mut().unwrap().push(json!({"type":"image","mimeType":mime,"data":base64::engine::general_purpose::STANDARD.encode(b)}));
         return Ok(r);
@@ -1275,6 +1276,20 @@ fn render_file_read(
     } else {
         Value::Null
     };
+    if !batched && start == 1 && column == 1 && i.role == "worker" {
+        if let Some(assignment) = &i.assignment {
+            let waiters = store.read(|db| {
+                let current = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
+                if &current != i {
+                    return Err(CoreError::Refused("channel_identity_changed"));
+                }
+                policy::shared_file_waiters(db, &i.task, assignment, path)
+            })?;
+            if !waiters.is_empty() {
+                meta["shared_file_waiters"] = json!(waiters);
+            }
+        }
+    }
     // Use the same structured result and byte bound as batch delivery. A
     // retained output lookup does not record which project lines were read, so a
     // page the batch would defer records nothing and claims only the coverage
@@ -2298,7 +2313,7 @@ pub(super) fn execute(
             if matches!(e.code(), "gateway_edit_not_found" | "gateway_edit_not_unique") =>
         {
             let page_root = if scoped { root } else { store.key().checkout_root() };
-            read_at(store, i, c, &json!({"path":path}), false, page_root, binding.as_ref()).ok()
+            read_at(store, i, c, &json!({"path":path,"line_numbers":false}), false, page_root, binding.as_ref()).ok()
         }
         _ => None,
     };

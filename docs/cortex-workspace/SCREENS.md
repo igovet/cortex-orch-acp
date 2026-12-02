@@ -51,7 +51,7 @@ A created sprint has **New task** and **Close sprint…** in its title band; a n
   as one line saying it was hidden, and its retained text stays in the store. The same holds for a
   message that opens with an engine reminder block (`<system-reminder>`) or carries two of them; a
   reply that only mentions the tag or the capsule once inside its own prose stays visible.
-- Work details holds the stage sequence, the plan revision with "What changed", the worker list, and the usage and context totals. Selecting a stage filters the worker list there. Below the workers, Write denials lists the owner's `deny-write` paths in force for the task, each with when it was set and Remove, which lifts that one denial only.
+- Work details holds the stage sequence, the plan revision with "What changed", the worker list, the runtime's waiting branches and their reasons, next actors, resume conditions and recorded recheck times, and the usage and context totals. The conversation header does not display the technical waiting-branches list; questions and owner actions remain visible where actionable. Selecting a stage filters the worker list there. Below the workers, Write denials lists the owner's `deny-write` paths in force for the task, each with when it was set and Remove, which lifts that one denial only.
 - Selecting an option only prepares the choice; Send answer submits it. The owner may choose an option,
   add their own words and attach files: writing does not clear the option and choosing does not clear the
   words, and all of it is the one answer (the option's label, a blank line, the words, with the files);
@@ -171,9 +171,9 @@ A created sprint has **New task** and **Close sprint…** in its title band; a n
 | Machine Board | Built: **Board**, immediately after Home in the sidebar and phone drawer, shows work across projects on the selected machine. Use the scope menu to show one project, **Board** or **List** to switch layouts, and **Filter** to search loaded task titles. The app’s Back and Forward history retains the scope and layout. The machine and project pages share status groups, cards and list rows. Machine cards and rows show the project name. If a project on the selected machine is showing saved data, a Saved view notice distinguishes it from live state and clears when the matching live data arrives. Select a card to open its task. Done and unverified closures keep their existing columns; archived work remains in Archive. At narrow widths, swipe either board horizontally between status columns. Each column scrolls its cards beneath its heading. Returning to the same board scope restores its position. Select List for vertical rows. |
 | Inbox | Built: Home's Needs you list for every connected machine, in the same order: a question, permission or conflict, and each sprint planning question; then a result to review, with its check counts; then accepted work to finish. Each task appears once. A question, permission or result opens the task's conversation, where it is answered or accepted inline; a conflict opens its resolution; a planning question its sprint's planning. No separate answering interface. The sidebar's Inbox count is this list. |
 | Board and list | Built: each card or row shows its title, its column as the state, one concise fact and, on a card, one next action. The fact is the question itself, the result's check counts, what was accepted and where it goes, or Working without a worker count; a failed or cancelled run keeps its outcome. The action is Answer, Review (a permission), Resolve, Start, Resume, Open (running work), Review (a result, which opens the conversation) or the finishing step. Stop is no longer a card action: it stays in the card's menu and on the task. Scopes, sprint grouping and filters are unchanged. |
-| New task and New sprint | The shared composer, with the description first. Save draft is the default and starts nothing. Start now stays an explicit secondary action; a sprint uses Start planning. |
+| New task and New sprint | The shared composer, with the description first. New task offers **Task title (optional)** on supported machines. Save draft is the default and does not start the task. Start now stays an explicit secondary action; a sprint uses Start planning. |
 | Sprint planning | Built: a sprint opens in Conversation by default. Plan, Board and Summary are separate; Workers appears when the linked planner is loaded. Conversation and Plan each have the whole width. The proposed plan is a line in Conversation ("Plan vN proposed: N tasks") with Open plan. The Plan header shows Question waiting, Working on the plan or Unsent message when applicable; that link and Request changes return to Conversation, and Request changes focuses the message box. After Create tasks the composer stays in place and says "Tasks are created. Edit them on the Board." Create tasks stays explicit. Queue semantics are unchanged. See [read-only sprint planning](#read-only-sprint-planning). |
-| Knowledge and skills | Built: Collect knowledge, Refresh knowledge and New skill are written in the shared composer, with Voice, Attach disabled because the request is text only, and the machine's default route shown read-only. The plane, named "Create the task", creates an ordinary task, which does not start. |
+| Knowledge and skills | Built: Collect knowledge, Refresh knowledge and New skill are written in the shared composer, with Voice, Attach disabled because the request is text only, and the machine's default route shown read-only. On supported machines, **Task title (optional)** skips automatic naming. The plane, named "Create the task", saves an ordinary draft without starting it. |
 | Changes, ready to finish, merge and conflicts | An accepted result appears in the conversation; integration stays a separate confirmation. Conflict progress is a factual inline update that links to its detail. Same-branch results use Commit, non-Git projects use Close, and a pull request is not a merge. |
 | Archive | Read-only outcome rows, with details on open. Archive is available for any retained task when its machine is connected. Done tasks move with one click or after the auto-archive interval. Unfinished tasks ask for confirmation and show a note if process stop could not be confirmed. Work, history and the checkout are kept; Restore never starts work. Discard consent during cleanup is a separate explicit choice. No composer. |
 | Code, files, search, Git, worktrees, terminal | Reached from the secondary task or project entry. Project tabs opened from a sprint keep its context in the address, including Code, Git, Worktrees, Settings and Knowledge and skills. Reloading or sharing the link keeps that sprint selected. One Save action in the editor. Commit, Push, Pull and task acceptance remain different intents. The terminal is a secondary tool and never becomes a message composer. |
@@ -468,6 +468,23 @@ Order. Columns and list groups always run Needs you, Not started, Working, Revie
 
 ## Task workers (desktop)
 
+Recovery handoff is shown as runtime work, not as a second user task. When a
+failed worker needs another role, the worker card keeps the original failure and
+the task conversation can show the scoped handoff attempt; unrelated workers
+remain visible and runnable. A handoff that cannot complete returns to the
+coordinator recovery path and keeps its reason available for diagnostics.
+
+Typed outputs show their owning plan step in the plan and worker details. A
+legacy single-producer plan can display inferred ownership; an ambiguous binding
+is shown as a refusal rather than assigned to an arbitrary worker. Review findings
+display their affected nodes and paths, including all branches for a cross-cutting
+finding.
+
+When work is waiting, task detail uses the persisted wait projection: reason,
+next actor, resume condition and (when present) the next recheck time. Refreshing
+or restarting the service reads that state again; it does not display an unknown
+effect as completed or offer a blind replay.
+
 On a narrow pane (900 px and below, including the phone and Android apps) the worker list beside the activity is replaced by a "Worker" button above it. It opens a sheet (a full-width bottom sheet on a phone, a compact popover on a wider window) listing the Coordinator, each worker and runtime verification. Each row shows the role label, a status icon and word, one clipped line of the worker's current step or summary (never its whole brief), the route chip and elapsed time. Tapping a row opens that worker's activity and closes the sheet; the open one is marked. A worker's whole brief is shown only after "Full brief" is expanded. A close button, 44 px touch targets and the device's bottom safe area are part of the sheet.
 
 The task view opens on the conversation ([Conversation adoption](#conversation-adoption)). There is no plan strip or tab bar: a task bar states progress in words and keeps Work details, Changes, Code and Terminal one activation away, with their routes, and folds them into one Details menu on a narrow pane. The stage sequence (Planning, Execution, Review, Verification, Ready to merge) keeps its marker, which is a text or icon and never bold text, so no layout shifts ([CW-R34](requirements.md)); the plan revision with its "What changed" link and the context and task token totals move there too. Selecting a stage filters the worker list in Work details to that stage.
@@ -532,10 +549,10 @@ Live worker view:
   Copy path and, on the local desktop, an explicit open in the external editor or default app. Exception: a
   Markdown link to a video or subtitle file (mp4, m4v, webm, ogv, mov, mkv, avi, srt, vtt, ass, ssa) never
   opens Code, even when the file is in the checkout; it opens the path menu with Open in default app and Copy
-  path (see Result links in local-task-execution.md). A path in text is recognized when it is absolute, starts
-  with `./` or `../`, contains a `/` and ends in an extension, or carries a line suffix (`:12`, `#L12`); a bare
-  file name in backticks (`README.md`, `Makefile`) is a link only when the checkout lists that file, and a
-  token not in the tree (`ws.store`, `npm run test`) stays text. http(s) and
+  path (see [Result links](local-task-execution.md#result-links)). An absolute or explicitly relative path
+  such as `./guide.md` can link directly. Ambiguous references such as `reports/2026.csv`, `Jenkinsfile:12`
+  or a bare file name in backticks become links only when the checkout lists the exact file. Clock times and
+  ratios stay text. HTTP(S) and
   mailto links open outside the app; other schemes stay text. Question options and their per-option detail
   render inline Markdown (including these links); a link in an option does not select or submit it. Tool labels, icons, Worked summaries and which calls appear reuse the Paseo integration’s
   presentation functions, so both clients show the same rows; an engine's raw tool name never reaches the
@@ -597,7 +614,7 @@ Finished worker view:
 - Activity: the full history, read-only, following by the same rule as every feed. Re-opening a finished worker always restores it.
 - A finished worker accepts no messages. Its result card ends with Ask about this worker, which pre-fills the task composer with a worker reference and returns to Conversation. The button is part of the card, after its checks, so it never floats over them.
 - Review stage: reviewer rows show the verdict (Approve, Changes requested or Block). The reviewer view lists findings with severity, file and line, each linked to the cited activity.
-- Verification lane: each runtime command with its argv, elapsed time, exit code and output tail. A failed verification shows a readable reason followed by its code.
+- Verification lane: each runtime command with its argv, elapsed time, exit code and output tail. Commands are grouped per verification run: the **Latest run** is shown first and expanded, earlier runs are collapsed under **Earlier run N** (runs recorded before runs were identified sit under **Earlier runs (unidentified)**), and a command retried within one run shows its newest attempt with the others under **Earlier attempts**. The same command appears more than once only when the plan declared it more than once. A failed verification shows a readable reason followed by its code.
 
 Worker view states: loading (skeleton rows and header, never "empty"); just dispatched ("Waiting for first activity"); history still loading ("Loading recorded activity…" while the remaining pages load automatically, with the rows loaded so far kept); history read failed (loaded rows kept, with the error and Retry); offline machine ("Offline · last update 13:47", with the composer disabled and the reason shown); interrupted ("Worker interrupted · Coordinator will retry or re-plan", and pending messages become "Not delivered"); narrow windows below 1280 px hide the inspector; below 900 px the full stream uses a worker picker, with horizontally scrollable tabs.
 
@@ -686,7 +703,8 @@ See [local voice behavior and limits](local-task-execution.md#local-voice-input)
 
 A strip above the content area holds browser-style tabs. Each tab shows a title from its screen (task title, project name, New task, Settings) and a close control; + opens a new tab on Home. Each tab is a separate workspace: anything from the sidebar, a link, the palette or a deep link changes only the active tab. The window's address follows the active tab, and each tab has its own Back and Forward.
 
-- Switching tabs keeps everything in the tab as it was left: typed text and attachments, scroll position, expanded rows, selected worker, and code and terminal state. A hidden tab stays mounted and costs nothing: its timers, polls, animations, terminal and editor updates stop, and it reads the machine again when it is back on view. A recording stops when its tab is left, and what was heard stays ready to insert.
+- The three most recently used tabs keep their views, including scroll and expanded rows. Older views of Home, Inbox, Board, Archive, project Board/List and task Conversation, Work details or Changes can release their rendered content. The tab, its page and its Back and Forward history remain. Returning rebuilds the view; scroll and expansion may reset. Tabs with unsent work or an open terminal, and other views such as Code, are not released.
+- A parked tab suspends its visible-screen polls and animations. It reads the machine again when shown. A recording stops when its tab is left, and what was heard stays ready to insert.
 - Create, close, switch, and drag to reorder. Ctrl+T new, Ctrl+W close, Ctrl+Tab and Ctrl+Shift+Tab cycle, Ctrl+1 to Ctrl+8 jump to that tab and Ctrl+9 to the last, a middle click closes. While typing in a terminal, Ctrl+T and Ctrl+W stay with the shell. In a plain browser the browser itself keeps Ctrl+T and Ctrl+W.
 - Closing the last tab leaves one fresh Home tab, never an empty window. Closing a tab with unsent text asks first.
 - The tab list, each tab's route and the active tab survive a restart. A restored tab is opened only when it is first shown, and Back and Forward start over. Unsent text does not survive a restart.

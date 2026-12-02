@@ -233,6 +233,16 @@ fn provider_unavailability(event: &Value) -> Option<&'static str> {
 pub(super) fn hot(used: Option<f64>) -> bool {
     used.is_some_and(|n| n >= 95.0)
 }
+/// The provider's purchased-credit state in one observation: `Some((available,
+/// observed_at))`, or `None` when the observation carries no credit signal.
+fn credits_in(observation: &Value) -> Option<(bool, f64)> {
+    let k = &observation["credits"];
+    let (Some(has), Some(unlimited)) = (k["has_credits"].as_bool(), k["unlimited"].as_bool())
+    else {
+        return None;
+    };
+    Some((has || unlimited, k["observed_at"].as_f64().unwrap_or(0.0)))
+}
 fn now() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -622,8 +632,9 @@ impl RouteResolver {
     /// The automatic route of one sprint task: its complexity names a tier
     /// (low: light, normal: standard, high: flagship, then the next tiers),
     /// that tier's coordinator models are ranked by provider usage (an
-    /// exhausted route is skipped, a hot one goes last, then the least used,
-    /// then configured order) and the effort is the tier target inside that
+    /// exhausted route is skipped, a hot one goes last, and a known cool route
+    /// outranks unknown usage. Equal readings follow configured order. The
+    /// effort is the tier target inside that
     /// tier's coordinator range. The models come from the coordinator list, or
     /// from the worker tiers for a legacy profile without one. `None` when no
     /// model of any of those tiers is usable.
@@ -646,8 +657,8 @@ impl RouteResolver {
                 if efforts.is_empty() {
                     continue;
                 }
-                let usage = self.usage(c)?;
-                if usage.is_some_and(|u| u >= 100.0) {
+                let (usage, exhausted) = self.usage_state(c)?;
+                if exhausted {
                     continue;
                 }
                 options.push((c, usage, efforts));
@@ -655,7 +666,22 @@ impl RouteResolver {
             options.sort_by(|a, b| {
                 hot(a.1)
                     .cmp(&hot(b.1))
-                    .then_with(|| a.1.unwrap_or(0.0).total_cmp(&b.1.unwrap_or(0.0)))
+                    .then_with(|| match (a.1, b.1) {
+                        (Some(a), Some(b)) => a.total_cmp(&b),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => std::cmp::Ordering::Equal,
+                    })
+                    .then_with(|| {
+                        let position = |c: &Candidate| {
+                            self.coordinator_list().and_then(|list| {
+                                list.iter().position(|entry| {
+                                    entry["engine"] == c.engine() && entry["model"] == c.model()
+                                })
+                            })
+                        };
+                        position(a.0).cmp(&position(b.0))
+                    })
             });
             if let Some((c, usage, efforts)) = options.into_iter().next() {
                 let target = match *tier {
@@ -673,7 +699,30 @@ impl RouteResolver {
         }
         Ok(None)
     }
-    pub(super) fn usage(&self, c: &Candidate) -> CoreResult<Option<f64>> {
+    /// Provider-reported purchased credits for a route's connection: `Some(true)`
+    /// when the provider says credits are available (or unlimited) and `Some(false)`
+    /// when it says none; `None` is unknown (no observation, or an engine that
+    /// exposes no credit signal; only Codex rollouts carry one today). Returns the
+    /// observation time with the state.
+    pub(super) fn credits(&self, c: &Candidate) -> CoreResult<Option<(bool, f64)>> {
+        if c.engine() != "codex-acp" {
+            return Ok(None);
+        }
+        Ok(credits_in(&self.cached_windows(c)?))
+    }
+    /// One provider observation of a route's connection, read once for a decision:
+    /// the plan usage and whether the route is exhausted (at or above 100% usage
+    /// with no provider credits available; credits that are available are spent
+    /// instead of blocking). Credits come from the same observation as the usage,
+    /// so a decision never reads the provider state twice.
+    pub(super) fn usage_state(&self, c: &Candidate) -> CoreResult<(Option<f64>, bool)> {
+        let cached = self.cached_windows(c)?;
+        let usage = self.usage_in(c, &cached);
+        let covered = c.engine() == "codex-acp"
+            && credits_in(&cached).is_some_and(|(available, _)| available);
+        Ok((usage, usage.is_some_and(|u| u >= 100.0) && !covered))
+    }
+    fn cached_windows(&self, c: &Candidate) -> CoreResult<Value> {
         let cache = read(
             &self.environment.state.join("cortex/quota")
                 .join(format!("{}.json", c.connection_id())),
@@ -689,6 +738,12 @@ impl RouteResolver {
         } else {
             cache
         };
+        Ok(cached)
+    }
+    pub(super) fn usage(&self, c: &Candidate) -> CoreResult<Option<f64>> {
+        Ok(self.usage_in(c, &self.cached_windows(c)?))
+    }
+    fn usage_in(&self, c: &Candidate, cached: &Value) -> Option<f64> {
         let mut used: Option<f64> = None;
         if let Some(windows) = cached.as_object() {
             for (name, w) in windows {
@@ -715,14 +770,37 @@ impl RouteResolver {
                 }
             }
         }
-        Ok(used)
+        used
     }
+    /// The one availability-hold decision shared by the route menu and every
+    /// automatic route choice: the newest unexpired hold that still applies to this
+    /// exact route, or `None` when the route is free of holds.
+    ///
+    /// `evidence.unavailable` carries every unexpired event newest first, so all of
+    /// them are evaluated. A quota-limit event is skipped only when the provider's
+    /// credits for this connection were observed available after the event (the
+    /// credits are spent instead of blocking); that never hides an authentication,
+    /// rate-limit or outage hold, which keeps blocking on its own terms. Credits
+    /// that are unavailable, unknown or observed before the quota event leave the
+    /// quota hold in force.
     fn blocked<'a>(&self, c: &Candidate, evidence: &'a Evidence) -> Option<&'a Value> {
+        // The provider observation is read only when a matching quota event needs
+        // it (never on the no-hold path), and at most once per decision.
+        let mut credits: Option<Option<(bool, f64)>> = None;
         evidence.unavailable.iter().find(|v| {
             if v["connection_id"] != c.connection_id()
                 || (!v["model"].is_null() && v["model"] != c.model())
             {
                 return false;
+            }
+            if provider_unavailability(v) == Some("quota_exhausted") {
+                let at = v["observed_at_ms"].as_f64().map(|ms| ms / 1000.0);
+                let credits = *credits.get_or_insert_with(|| self.credits(c).ok().flatten());
+                if let (Some((true, seen)), Some(at)) = (credits, at) {
+                    if seen > at {
+                        return false;
+                    }
+                }
             }
             // A successful native login recheck records an observed timestamp on
             // the exact connection. It clears only an older auth hold, never a
@@ -858,10 +936,10 @@ impl RouteResolver {
             let p = self.policy(c);
             let placed = self.placed(c);
             let reason = self.automatic(c);
-            let usage = self.usage(c)?;
+            let (usage, exhausted) = self.usage_state(c)?;
+            let blocked = self.blocked(c, evidence);
             for tier in &placed {
-                let state = self
-                    .blocked(c, evidence)
+                let state = blocked
                     .map(|v| {
                         format!(
                             "unavailable_until:{}",
@@ -869,7 +947,7 @@ impl RouteResolver {
                         )
                     })
                     .unwrap_or_else(|| {
-                        if usage.is_some_and(|v| v >= 100.0) {
+                        if exhausted {
                             "exhausted".into()
                         } else {
                             "available".into()
@@ -1083,8 +1161,8 @@ impl RouteResolver {
                 .collect();
             let mut matches = Vec::new();
             for c in candidates {
-                let u = self.usage(c)?;
-                if u.is_none_or(|v| v < 100.0) {
+                let (u, exhausted) = self.usage_state(c)?;
+                if !exhausted {
                     matches.push((c, u));
                 }
             }
@@ -1166,8 +1244,8 @@ impl RouteResolver {
                     && self.blocked(c, evidence).is_none()
                     && (kind != "implementation_frontend_design" || Some(c.engine()) == affinity)
             }) {
-                let usage = self.usage(c)?;
-                if usage.is_none_or(|v| v < 100.0) {
+                let (usage, exhausted) = self.usage_state(c)?;
+                if !exhausted {
                     candidates.push((c, usage));
                 }
             }
@@ -1281,17 +1359,16 @@ impl RouteResolver {
                 non_availability_block = true;
                 continue;
             }
+            // The same hold decision as the route menu: a quota event superseded by
+            // newer available credits is skipped, every other hold still blocks.
             let blocked = self.blocked(c, evidence);
             let (usage, availability) = if let Some(event) = blocked {
                 (None, provider_unavailability(event))
             } else if strict && held(c) {
                 (None, Some("provider_hold"))
             } else {
-                let usage = self.usage(c)?;
-                (
-                    usage,
-                    usage.filter(|u| *u >= 100.0).map(|_| "quota_exhausted"),
-                )
+                let (usage, exhausted) = self.usage_state(c)?;
+                (usage, exhausted.then_some("quota_exhausted"))
             };
             if let Some(reason) = availability {
                 unavailable.push(
@@ -1343,8 +1420,8 @@ impl RouteResolver {
                         && self.blocked(c, evidence).is_none()
                         && !held(c)
                 }) {
-                    let usage = self.usage(c)?;
-                    if usage.is_none_or(|u| u < 100.0) {
+                    let (usage, exhausted) = self.usage_state(c)?;
+                    if !exhausted {
                         alternatives.push((tier, c, usage));
                     }
                 }

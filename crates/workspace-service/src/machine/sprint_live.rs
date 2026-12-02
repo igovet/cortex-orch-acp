@@ -102,12 +102,14 @@ pub(crate) struct Snapshot {
     /// Revisions proposed by this sprint's tasks (`sprint_impact`), oldest first.
     pub(super) revisions: Vec<Value>,
     pub queue_revision: String,
+    isolated_checkouts: HashSet<String>,
 }
 
 #[derive(Clone)]
 pub(crate) struct Expectation {
     pub sprint_id: String,
     pub revision: String,
+    pub isolated_worktrees: bool,
 }
 
 impl Snapshot {
@@ -115,7 +117,18 @@ impl Snapshot {
         Expectation {
             sprint_id: self.sprint["id"].as_str().unwrap().to_owned(),
             revision: self.queue_revision.clone(),
+            isolated_worktrees: self.isolated_worktree_sprint(),
         }
+    }
+
+    pub(crate) fn isolated_worktree_sprint(&self) -> bool {
+        self.sprint["runMode"] == "automatic"
+            && self.sprint["checkout"]["kind"] == "worktree"
+            && self.sprint["checkout"]["shared"] == false
+    }
+
+    pub(crate) fn isolated_checkout(&self, id: &str) -> bool {
+        self.isolated_checkouts.contains(id)
     }
 }
 
@@ -192,6 +205,7 @@ pub(super) fn load(
     let mut tasks = HashMap::new();
     let mut graph_facts = Vec::new();
     let mut queue_facts = Vec::new();
+    let mut isolated_checkouts = HashSet::new();
     let mut revisions = store.read(|db| {
         let authorized: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM workspace_projects
@@ -207,11 +221,14 @@ pub(super) fn load(
         )?;
         let mut binding = db.prepare(
             "SELECT w.execution_id, e.runtime_task_id, json_extract(o.options_json,'$.checkout.kind'),
-             json_extract(o.options_json,'$.deletingSprint'),
+             json_extract(o.options_json,'$.deletingSprint'), json_type(o.options_json,'$.sprintWorktree'),
              EXISTS(SELECT 1 FROM workspace_starts s WHERE s.task_id=w.task_id),
              (SELECT min(ev.id) FROM runtime_events ev WHERE ev.task_id=e.runtime_task_id
-              AND ev.type='NATIVE_START_ADMITTED' AND json_extract(ev.payload_json,'$.draft')=w.task_id)
+              AND ev.type='NATIVE_START_ADMITTED' AND json_extract(ev.payload_json,'$.draft')=w.task_id),
+             EXISTS(SELECT 1 FROM task_workspaces tw WHERE tw.task_id=e.runtime_task_id
+              AND tw.workspace_root<>wpr.project_root)
              FROM workspace_tasks w
+             JOIN workspace_projects wpr ON wpr.project_id=w.project_id
              LEFT JOIN workspace_executions e ON e.execution_id=w.execution_id AND e.task_id=w.task_id
              LEFT JOIN workspace_task_options o ON o.task_id=w.task_id
              WHERE w.project_id=? AND w.task_id=?",
@@ -220,6 +237,7 @@ pub(super) fn load(
             let record = &product["tasks"][task];
             let mut status = "confirmed";
             let mut checkout = None;
+            let mut isolated_checkout = false;
             let mut draft = false;
             let mut claim_order = None;
             let mut fact = None;
@@ -231,16 +249,19 @@ pub(super) fn load(
                 status = if record.is_null() && !foreign.contains(task.as_str()) { "missing" } else { "unreadable" };
             } else if record["purged"] == true {
                 status = "purged";
-            } else if let Some((execution, runtime, kind, deleting, start_exists, order)) = binding
+            } else if let Some((execution, runtime, kind, deleting, shared, start_exists, order, bound_worktree)) = binding
                 .query_row((project, task), |r| Ok((
                     r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?,
                     r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?,
-                    r.get::<_, bool>(4)?, r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, Option<String>>(4)?, r.get::<_, bool>(5)?, r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, bool>(7)?,
                 ))).optional()?
             {
                 if let Some(runtime) = &runtime {
                     task_rework::normalize_on(db, project, &mut projected, task, runtime)?;
                 }
+                isolated_checkout = kind.as_deref() == Some("worktree") && shared.is_none()
+                    && (execution.is_none() || bound_worktree);
                 checkout = kind;
                 if let Some(projection) = cortex_core::projections::task_records(db, project, &root, task)? {
                     let projected_fact = serde_json::to_value(projection)?;
@@ -292,12 +313,15 @@ pub(super) fn load(
                     let exit: Vec<_> = value["warnings"].as_array().into_iter().flatten()
                         .filter(|w| matches!(w.as_str(), Some("process_exit_pending" | "process_exit_unconfirmed")))
                         .collect();
-                    queue_facts.push(json!([task, &checkout, &value["phase"], &value["waitReason"],
+                    queue_facts.push(json!([task, &checkout, isolated_checkout, &value["phase"], &value["waitReason"],
                         exit, &value["automaticContinuation"]["pause"]]));
                 }
                 tasks.insert(task.clone(), value);
             } else {
                 graph_facts.push(json!([task, status, &dependencies]));
+            }
+            if status == "confirmed" && isolated_checkout {
+                isolated_checkouts.insert(task.clone());
             }
             members.push(Member {id:task.clone(), status, dependencies, draft, claim_order, checkout});
         }
@@ -377,6 +401,7 @@ pub(super) fn load(
         members,
         graph_revision,
         queue_revision,
+        isolated_checkouts,
         revisions,
     })
 }

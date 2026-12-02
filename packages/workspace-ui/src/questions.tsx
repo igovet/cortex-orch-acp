@@ -1,5 +1,6 @@
 import { createSignal, createUniqueId, onCleanup, Show, untrack, useContext, type Accessor, type JSX } from "solid-js";
 import type { AttachmentInput, CommandReceipt, Decision, WorkspaceCommand } from "@cortex/workspace-domain";
+import { exceedsTextLimit, MAX_TEXT_CHARACTERS, wireAttachments } from "./attachments";
 import { AttachChips, createAttachments, createDictation, MessageComposer } from "./composer";
 import { questionCopy, workspaceCopy } from "./copy";
 import { useWs } from "./ctx";
@@ -18,7 +19,7 @@ export type AskAnswer = { ask: Ask; text: string; optionId: string | null; attac
 
 type Shared = { needs: WorkspaceCommand["type"]; blocked: (ask: Ask) => string | undefined; note: (ask: Ask) => JSX.Element; /** Whose files an answer may tag with `@`. An answer has no `/` commands or skills. */ projectId?: string; draftScope?: readonly (string | null)[] };
 /** What a question's field gives the form: its answer once one is chosen or written, and whether files are still being read. */
-type Field = { answer: () => AskAnswer | null; busy: () => boolean; clearOnConfirm: () => () => void };
+type Field = { answer: (prepare?: boolean) => AskAnswer | null; busy: () => boolean; clearOnConfirm: () => () => void };
 
 const keyOf = (o: Ask["options"][number]) => o.optionId ?? o.label;
 const answerKey = (ask: Ask) => JSON.stringify([ask.id, ask.draftBinding?.executionId, ask.draftBinding?.ownerEpoch,
@@ -52,10 +53,15 @@ function Question(props: Shared & { ask: Accessor<Ask>; n: number; of: number; h
   const option = () => ask().options.find(o => keyOf(o) === chosen()) ?? null;
   const write = (value: string) => { setText(value); if (value.trim() && ask().optionsOnly) setChosen(null); };
   const choose = (key: string | null) => { setChosen(key); if (key !== null && ask().optionsOnly) setText(""); };
-  const answer = (): AskAnswer | null => {
-    const o = option(), words = text().trim();
-    if (o) return { ask: ask(), text: words ? `${o.label}\n\n${words}` : o.label, optionId: o.optionId ?? null, attachments: files.files() };
-    return words ? { ask: ask(), text: text(), optionId: null, attachments: files.files() } : null;
+  const answer = (prepare = false): AskAnswer | null => {
+    const o = option(), raw = text(), words = raw.trim();
+    if (!o && !words) return null;
+    const prefix = o && words ? `${o.label}\n\n` : "";
+    const inline = o ? words || o.label : raw;
+    const content = prepare
+      ? files.prepare(exceedsTextLimit(prefix + inline, MAX_TEXT_CHARACTERS) && words ? raw : inline, true, prefix)
+      : { text: prefix + inline, attachments: files.files() };
+    return content ? { ask: ask(), ...content, optionId: o?.optionId ?? null } : null;
   };
   const id = answerKey(untrack(ask));
   props.register(id, { answer, busy: files.busy, clearOnConfirm: () => {
@@ -147,7 +153,11 @@ export function QuestionForm(props: Shared & { asks: Ask[]; waiting: (ask: Ask) 
   };
   const send = () => {
     if (why() || ws.gate(props.needs)) return;
-    const list = answers() as AskAnswer[];
+    const prepared = open().map(a => fields()[answerKey(a)]?.answer(true) ?? null);
+    if (prepared.some(a => a === null)) return;
+    const list = prepared as AskAnswer[];
+    try { wireAttachments(list.flatMap(a => a.attachments ?? [])); }
+    catch (e) { setFailure(e instanceof Error ? e.message : copy().failure); return; }
     const confirmations = list.map(a => fields()[answerKey(a.ask)]?.clearOnConfirm());
     const work = props.onSend(list);
     if (!work) return;

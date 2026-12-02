@@ -4,7 +4,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { inputChunks, type TerminalPage, type TerminalPort } from "./terminal-client";
 import { useWs } from "./ctx";
-import { ScreenActive } from "./freshness";
+import { createTabRetention, ScreenActive } from "./freshness";
 import { I } from "./kit";
 import { Toolbar } from "./layout";
 import { queuedTerminalCommand, takeTerminalCommand } from "./terminal-command";
@@ -16,6 +16,8 @@ export function LiveTerminal(props: { projectId: string; repository: string; por
   let host!: HTMLDivElement, term: Xterm | undefined, fit: FitAddon | undefined;
   let alive = true, timer: ReturnType<typeof setTimeout>, session: string | undefined, cursor = 0;
   let sending = false, pending: string[] = [], pendingBytes = 0, opening = false, resizing = false;
+  // Keep the terminal instance and its scrollback, even while the panel is hidden.
+  createTabRetention(() => term !== undefined || opening);
   let epoch = 0, failed = false, wantedSize: { cols: number; rows: number } | undefined;
   const [status, setStatus] = createSignal("Not connected");
   const [error, setError] = createSignal("");
@@ -97,6 +99,20 @@ export function LiveTerminal(props: { projectId: string; repository: string; por
       if (!term) {
         term = new Xterm({ scrollback: 1000, fontSize: 12.5, convertEol: false, allowProposedApi: false, windowOptions: {} });
         fit = new FitAddon(); term.loadAddon(fit); term.open(host); style();
+        // xterm matches Ctrl+A–Z by legacy keyCode. WebKit can report 0 when
+        // there is no Latin layout. Restore the same PTY input inside xterm;
+        // the focused-field editing path never handles this event.
+        term.attachCustomKeyEventHandler(event => {
+          if (event.type !== "keydown" || !event.isTrusted || event.defaultPrevented ||
+              event.isComposing || event.keyCode === 229 || !event.ctrlKey ||
+              event.shiftKey || event.altKey || event.metaKey || event.getModifierState("AltGraph") ||
+              (event.keyCode >= 65 && event.keyCode <= 90) ||
+              !/^[^\x00-\x7f]$/u.test(event.key) || !/^Key[A-Z]$/.test(event.code)) return true;
+          event.preventDefault();
+          event.stopPropagation();
+          term?.input(String.fromCharCode(event.code.charCodeAt(3) - 64), true);
+          return false;
+        });
         term.onData(data => {
           if (!running() || failed || !session) return;
           const bytes = new TextEncoder().encode(data).length;

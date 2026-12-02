@@ -714,6 +714,8 @@ pub async fn read(root: &Path, state: &Path, project: &str, git: &mut Git) -> Re
             }
             record["reviewActions"] = actions;
         }
+        crate::native_owner_controls::project_board_owner_fields(&store, project, &mut product)
+            .map_err(context::core)?;
     }
     integration_facts(root, &mut product, git).await?;
     if serde_json::to_vec(&product)

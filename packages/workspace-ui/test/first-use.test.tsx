@@ -278,9 +278,12 @@ it("keeps Git empty-message refusal and explains disabled Pull for a remote with
   history.replaceState(null,"",`/m/local/p/${m.id}/git`);
   const root=document.createElement("div");document.body.append(root);
   dispose=render(()=><Workspace port={m.p}/>,root); await settle();
-  const pull=document.querySelector('[aria-label="Pull"]')!;
-  expect(pull.getAttribute("aria-disabled")).toBe("true");
-  expect(pull.getAttribute("data-why")).toMatch(/upstream|tracking/i);
+  document.querySelector<HTMLButtonElement>('button[aria-label="Git actions"]')!.click();
+  const unavailable=all('#m-git [role="menuitem"]').find(item => item.textContent?.trim().startsWith("Pull"))!;
+  expect(unavailable.getAttribute("aria-disabled")).toBe("true");
+  expect(unavailable.textContent).toMatch(/upstream|tracking/i);
+  unavailable.click(); await settle();
+  expect(m.s.calls.filter(c=>c.operation==="machine.call" && (c.message as {op:string}).op==="git" && (c.message as {params?: {action?:string}}).params?.action==="pull")).toHaveLength(0);
 });
 
 it("uses the service's channel-safe worktree default for reset, tooltip and example",async()=>{

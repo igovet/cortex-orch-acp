@@ -1,6 +1,6 @@
 # Sourced by local build launchers before starting Cargo or copying sources.
 # A local Git setting is shared by the linked worktrees of this repository.
-build_storage_mount=${CORTEX_BUILD_MOUNT:-$(git -C "$root" config --local --get cortex.buildMount 2>/dev/null || :)}
+build_storage_mount=${CORTEX_BUILD_MOUNT-$(git -C "$root" config --local --get cortex.buildMount 2>/dev/null || :)}
 build_output="$root/.workspace-build"
 if [ -n "$build_storage_mount" ]; then
     if ! mountpoint -q -- "$build_storage_mount" ||

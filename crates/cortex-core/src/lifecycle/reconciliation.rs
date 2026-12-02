@@ -1205,6 +1205,7 @@ pub fn compose_runtime_synthesis_tx(
     if existing.is_some()
         || blocked
         || review_cycle != 1
+        || !super::steering::undelivered(db, task)?.is_empty()
         || !gaps(db, task)?.is_empty()
         || investigation_only(db, task)?
     {

@@ -321,12 +321,11 @@ pub(super) fn mismatch_field(language: &str, name: &str, args: &Value) -> Option
         .find(|field| mismatches(language, &args[**field]))
         .map(|field| (*field).to_owned())
         .or_else(|| match name {
-            "synthesis_submit" | "answer_submit" => item_field(
-                language,
-                args,
-                "not_verified",
-                &["item", "description", "blocker"],
-            ),
+            // The core matches item against a retained check name. It is quoted evidence,
+            // including for older callers without a translated display label.
+            "synthesis_submit" | "answer_submit" => {
+                item_field(language, args, "not_verified", &["description", "blocker"])
+            }
             "result_submit" => mismatches(language, &args["blocker"]["detail"])
                 .then(|| "blocker.detail".to_owned())
                 .or_else(|| item_field(language, args, "remaining", &[]))
@@ -551,6 +550,15 @@ mod tests {
         for name in ["synthesis_submit", "answer_submit"] {
             assert_eq!(mismatch(name, &json!({"text":"The result is ready."})), Some(("ru", "text".into())));
             assert_eq!(mismatch(name, &json!({"text":"Проверка завершена."})), None);
+            let mut answer = json!({"text":"Проверка завершена.", "not_verified":[{
+                "item":"The release was tested on the production server.",
+                "description":"Проверка выпуска на сервере", "blocker":"Доступ отсутствует."
+            }]});
+            assert_eq!(mismatch(name, &answer), None);
+            answer["not_verified"][0].as_object_mut().unwrap().remove("description");
+            assert_eq!(mismatch(name, &answer), None);
+            answer["not_verified"][0]["blocker"] = json!("The deployment is unavailable.");
+            assert_eq!(mismatch(name, &answer), Some(("ru", "not_verified[0].blocker".into())));
         }
         for (tool, field) in [
             ("escalation_request", "question"),

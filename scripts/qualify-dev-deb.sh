@@ -297,7 +297,7 @@ run_bundled_gate() {
         die 'Exact archive bundled-engine gate failed.'
 }
 
-# Only package-engines publishes this receipt, after the foreground gate exits 0.
+# Only package-engines or ordinary smoke publishes this receipt, after the foreground gate exits 0.
 # Include the private evidence identity so drive cannot substitute another run.
 bundled_receipt() {
     local digest
@@ -534,8 +534,19 @@ fi
 } >"$evidence/host-facts.txt" 2>&1
 if [[ $marketplace == yes ]]; then
     verify_bundled_evidence
+elif [[ $mode == drive && -f $smoke_evidence/bundled-passed ]]; then
+    # Reuse only the gate from the exact complete smoke and exact archive. Older
+    # smoke evidence without a binding still runs the gate rather than guessing.
+    bundled_evidence=$smoke_evidence
+    verify_bundled_evidence
 else
     run_bundled_gate
+    if [[ $mode == smoke ]]; then
+        [[ -s $evidence/bundled.out ]] || die 'Empty bundled-engine gate output.'
+        bundled_receipt "$evidence" >"$evidence/.bundled-passed.tmp"
+        mv -T -- "$evidence/.bundled-passed.tmp" "$evidence/bundled-passed"
+        cp -- "$evidence/bundled-passed" "$evidence/bundled-binding"
+    fi
 fi
 # Machine configuration must be outside every project. A mounted build disk
 # can itself be a registered project. Keep the archive there and choose an

@@ -5,7 +5,7 @@
 //!
 //! [`sync`] is idempotent and derived only from durable state. It publishes the
 //! initial edition when a task has none, and a new edition whenever the
-//! task's (plan revision, state, review cycle, open questions) differs from the
+//! task's (plan revision, live amendments, state, review cycle, open questions) differs from the
 //! newest edition's. A crash between a state transition and its edition is
 //! repaired by the next call, which publishes the edition that is missing; a
 //! crash inside publication is reconciled by the publication journal, and the
@@ -38,6 +38,7 @@ struct Facts {
     state: String,
     revision: i64,
     review_cycle: i64,
+    amendments: i64,
     goal: String,
     synthesis: Option<String>,
     blocker: Option<String>,
@@ -99,12 +100,21 @@ fn facts(store: &Store, task: &str) -> CoreResult<Facts> {
         };
         let verification = event("'VERIFICATION_PASSED','VERIFICATION_FAILED'")?;
         let review_waiver = event("'REVIEW_NOT_REQUIRED'")?.map(|v| v.1);
+        let amendments = db.query_row(
+            "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='PLAN_AMENDED'
+             AND json_extract(payload_json,'$.revision')=?",
+            (task, revision),
+            |r| r.get(0),
+        )?;
         let ru = crate::lifecycle::domain::task_language_tx(db, task)? == "ru";
-        Ok(Facts { ru, state, revision, review_cycle, goal, synthesis, blocker, open_questions, nodes, verification, review_waiver })
+        Ok(Facts { ru, state, revision, review_cycle, amendments, goal, synthesis, blocker, open_questions, nodes, verification, review_waiver })
     })
 }
 fn summary(f: &Facts) -> String {
     let mut s = format!("Plan revision {}; stage {}.", f.revision, f.state);
+    if f.amendments > 0 {
+        s.push_str(&format!(" Amendments: {}.", f.amendments));
+    }
     if f.review_cycle > 0 {
         s.push_str(&format!(" Review cycle {}.", f.review_cycle));
     }

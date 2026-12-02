@@ -758,6 +758,7 @@ export function Conversation(props: {
   // Only use the task-only helpers while the linked model is present.
   const m = () => props.model()!;
   const planning = usePlanningSprint();
+  const visibleScreen = useContext(ScreenActive);
   const opened = createOpenState();
   let scroller: HTMLDivElement | undefined;
   // The team is not a feed entry: it stands pinned above the composer (TeamBar), so the feed never ends in a workers block.
@@ -794,7 +795,7 @@ export function Conversation(props: {
     queueMicrotask(() => {
       pendingCheck = false;
       // Rows already read are drawn before more are read.
-      if (disposed || props.hidden || !scroller?.clientHeight || hidden() > 0 || props.model()?.session.historyEarlier?.state !== "available") return;
+      if (disposed || !visibleScreen() || props.hidden || !scroller?.clientHeight || hidden() > 0 || props.model()?.session.historyEarlier?.state !== "available") return;
       // The brief can be tall: measure the boundary (and the reserve above it), not the distance from scrollTop to zero.
       if (!approach.decide(nearEdge(scroller, scroller.querySelector(".ws-earlier"), reserve))) return;
       const asked = `${historyKey()}|${props.model()?.session.historyEarlier?.since}|${ids().length}`;
@@ -827,12 +828,12 @@ export function Conversation(props: {
   const draw = createRevealer({ hidden, room: follow.room, reveal: count => {
     const all = allIds(), at = hidden();
     // The effect on `ids` above holds the reading anchor as soon as the step is in the DOM.
-    if (at > 0 && !props.hidden) setFrom(all[Math.max(0, at - count)]);
+    if (at > 0 && visibleScreen() && !props.hidden) setFrom(all[Math.max(0, at - count)]);
   } });
   // Show earlier (or Retry) pressed: the page it reads is drawn at once when it arrives, as the owner asked for it.
   let showPressed = false;
   createEffect(() => {
-    if (hidden() <= 0 || props.hidden) return;
+    if (hidden() <= 0 || !visibleScreen() || props.hidden) return;
     if (!showPressed) { draw(); return; }
     showPressed = false;
     queueMicrotask(() => { if (!disposed) setFrom(allIds()[0] ?? null); });
@@ -840,7 +841,7 @@ export function Conversation(props: {
   // ResizeObserver covers geometry changes. Also recheck after a history publish or reveal when the size stayed the same.
   const available = createMemo(() => props.model()?.session.historyEarlier?.state === "available" ? historyKey() : undefined);
   createEffect(() => {
-    if (props.hidden || available() === undefined) return;
+    if (!visibleScreen() || props.hidden || available() === undefined) return;
     // Let keyed rows settle, then pin the end or restore the held row before measuring the boundary.
     queueMicrotask(() => { if (!disposed && !props.hidden) follow.sync(); });
   });
@@ -920,7 +921,6 @@ export function Conversation(props: {
       if (row.kind === "cortex") return row.id;
     }
   });
-  const visibleScreen = useContext(ScreenActive);
   let changeDraft: (() => void) | undefined;
   const discussion = createResultQuestions(ws.store.resultQa, () => {
     if (!ws.can(FEATURES.resultQa) || !props.model() || !currentResult()) return null;
@@ -1307,17 +1307,7 @@ export function TaskPage(props: { id: string }) {
     get text() { return <Show when={m().view.filesWait?.link} fallback={m().view.filesWait?.text}>{link => <>
       {link().before}<A class="lnk" to={{ name: "task", machine: m().view.machine.id, task: link().taskId }}>{link().title}</A>{link().after}
     </>}</Show>; } };
-  const orchestrationWaits: StripItem = { id: "orchestration-waits", tone: "warn", readable: true, icon: <I n="hourglass" s={14} class="st-warn" />, get text() {
-    const waits = m().view.task.orchestrationWaits ?? [];
-    return <div><strong>Waiting branches</strong><ul class="ws-wait-list">{waits.map(wait => <li>
-      <span>{wait.node ?? "Current step"}</span>{": "}{resourceWaitLabel(wait.reason) ?? wait.reason.replace(/_/g, " ")}{" · Next: "}{wait.nextActor === "owner" ? "you" : wait.nextActor === "task" ? "holding task" : "system"}{" · "}
-      {wait.resumeWhen === "memory_recovers" ? "Resumes when memory pressure eases"
-        : wait.resumeWhen === "resource_slot_released" ? "Resumes when a slot opens"
-        : `resumes when ${wait.resumeWhen.replace(/_/g, " ")}`}{wait.recheckAt && <>{" · Recheck "}<time datetime={wait.recheckAt}>{new Date(wait.recheckAt).toLocaleString()}</time></>}
-    </li>)}</ul></div>;
-  } };
   const status = createMemo<StripItem[]>(() => [
-    ...(m().view.task.orchestrationWaits?.length ? [orchestrationWaits] : []),
     ...(m().view.filesWait ? [filesWait] : []),
     ...(m().mode === "stopping" ? [stoppingItem] : []),
     ...(m().mode === "archived" ? [archived] : []),
@@ -1372,12 +1362,24 @@ export function TaskWorkers(props: { model: Accessor<SessionModel>; now: number;
   const waitsForWorker = () => first.loading() && props.pick !== CORTEX && props.pick !== VERIFICATION;
   return <div class="task-body live">
     <section class="task-panel" aria-label="Workers" aria-busy={first.loading() ? "true" : undefined}>
-      <Show when={!first.loading()} fallback={<Skeleton kind="list" label="Loading the workers…" class="ws-skel-pane" />}><WorkersList m={m()} now={props.now} pick={props.pick} /></Show>
+      <Show when={!first.loading()} fallback={<Skeleton kind="list" label="Loading the workers…" class="ws-skel-pane" />}><WorkersList m={m()} now={props.now} pick={props.pick} /><WaitingBranches m={m()} /></Show>
       <FirstViewNotice view={first} class="ws-skel-pane" />
     </section>
     <section class="livepane" aria-label={`${props.pick === CORTEX ? "Coordinator" : props.pick === VERIFICATION ? "Runtime verification" : pickedWorkerLabel()} activity`} aria-busy={waitsForWorker() ? "true" : undefined}><WorkerPicker m={m()} now={props.now} pick={props.pick} onPick={props.onPick} />
       <Show when={!waitsForWorker()} fallback={<Skeleton kind="activity" label="Loading activity…" />}><WorkerPane model={props.model} pick={props.pick} now={props.now} /></Show></section>
   </div>;
+}
+/** Runtime wait facts belong with the task's work, not the conversation's action notices. */
+function WaitingBranches(props: { m: SessionModel }) {
+  const waits = () => props.m.view.task.orchestrationWaits ?? [];
+  return <Show when={waits().length > 0}><section class="note-panel" aria-label="Waiting branches">
+    <strong>Waiting branches</strong><ul class="ws-wait-list"><For each={waits()}>{wait => <li>
+      <span>{wait.node ?? "Current step"}</span>{": "}{resourceWaitLabel(wait.reason) ?? wait.reason.replace(/_/g, " ")}{" · Next: "}{wait.nextActor === "owner" ? "you" : wait.nextActor === "task" ? "holding task" : "system"}{" · "}
+      {wait.resumeWhen === "memory_recovers" ? "Resumes when memory pressure eases"
+        : wait.resumeWhen === "resource_slot_released" ? "Resumes when a slot opens"
+        : `resumes when ${wait.resumeWhen.replace(/_/g, " ")}`}{wait.recheckAt && <>{" · Recheck "}<time datetime={wait.recheckAt}>{new Date(wait.recheckAt).toLocaleString()}</time></>}{" · Plan revision "}{wait.revision}{wait.assignmentRef && <>{" · Assignment "}{wait.assignmentRef}</>}
+    </li>}</For></ul>
+  </section></Show>;
 }
 /** The worker a Work details view opens on when none is named. */
 export const firstWorker = (m: SessionModel) => firstPick(m);

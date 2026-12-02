@@ -85,14 +85,19 @@ bounded by construction and never stops a task for size:
 - A retained message or constraint text over 1,500 characters is carried as a
   preview with `size_chars` and `sha256`; text equal to the goal becomes
   `{"same_as":"original_goal"}` and a later repeat of a long text a sha256 reference,
-  so the goal is carried once. Section budgets are strict (a row never exceeds
+  so the goal is carried once. The original goal is exact up to 32,000 characters; a
+  longer one (a task may be as long as the 500,000-character wire cap) is a preview with
+  `size_chars`, `sha256` and `how_to_read` (`list_sources`, then `read_source`). Section budgets are strict (a row never exceeds
   its section). Older constraints omitted from the capsule are never unreadable: the
   `constraints` clipping notice lists their ids (`omitted_event_ids`, bounded, with
-  `index_complete`) and `read_source` with `<event_id>:constraint` returns the
-  full text.
+  `index_complete`). To page the full text, append `:constraint` to the exact
+  ID and use `read_source` on this task's channel. Use the complete
+  `steering:<n>:constraint` ref for an owner steering row. Bare numeric IDs
+  name only eligible task events; refs from another task are refused.
 - The only refusal left (`coordinator_recovery_context_limit`) is for a capsule
   that still exceeds the 120,000-character ceiling, which ordinary tasks cannot
-  reach (messages are limited to 32,000 characters).
+  reach: a message may be as long as the 500,000-character wire cap, but a long text is
+  carried as a bounded preview with its size and digest.
 
 This page documents the recovery capsule
 and the `read_capsule` MCP tool. A capsule is a **derived, rebuildable view**

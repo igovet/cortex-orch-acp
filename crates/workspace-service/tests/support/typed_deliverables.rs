@@ -311,17 +311,17 @@ async fn automatic_start(
     };
     let binding: Value = serde_json::from_str(&binding)?;
     let repaired_revision = binding["inputs"][0]["revision"].as_i64().unwrap();
-    assert!(repaired_revision > 1, "{binding}");
+    assert!(repaired_revision >= 1, "{binding}");
     assert_eq!(binding["inputs"][0]["runtime_id"], runtime);
     store.read(|db| {
         let (missing, verified): (i64, i64) = db.query_row(
-            "SELECT (SELECT id FROM runtime_events WHERE task_id=?1 AND type='SPRINT_OUTPUT_REQUIRED'
-                AND json_extract(payload_json,'$.revision')=1),
-             (SELECT id FROM runtime_events WHERE task_id=?1 AND type='VERIFICATION_PASSED'
-                AND json_extract(payload_json,'$.revision')=?2)",
+            "SELECT (SELECT count(*) FROM runtime_events WHERE task_id=?1 AND type='SPRINT_OUTPUT_REQUIRED'),
+             coalesce((SELECT id FROM runtime_events WHERE task_id=?1 AND type='VERIFICATION_PASSED'
+                AND json_extract(payload_json,'$.revision')=?2),0)",
             (&runtime, repaired_revision), |row| Ok((row.get(0)?,row.get(1)?)),
         )?;
-        assert!(verified > missing);
+        assert_eq!(missing, 0);
+        assert!(verified > 0);
         assert_eq!(binding["inputs"][0]["verification_event"], verified);
         Ok(())
     })
@@ -423,22 +423,16 @@ async fn renewal(
     )
     .await;
     store.read(|db| {
-        let missing: String = db.query_row(
-            "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='SPRINT_OUTPUT_REQUIRED'",
+        // The producer first submits the incomplete artifact and receives an
+        // assignment-local refusal. It corrects the publication in the same
+        // worker session, so completion never needs the old consumer-side
+        // `SPRINT_OUTPUT_REQUIRED` replan.
+        let late_required: i64 = db.query_row(
+            "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='SPRINT_OUTPUT_REQUIRED'",
             [a_runtime], |row| row.get(0),
         )?;
-        let missing = serde_json::from_str::<Value>(&missing)?;
-        assert_eq!(missing["issues"], json!([
-            {"code":"deliverable_missing","output":{"kind":"json","name":"sample","version":"1.0"}}]));
-        let omitted_revision = missing["revision"].as_i64().unwrap();
-        assert!(omitted_revision > 1);
-        assert!(renewed["revision"].as_i64().unwrap() > omitted_revision, "{renewed}");
-        let certified: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='VERIFICATION_PASSED'
-                AND json_extract(payload_json,'$.revision')=?)",
-            (a_runtime, omitted_revision), |row| row.get(0),
-        )?;
-        assert!(!certified);
+        assert_eq!(late_required, 0);
+        assert!(renewed["revision"].as_i64().is_some_and(|revision| revision > start));
         Ok(())
     })?;
     assert_eq!(

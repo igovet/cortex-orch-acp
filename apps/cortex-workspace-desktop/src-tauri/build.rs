@@ -9,6 +9,7 @@ fn main() {
             "workspace_notify",
             "workspace_open_result_target",
             "workspace_close",
+            "workspace_edit_key",
         ]),
     ))
     .expect("desktop configuration invalid");

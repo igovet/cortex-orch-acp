@@ -544,6 +544,7 @@ pub(super) async fn execute(
     operation: String,
     checkout: Option<Value>,
     work_set: Option<Vec<String>>,
+    permit: crate::native_resources::Permit,
 ) -> CoreResult<Value> {
     let launch = crate::native_change_set::Launch::default();
     let status_file = format!("{id}.status");
@@ -832,6 +833,7 @@ pub(super) async fn execute(
         reference.clone(),
         crate::native_owner_controls::RunningCommand {
             task: i.task.clone(),
+            channel: c.channel_id.clone(),
             cancel,
             done: finished,
         },
@@ -843,6 +845,8 @@ pub(super) async fn execute(
     let diagnostic_key = args["request_key"].as_str().unwrap().to_owned();
     let suggest_wait = args["allow_wait"] == true;
     let monitor = tokio::spawn(async move {
+        // A running receipt can return before the payload settles.
+        let _permit = permit;
         let mut authority_pipe = authority_pipe;
         let mut phase = "process_observation";
         let mut last_confirmed = std::time::Instant::now() - AUTHORITY_POLL;
@@ -1104,6 +1108,7 @@ pub(super) async fn recover(runtime: &crate::native_runtime::Runtime) -> CoreRes
             reference.clone(),
             crate::native_owner_controls::RunningCommand {
                 task: task.clone(),
+                channel: actor.clone(),
                 cancel,
                 done: finished,
             },
@@ -1127,7 +1132,12 @@ pub(super) async fn recover(runtime: &crate::native_runtime::Runtime) -> CoreRes
                             let state:String=s.read(|db|Ok(db.query_row("SELECT state FROM runtime_tasks WHERE task_id=?",[&t],|r|r.get(0))?))?;
                             let policy_changed=s.read(|db|Ok(access::current(db,&t)?!=handle["mode"].as_str().unwrap_or("")
                                 || json!(native_commands::denials(db,&t)?)!=handle["denied"]))?;
-                            if stop_requested || policy_changed || matches!(state.as_str(),"PAUSED"|"CANCELLED"|"FAILED"|"COMPLETED") {
+                            let coordinator_stopped: bool = s.read(|db| Ok(db.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='WORKER_STOPPED_BY_COORDINATOR'
+                                 AND json_extract(payload_json,'$.worker_channel')=?)", (&t, &a), |r| r.get(0),
+                            )?))?;
+                            if stop_requested || coordinator_stopped || policy_changed
+                                || matches!(state.as_str(),"PAUSED"|"CANCELLED"|"FAILED"|"COMPLETED") {
                                 stop(&dir,&handle)?;
                             }
                             Ok(None)

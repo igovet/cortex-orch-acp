@@ -784,17 +784,14 @@ fn apply(
         }
         if let Some(route) = &route {
             o["settings"] = route.clone();
-        } else if let Some(a) = routes(complexity).filter(|r| {
-            r["routeId"].as_str().is_some_and(|m| !m.is_empty()) && r["effort"].as_str().is_some_and(|e| !e.is_empty())
-        }) {
-            let mut merged = json!({"mode":"guarded","language":"auto"});
-            for (k, v) in sprint["settings"].as_object().into_iter().flatten() {
-                merged[k] = v.clone();
+        } else {
+            let selected = routes(complexity).filter(|r| {
+                r["routeId"].as_str().is_some_and(|m| !m.is_empty()) && r["effort"].as_str().is_some_and(|e| !e.is_empty())
+            });
+            sprint_materialize::apply_automatic_member_settings(&mut o, &sprint, selected.as_ref());
+            if let Some(selected) = selected {
+                assigned.insert(id.clone(), (selected, complexity));
             }
-            merged["model"] = a["routeId"].clone();
-            merged["effort"] = a["effort"].clone();
-            o["settings"] = merged;
-            assigned.insert(id.clone(), (a, complexity));
         }
         if let Some(original) = corrects {
             let outputs = product["tasks"][*original]["produces"].as_array().cloned().unwrap_or_default();

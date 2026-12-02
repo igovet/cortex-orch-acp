@@ -11,8 +11,8 @@ let dispose: (() => void) | undefined;
 afterEach(() => { dispose?.(); document.body.innerHTML = ""; localStorage.clear(); sessionStorage.clear(); });
 const settle = async () => { for (let i = 0; i < 10; i++) await flush(); };
 const named = (label: string) => document.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
-async function mount(path: string, hasGit = true, worktrees = true) {
-  const p = scriptedPort({ capabilities: { everything: worktrees, operations: worktrees ? [] : ["workspace.create_sprint", "tasks.create"] } });
+async function mount(path: string, hasGit = true, worktrees = true, demo = false) {
+  const p = scriptedPort({ mode: demo ? "demo" : "real", capabilities: { everything: worktrees, operations: worktrees ? [] : ["workspace.create_sprint", "tasks.create"] } });
   history.replaceState(null, "", `/m/${LOCAL_MACHINE_ID}/${path}`);
   const root = document.createElement("div"); document.body.append(root);
   dispose = render(() => <Workspace port={p.port} />, root); await settle();
@@ -29,15 +29,20 @@ const choose = async (kind: "main" | "worktree") => {
 };
 
 it.each(["main", "worktree"] as const)("saves %s for a new sprint using the same composer and checkout controls as a task", async kind => {
-  const { p } = await mount("new?kind=sprint&project=p");
+  const { p } = await mount("new?kind=sprint&project=p", true, true, true);
   expect(document.querySelector('[role="radiogroup"][aria-label="Working folder"] input[type="radio"]:checked')?.closest("label")?.textContent).toContain("Worktree");
   await choose(kind);
+  // Selecting a planning model must not pin the route of created tasks.
+  document.querySelector<HTMLButtonElement>('.c-route [popovertarget="m-model-new"]')!.click(); await settle();
+  const modelChoice = document.querySelector<HTMLButtonElement>("#m-model-new button:not([disabled])")!;
+  expect(modelChoice).toBeTruthy();
+  modelChoice.click(); await settle();
   expect(named("Attach files")).toBeDefined();
   expect(named("Voice input")).toBeDefined();
   const area = document.querySelector<HTMLTextAreaElement>(".mc textarea")!;
   area.value = "Make these two changes"; area.dispatchEvent(new Event("input", { bubbles: true })); await settle();
   named("Start planning").click(); await settle();
-  expect(p.commands.map(c => c.payload)).toContainEqual(expect.objectContaining({ type: "create_sprint", checkout: kind === "main" ? { kind } : { kind, shared: true }, description: "Make these two changes" }));
+  expect(p.commands.map(c => c.payload)).toContainEqual(expect.objectContaining({ type: "create_sprint", taskRoute: "automatic", checkout: kind === "main" ? { kind } : { kind, shared: true }, description: "Make these two changes" }));
   p.receipt(false); await settle();
   expect(area.value).toBe("Make these two changes");
   expect(document.querySelector('[role="radiogroup"][aria-label="Working folder"] input[type="radio"]:checked')?.closest("label")?.textContent).toContain(kind === "main" ? "Project folder" : "Worktree");
@@ -129,23 +134,24 @@ it("disables the worktree choice on a non-Git project even on a supporting servi
   expect(input.closest("label")?.textContent).toContain("needs a Git repository");
 });
 
-it("offers one worktree for the whole sprint by default and per-task worktrees as Manual only", async () => {
+it("offers Automatic with separate task worktrees and reserves Hybrid for the shared sprint branch", async () => {
   const { p } = await mount("new?kind=sprint&project=p");
   const scope = () => [...document.querySelectorAll<HTMLInputElement>('input[name="worktree-scope"]')];
   const mode = (value: string) => [...document.querySelectorAll<HTMLInputElement>('input[name="sprint-run"]')].find(input => input.closest("label")?.querySelector(".t")?.textContent === value)!;
   expect(scope().map(i => i.closest("label")?.querySelector(".t")?.textContent)).toEqual(["One worktree for the whole sprint", "Separate worktree per task"]);
   expect(scope()[0].checked).toBe(true);
-  mode("Hybrid").click(); await settle();
-  expect(mode("Hybrid").checked).toBe(true);
+  mode("Automatic").click(); await settle();
+  expect(mode("Automatic").checked).toBe(true);
   scope()[1].click(); await settle();
-  expect(mode("Manual").checked).toBe(true);
+  expect(mode("Automatic").checked).toBe(true);
   expect(mode("Hybrid").disabled).toBe(true);
-  expect(mode("Automatic").disabled).toBe(true);
-  expect(mode("Hybrid").closest("label")?.getAttribute("data-why")).toMatch(/Manual mode only/);
+  expect(mode("Automatic").disabled).toBe(false);
+  expect(mode("Hybrid").closest("label")?.getAttribute("data-why")).toMatch(/Hybrid/);
+  expect(scope()[1].closest("label")?.textContent).toMatch(/review and merge/i);
   const area = document.querySelector<HTMLTextAreaElement>(".mc textarea")!;
   area.value = "Per task"; area.dispatchEvent(new Event("input", { bubbles: true })); await settle();
   named("Start planning").click(); await settle();
-  expect(p.commands.map(c => c.payload)).toContainEqual(expect.objectContaining({ type: "create_sprint", runMode: "manual", checkout: { kind: "worktree", shared: false } }));
+  expect(p.commands.map(c => c.payload)).toContainEqual(expect.objectContaining({ type: "create_sprint", runMode: "automatic", checkout: { kind: "worktree", shared: false } }));
 });
 
 it("keeps the sprint worktree available with Automatic and Hybrid", async () => {
@@ -180,12 +186,18 @@ it.each(["planning", "summary"] as const)("shows the saved choice on the sprint 
   expect(document.querySelector('[aria-label="Sprint checkout"]')).toBeNull();
 });
 
-it("shows the sprint checkout and limits a per-task worktree sprint to Manual", async () => {
+it("shows the sprint checkout, allows Automatic, and limits a per-task worktree sprint to Manual or Automatic", async () => {
   const { p, world } = await mount("p/p/s/sp/plan");
   const buttons = () => [...document.querySelectorAll<HTMLButtonElement>('[aria-label="Sprint run mode"] button')];
+  const separate = structuredClone(world);
+  separate.sprints[0].runMode = "automatic";
+  separate.sprints[0].queueState = "paused";
+  p.emit(projection("2", separate)); await settle();
   expect(document.querySelector('[aria-label="Sprint checkout"]')?.textContent).toContain("Separate worktree per task");
-  expect(buttons().filter(b => b.getAttribute("aria-disabled") === "true").map(b => b.textContent)).toEqual(["Hybrid", "Automatic"]);
-  const shared = structuredClone(world);
+  expect(buttons().filter(b => b.getAttribute("aria-disabled") === "true").map(b => b.textContent)).toEqual(["Hybrid"]);
+  expect(buttons().find(b => b.textContent === "Automatic")?.getAttribute("aria-disabled")).toBeNull();
+  expect(document.body.textContent).toMatch(/review and merge each branch/i);
+  const shared = structuredClone(separate);
   shared.sprints[0].checkout = { kind: "worktree", shared: true };
   p.emit(projection("3", shared)); await settle();
   expect(document.querySelector('[aria-label="Sprint checkout"]')?.textContent).toContain("One worktree for the whole sprint");

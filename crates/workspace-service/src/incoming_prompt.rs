@@ -362,7 +362,7 @@ fn capture_with_upload(
     if text.trim().is_empty() && !captured.is_empty() {
         text = "Attached resources".into();
     }
-    if text.trim().is_empty() || text.chars().count() > 32_000 {
+    if text.trim().is_empty() || text.chars().count() > workspace_protocol::TEXT_CHARACTERS {
         return Err(invalid("invalid_prompt"));
     }
     Ok((text, Capture { blocks: captured }))

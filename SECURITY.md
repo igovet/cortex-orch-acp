@@ -2,6 +2,8 @@
 
 The bundled editorial self-check is delivered for role prose, side-chat answers and human-facing short texts. It guides prose, not permissions, authorship detection or acceptance; delivery does not guarantee compliance and grants no access or mutation authority.
 
+Moving orchestration wait details to Workspace Work details changes their presentation only. It does not resolve waits, grant access, or alter owner questions and decisions.
+
 Host memory admission delays managed launches; it is not a sandbox, an OS memory limit, or permission to run a command. Queued work still needs its current owner and channel authority. Workspace wait indicators are presentation of recorded state, not permission to access files or bypass a hold.
 
 Decisions carried into worker briefs preserve the existing command and access checks. Verification uses an already permitted checkout target or private scratch for Cargo output.
@@ -18,11 +20,23 @@ Quota ranking reads the connection’s existing usage evidence. Editing quota ma
 
 The Workspace title bar reads the machine name from the connected service’s channel-local state.
 
+For an open registered Git project, the local Workspace can fetch the configured upstream remote in the background. It uses installed Git and the owner's Git credential configuration, with interactive prompts, client hooks and custom transport protocols disabled for that fetch. A repository-specific credential helper requires a manual Fetch. It updates remote-tracking refs, not the checkout, and does not start an engine or push. The paired phone cannot request this operation. A Pull can leave an unresolved merge. A stopped merge alone, and a background fetch, never start an engine; only the owner's confirmed Pull with its conflict-resolution option left on, or the owner's **Resolve conflicts with the configured model** action, authorizes one resolving task bound to that exact merge (see the project Pull handoff below).
+
 Workspace coordinators can look up relevant registered project, sprint, task, and published report IDs without confirmation. Workers can read only the scope linked by exact IDs in owner input; model plans, worker instructions, and reports grant no access. The service resolves IDs in the current owner's private registry for the running channel and reads committed reports without publication recovery or access to drafts, source bodies, logs, or arbitrary paths. These informational reads create no report-input receipt and grant no mutation authority.
 
 A Workspace coordinator or execution worker can propose creating or editing a saved draft, including its attachments, or renaming a kept started task in its current registered project. The service presents the exact target, revision and proposed values in a one-time owner decision, even in Auto mode. Neither a model's assertion of consent nor another permission is accepted. The service rechecks the live attempt, owner epoch, project registration and draft or sprint state before saving. The applied receipt commits with the draft; denial, stale state, restart of an unfinished request and replay never apply it. This grants no Start, lifecycle, file, Git or dependency-edit authority.
 
 A [coordinator worker stop](docs/features/steering-and-questions/index.md#stop-a-worker-to-replan) requires a verified live steering channel, an owner message delivered to it, and an exact running execution attempt of the same task and revision. The runtime controls termination; the model supplies no process identifiers and gains no command or write authority. Unconfirmed shutdown does not release the reservation or accept work.
+
+Shared-file coordination exposes the live reservation and the overlapping file
+to the two relevant assignments on the same checkout, project and owner
+binding. The runtime checks channel authority and applies the ordinary file
+policy before any grant. The signal carries no peer-authored text or tool
+authority.
+Both participants can use an attempt-bound inbox to exchange predefined
+questions and responses about that file. The runtime verifies both channels
+on their respective calls. The exchange carries no arbitrary text, does not
+start a worker and grants no access.
 
 Defect investigation follows the existing scope and permission decisions. Workers can use retained observations to establish a failure when reproducing it would require an unauthorized action.
 
@@ -107,6 +121,8 @@ Workspace acceptance requires a complete source witness and revalidates native r
 
 A proven stale Cargo test artifact can trigger one rebuild of the exact selected target under the existing verifier sandbox. Cortex observes the build and harness, binds the checked source and executable digests, and rechecks owner authority and source before dispatch. The rebuild writes to fresh private scratch and keeps the normal review, verification and receipt requirements.
 
+The opt-in [shared offline verifier](docs/project/shared-verification.md) requires an owner-configured pinned local image and uses only the explicit local Docker socket. It shares in-flight Cargo checks over exact private source snapshots, with offline networking, read-only container root/source, private compilation storage, cleared environment and separate task receipts. Ordinary host commands are ineligible because their ambient inputs cannot be proved identical. Missing identity, cancelled consumers, incomplete output and uncertain container cleanup cannot supply a passing check.
+
 The extracted Workspace Dev `smoke` and `drive` launchers check only the active GitHub CLI account on `github.com`, under a timeout. They retain the exit code, not authentication output. Broader host diagnostics, including other provider, Docker and sudo checks, run only when `probe` is explicitly invoked.
 
 A skipped check in Workspace result facts records its reason in `detail`, including when paid qualification was not requested. The row is not execution evidence and grants no permission to rerun a prohibited command.
@@ -135,6 +151,11 @@ The draft receipt alone does not confirm membership.
 Workspace model catalogues distinguish connection readiness from policy permission:
 engine/model denials make routes unselectable for new work. Displayed unknown
 usage is Unavailable, not zero; it grants no quota or execution authority.
+Automatic sprint members retain the sprint's access mode when their category
+has no usable model and they start on the default coordinator.
+Concurrent Automatic sprint starts require separate task worktrees and the
+same durable dependency and start checks as sequential admission. Integrating
+their results into the target branch requires the owner's confirmation.
 
 Engine limits refresh in the background with two subprocess reads that start no
 model turn and cost nothing: Claude Code's local `/usage`
@@ -709,6 +730,7 @@ is confirmed only for the exact handoff's normal turn end and a committed
 nonblank owner transcript row. An unresolved, source-bound amendment refusal
 keeps that input pending for the normal boundary, not the refused action. The
 service can hand off later queued messages without replaying the refused action.
+The reply deadline starts after the steering session is admitted and configured.
 On reply expiry the service revokes that channel before waiting for shutdown;
 capacity is released only after process exit is observed.
 Sprint draft creation and active-task model or effort changes share eight
@@ -1176,6 +1198,10 @@ commit parents or unchanged abort HEAD and absence of MERGE_HEAD. Any failure af
 overlay replacement stays unknown, never claims rollback, and cannot select Python or replay by key. These
 are private task presentation updates, not runtime completion or new acceptance. The machine lock is
 cooperative, not atomicity between Git and SQLite or protection against external same-user writers.
+
+Workspace Git background fetch and project Pull. The local desktop port fetches a registered project's upstream when the project opens or the window regains focus and every three minutes while it is open, only where the service advertises the capability. The service skips the attempt when another Git action, the repository lock or host admission is unavailable. The fetch has a 25-second deadline and a cancellable Git process group; it disables terminal and askpass prompts, uses OpenSSH batch mode, runs no client hooks and uses only the owner's existing credential configuration. It is skipped when the repository configures its own credential helper or a refspec that could write outside remote-tracking refs. It writes no `FETCH_HEAD`, prunes nothing, does not recurse into submodules and never updates the checkout, rebases or pushes. A busy or failed attempt keeps the last confirmed facts. Pull is merge-only (fast-forward when possible, otherwise a merge commit), never rebases, forces, stashes or pushes, and requires no pending tracked changes and no managed writer in the checkout. A paired device gets no Git mutation through this path.
+
+A confirmed local project Pull that stops at a conflict can start one task to resolve it. The Pull confirmation carries an opt-out, "Resolve conflicts with the configured model automatically", checked by default; its text says the configured model may be used and a local merge commit made. Unchecking it pulls without launching a task, and the Conflicts state keeps a separate **Resolve conflicts with the configured model** action that is explicit consent for one launch. The service records one claim per stopped Pull, bound to the registered checkout, branch, starting HEAD, the single `MERGE_HEAD`, the merge marker and the full conflict path set. A replay, a different request for the same claim, a background fetch or an externally changed or removed merge cannot start another resolver. A rebase, a merge started in a terminal and task-worktree updates do not gain this authority. The task is created through the ordinary draft and Start path, and the coordinator receives only a JSON manifest of paths and the two commits, never file contents. The service finishes the merge with the existing Git finalizer only after the task completes and staging outside the original conflict set is unchanged; Continue and Abort are refused while the claim is active. Failure messages are fixed text, not Git or engine output.
 Unported configuration is refused natively; the explicit retained startup was removed. See
 [native owner review decisions](docs/cortex-workspace/local-task-execution.md#native-owner-review-decisions).
 
@@ -1363,6 +1389,16 @@ helper’s existing staged-selection, non-helper-file and hook policy, without p
 Workspace Git inspection disables filters per command, including required filters, and never rewrites
 repository configuration. Real writes retain normal hook and filter policy; task containment inspection
 uses the same read-only options even with its temporary index.
+The read-only repository snapshot drops diff hunks when previews exceed the reply size limit.
+It reports a missing retained source revision on the affected task's Changes view.
+Git worktree registrations marked prunable are excluded from checkout reads and actions.
+Reusing their old directory paths for unrelated files does not bring those files into the snapshot.
+
+Saving pasted text to a checkout requires an explicit confirmation in local Workspace.
+The service binds the upload to the registered project, selected checkout and task, when supplied.
+It checks the current checkout and active writers before publishing a content-addressed regular
+file without overwriting existing bytes. Temporary chunks stay under private machine state.
+The paired-device tunnel refuses this operation.
 
 Coordinator activity reads use the same project/task/session-bound display-history
 projection through the public API and fixed machine helper. They do not restore
@@ -2512,6 +2548,12 @@ inside the project, symbolic links are never followed, and the file must be a
 regular single-link UTF-8 file of at most 65,536 bytes. No glob, sibling file or
 user-home path is read. Project skill text is returned labelled as project
 content; it is model input and grants no tool access, scope or permission.
+The model uses only the execution checkout's startup catalogue and asks the
+owner when it cannot identify a unique published skill. `read_skill` checks the
+captured path and content digest for project entries. Direct and batched reads
+refuse unpublished or changed entries. The startup prompt publishes the first
+64 entries and provides a session-bound cursor for further pages. Paging reads
+the captured catalogue and performs no additional filesystem search.
 After channel authentication succeeds, an unreadable skill is a correctable
 tool error naming the accepted forms, not an authority refusal. See
 [the unified system prompt](docs/features/unified-system-prompt/index.md#project-skills).
@@ -2912,6 +2954,7 @@ The Cortex Workspace desktop slice has a user-level machine service that owns th
 - The Rust test runner emits at most 32 diagnostic identifiers per failed step. It emits no assertion text or executable paths and reserves the machine marker prefix against output from subprocesses.
 - [Standalone desktop qualification](docs/project/verification.md#standalone-cortex-workspace-desktop) runs a trusted, locally built Dev archive extracted without installation (`dpkg-deb -x`, no maintainer scripts) as the owner, in the owner's real environment: real HOME, session bus/keyring, native Codex/Claude and GitHub CLI logins (`GH_CONFIG_DIR` points at the owner's existing gh configuration; nothing is copied). Its five XDG roots and service socket are private to the run, so the persistent release and Dev installations, their settings, registrations and stores, production `~/.paseo` and the owner's projects are not used; the extracted app cannot fall back to either installed unit, and the launcher unsets inherited `CORTEX_ROUTING`. There is no nested namespace lab: this is the product's own channel separation, not a boundary for hostile same-user code. Smoke may use the owner's display. Drive requires a private, authenticated Xvfb (per-run X authority cookie, own Xvfb process) and refuses missing private display tools before archive handling. Before any program from the archive is extracted or run with the owner's HOME, gh configuration and session bus, the launcher requires the build's own manifest to be a regular, non-symlink, user-owned, not group/world-writable file whose package identity and SHA-256 match the archive; an absent, symlinked, unreadable or mismatching manifest refuses nonzero before extraction or launch. `drive` is bound to the exact archive digest recorded by a successful private-Xvfb smoke and refuses any other archive. A screenshot counts only when capture exits 0 and the file is a complete, decodable PNG; a failed or partial capture is refused and no digest is retained. Smoke checks logins by exit status, retains sanitized route/default readback and never account output or settings bodies; environment gaps (no display, missing tool, missing login) are recorded as unobserved steps and never count as a pass. Optional installation passes the verified private Dev archive snapshot to apt via sudo, not the mutable build path. Cleanup refuses an unlisted Debian archive anywhere under either named build directory. Paid use still requires explicit authorization for this surface and mode.
 - The package does not depend on Bubblewrap and does not weaken AppArmor or kernel policy. Confined commands and contained MCP servers need a kernel with Landlock enabled (an active LSM); without it they fail closed while engine launches and the Auto host route are unaffected. See [platforms](docs/cortex-workspace/platforms.md).
+- Host resource admission uses Linux memory, pressure and available CPU observations to schedule additional heavy commands. Shared kernel-owned slots account for running commands when the budget falls. Admission preserves existing command and engine authorization and grants no filesystem or network access. See [host memory and heavy commands](docs/features/task-lifecycle/index.md#host-memory-and-heavy-commands).
 - `history.page` exposes bounded display text, plans, tool titles/status and each call's selected target (path, command, query, skill or report reference) and non-private edit text, not raw tool arguments/results or private report bodies. An untitled update is judged private or not by the title retained for its call, and stays private when none was retained. A refused call keeps only a credential-redacted reason of at most 1,000 characters: the runtime refusal's `message`, or a Cortex tool's error text; engine tool output and report/draft refusals are not kept. A worker's edit lines come from the runtime's own record of that write (unclipped records only), credential-redacted and bounded per edit and per read. Its cursor binds the project, task, session, page size and frozen high-water mark. Owner queue and review drafts live in private service state, separate from immutable captured source history.
 - The service-only `_cortex/workspace_control` method resolves the registered execution and live session/current owner epoch before accepting prompts, worker guidance, worker cancellation or a command-stop request. Stop/Close alone may cancel the exact bound launch before its runtime row exists even when retries have advanced the coordinator epoch; prompts and other controls retain current-epoch checks. It is not a model MCP tool. Worker guidance targets one live channel and is marked delivered when appended to a successful Cortex tool response, not when read or acted on. It grants no authority. The exact gateway command reference and a reason remain required for stopping a command; native engine actions cannot be stopped through this control.
 - Task options are session-local, and verified linked worktrees share the logical project store. Workspace authorization still matches the project ID, local owner and exact registered checkout; a sibling checkout does not inherit that binding. Worktree cleanup never forces dirty removal. Owner-confirmed integration checks current runtime evidence and checkout observation, refuses a dirty or incompatible target, and never hides a push. PR attempts use the installed GitHub CLI and retain ambiguous outcomes without copying credentials. Archive purge uses the existing exclusive-lock/journaled runtime cleanup, active-execution protection and explicit space-reclamation outcome. Project removal keeps files and history; the native editor action resolves only a registered project, never a webview-supplied command. See [task execution](docs/cortex-workspace/local-task-execution.md).
@@ -3123,13 +3166,31 @@ override). `settingSources: ["project"]` keeps the owner's user-level Claude Cod
 settings and memory (`~/.claude/settings.json`, `~/.claude/CLAUDE.md`) and their
 private per-project overrides (`.claude/settings.local.json`, `CLAUDE.local.md`)
 out of every session; the project's shared settings and `CLAUDE.md` still load. The session runs in `default` mode in every access mode. Native
-`Read`, `Grep`, `Glob`, `WebFetch` and `WebSearch` remain. Claude Code runs reads
-and searches inside the project without asking. Cortex supplies four project-root
+`Read`, `Grep`, `Glob`, `WebFetch` and `WebSearch` remain. Native reads inside
+the project can run without asking. Managed tasks add bare `Glob` and `Grep` ask
+rules. The broker resolves the declared targets against the bound checkout and
+allows ordinary searches there without an owner question. It refuses native
+skill discovery in every access mode, including declared skill-directory scans
+and filename filters for `SKILL.md` in the checkout. A direct read or text search
+of a named skill file follows the ordinary permission policy. Unrelated outside
+operations retain their existing policy.
+The installed Dev SDK 0.3.323 with Claude Code 2.1.323 sent checkout and outside
+searches through its permission callback in a no-paid local mock probe. This
+check covered declared targets and the installed SDK callback, with tools
+explicitly available to the fixture. The engine's handling of undeclared
+descendants and administrator overrides remains outside that observation.
+Cortex instructs the model to select skills from the startup catalogue and to
+avoid discovery scans through any tool. General commands can express arbitrary
+searches, so the broker's native-search rule does not establish a filesystem
+ban on skill discovery through shell commands, other tools or undeclared
+targets.
+Cortex supplies four project-root
 `ask` rules: `Read(./.cortex/**)`, `Read(./.cortex-dev/**)`,
 `Read(./.cortex-dev-owner.json)` and `Read(./.cortex-workspace-dev.json)`, so a
 native read of Cortex private state becomes a permission request the runtime
 answers by the decision table (Auto allows, Guarded and Development ask the owner).
-These are `Read` rules, not separate `Grep` or `Glob` rules. Credential-name
+These are `Read` rules. Searches reaching the broker also classify their declared
+targets for private state and credentials. Credential-name
 `Read` rules ask the same way; project allow rules can affect whether a request is
 sent. Claude has no native write tool: its writes are the gateway's
 `project_write`/`project_edit`, whose protected paths are decided as described under
@@ -3308,10 +3369,10 @@ no runtime decision and no receipt:
 
 | Cell | Claude (`default`) | Codex (worker profile) | Codex (`workspace-write`, fallback) | Codex (`read-only`) |
 | --- | --- | --- | --- | --- |
-| Read/search inside the project | runs without asking (allowed anyway) | no native read tool | no native read tool | no native read tool |
-| Read/search outside the project | asks | no native read tool | no native read tool | no native read tool |
+| Read/search inside the project | reads can run without asking. The broker refuses declared native skill discovery | no native read tool | no native read tool | no native read tool |
+| Read/search outside the project | asks. The broker refuses declared native skill discovery | no native read tool | no native read tool | no native read tool |
 | Credential read inside the project | asks through the `ask` rules | no native read tool | no native read tool | no native read tool |
-| Cortex private state read inside the project | asks through the four `ask` rules; `Grep`/`Glob` coverage not established | no native read tool | no native read tool | no native read tool |
+| Cortex private state read inside the project | asks through the four `Read` rules or via classification of a declared private search target | no native read tool | no native read tool | no native read tool |
 | Write inside the project | no native write tool | `apply_patch` writes without asking | `apply_patch` writes without asking | asks; refused |
 | Write outside the project | no native write tool | asks | asks | asks; refused |
 | Cortex private state write inside the project | no native write tool | asks (observed) | written without asking | asks; refused |

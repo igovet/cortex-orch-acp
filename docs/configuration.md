@@ -65,6 +65,7 @@ release path. Existing configuration is not copied or migrated across channels.
 | Paseo launch record | `$XDG_CONFIG_HOME/cortex/paseo-plugin-launch.json` or `~/.config/cortex/paseo-plugin-launch.json` | Owner-private non-secret command, environment and shim metadata written by the setup helper in the environment it describes. A Paseo instance with its own `XDG_CONFIG_HOME` (such as the isolated dev daemon) has its own record and does not use another instance's `~/.config` record. |
 | ssh password dialog (optional, off) | `$XDG_CONFIG_HOME/cortex/ssh-askpass.json` | User-wide, written by hand. See [ssh from workers](#ssh-from-workers). |
 | Worker concurrency | `CORTEX_WORKER_LIMIT` in the runtime process environment | Optional per-task worker ceiling from one to four, with four as the default and hard cap. See [worker scheduling](features/task-lifecycle/index.md#worker-scheduling). |
+| Host resource admission | `CORTEX_MEMORY_CRITICAL_MIB`, `CORTEX_MEMORY_HEAVY_MIB`, `CORTEX_HEAVY_COMMAND_LIMIT` in the runtime process environment | Memory floors default to 512 MiB and 1536 MiB. The runtime adapts from one to four heavy commands unless a fixed limit from one to eight is configured. See [host memory and heavy commands](features/task-lifecycle/index.md#host-memory-and-heavy-commands). |
 | Task and report store | `$XDG_STATE_HOME/cortex/projects/` for Release and the separate Workspace Dev state root | Per-project SQLite and published Markdown. See [channel paths](project/storage.md#where-the-database-lives-and-how-it-moves). |
 
 Workspace's `project.config.read` editor now reads project routing and the saved project ceiling in Rust, with unchanged editor fields and revision tokens. It never substitutes user/environment routing for an absent project override or initializes a missing store. Pre-save MCP discovery (`config.mcp.discover`) now lists tools through a contained Rust subprocess without saving a server or invoking a tool. Project saves (`project.config.save`) now also run in Rust, retaining revision conflicts, aggregated validation, routing bytes and project-default-preserving ceiling transactions. Machine-wide saves and the selected metadata/profile/reset actions now also run in Rust; unqualified activation/preset shapes and unported setup/catalog/keyring producers retain Python; see the [native machine boundary](cortex-workspace/local-task-execution.md#native-machine-boundary).
@@ -1450,5 +1451,7 @@ retry diversification, engine affinity and engine order.
 There is no configuration field for this. Unknown usage is
 unavailable, not hot. Audit usage status reports active or unavailable, with
 the hot threshold and the observed candidate percentages. Exhaustion at 100%
-is still a hard exclusion. Usage ranking never replaces a confirmed user
+is still a hard exclusion, unless the provider reports purchased credits for that
+connection: such a route stays eligible and work continues on the credits. Unknown
+or absent credit information does not lift the exclusion. Usage ranking never replaces a confirmed user
 model request. See [routing priority](features/routing-and-fallback/index.md#user-requested-flagship-route).

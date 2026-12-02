@@ -79,7 +79,12 @@ input:not([type="checkbox"], [type="radio"]):focus-visible, textarea:focus-visib
 .sb-scroll::-webkit-scrollbar-thumb, .col-b::-webkit-scrollbar-thumb, .wlist::-webkit-scrollbar-thumb, .flist::-webkit-scrollbar-thumb, .tree::-webkit-scrollbar-thumb, .gscroll::-webkit-scrollbar-thumb { border-width: 2px; }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
 
-.i { display: inline-block; flex: none; width: 16px; height: 16px; background: currentColor; -webkit-mask: var(--m) center / contain no-repeat; mask: var(--m) center / contain no-repeat; }
+/* Icons are a currentColor fill seen through a single-tile mask (--m). Under a fractional display scale (GNOME at 150% or 175% gives a
+   WebKitGTK window an integer-scale buffer that the compositor shrinks) the fill is painted up to one device pixel beyond the mask's
+   tile, and that rim shows as a stray line along the right and bottom edge of an icon (measured in WebKitGTK on Wayland at 1.5 and
+   1.75). The fill therefore stays half a pixel inside the box on every side; every icon in the set keeps its artwork inside that
+   margin (the mask tile itself is not inset, so the artwork is not scaled). */
+.i { display: inline-block; flex: none; width: 16px; height: 16px; background: linear-gradient(currentColor, currentColor) center / calc(100% - 1px) calc(100% - 1px) no-repeat; -webkit-mask: var(--m) center / contain no-repeat; mask: var(--m) center / contain no-repeat; }
 .i.s14 { width: 14px; height: 14px; }
 .i.s12 { width: 12px; height: 12px; }
 .spin { animation: spin 1.6s linear infinite; }

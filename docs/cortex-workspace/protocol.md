@@ -10,8 +10,8 @@ A snapshot and cursor must share an atomic consistency boundary. A public projec
 
 The service advertises `native.query` separately from the retained wire-1 ACP
 adapter. Its typed envelope uses native major 2 / mapping 2. Implemented reads are
-`tasks.page`, `project.snapshot`, `tasks.get`, `tasks.state`, `history.page` and
-`history.earlier`;
+`tasks.page`, `project.snapshot`, `tasks.get`, `tasks.state`, `tasks.description`,
+`history.page` and `history.earlier`;
 `native.board` additionally advertises the typed `tasks.board` batch, with up to
 1,000 tasks in one read transaction and a 768 KiB reply ceiling. It refuses
 oversized boards rather than truncating sprint membership. The native
@@ -19,7 +19,18 @@ oversized boards rather than truncating sprint membership. The native
 membership without waiting for worker/history or repository enrichment;
 other typed queries return `unsupported_operation`. Mutations are not dispatched
 through this method. Read replies carry generation, project identity, version,
-public high watermark and a discriminated board/tasks/task/state/history value.
+public high watermark and a discriminated board/tasks/task/state/task_description/history value.
+
+If a task projection would exceed its 58,000-byte row budget, it keeps
+`description` empty and reports `description_unavailable:page_limit` in its
+warnings. It can include a separate display-only `descriptionPreview` of up to
+160 UTF-8 bytes. `tasks.description` takes the same `{id}` target as `tasks.get`
+and returns `{taskId, version, description}` for one task in the registered
+project. It returns the complete saved text with its version from one snapshot,
+up to 500,000 characters, with a separate reply budget of 3,065,536 bytes to
+allow for JSON escaping. Do not copy this result into a board, page or delta or
+use a preview as edit input. A client with an older service can still show the
+bounded projection but cannot edit an omitted description.
 
 Task pages contain at most 50 items and history pages at most 100 consumed source
 rows, bounded to 64 KiB replies. History is task/session-bound and allowlists user
@@ -79,9 +90,11 @@ resynchronization is explicit; disconnect recovery starts a new snapshot and doe
 not replay actions. See [consistency and recovery](consistency-and-recovery.md).
 
 When advertised, `native.history.follow` opens a dedicated local desktop
-connection for one project, task and execution. A cold open returns the recent
-window. A resume names a confirmed forward cursor, its page limit and the
-current generation. Each subsequent page names its input cursor and committed
+connection for one project, task and execution. The socket accepts a cold
+open, but Workspace first builds the visible window using bounded
+`history.earlier` queries, then subscribes from their confirmed forward cursor
+with the same page limit and generation. This also covers commits between the
+query and subscription. Each subsequent page names its input cursor and committed
 project watermark. When a complete bounded decision page fits, the service
 delivers it from the same snapshot with the same revision. The normal paged
 reads handle an oversized decision set or a history backlog. Closing the pane
@@ -90,15 +103,22 @@ subscription gap ends the stream and requires resynchronization.
 
 ## Native draft writes through the existing desktop contract
 
-The desktop still sends the validated wire-1 `tasks.create` command; the service
-intercepts creates with absent or empty attachments and commits them through
-Rust Core rather than forwarding them over ACP. Project and actor come from the
-registered activation and same-user transport. Description, saved settings and
-checkout choices, request receipt and public outbox commit atomically. Repeating
+The desktop sends the validated wire-1 `tasks.create` command. The native service
+commits it through Rust Core. Project and actor come from the registered activation
+and same-user transport. Description, saved settings and checkout choices, request
+receipt and public outbox commit atomically. Repeating
 the same project/actor/request identity returns its original receipt; a different
 payload returns `payload_conflict`. The receipt means saved draft, never started
 or accepted work. Existing title/queue watchers observe the committed WAL and
 outbox; task deltas use the native read stream above.
+
+Starting with wire 1.17, `tasks.create` accepts optional `payload.draftTitle`, a
+string of 1–200 characters. The writer trims surrounding whitespace and refuses
+an explicit blank title. The title is saved with the draft as an owner title
+(`titleState: "user"` in task projections), shares the request's replay identity,
+and suppresses automatic title generation. The desktop exposes this option only
+when the peer negotiates at least 1.17 and offers `tasks.create`; omission follows
+the original untitled path. The field does not confer any start authority.
 
 Attachment-bearing creates are validated (at most 8 files and 4 MiB decoded, simple names, well-formed MIME types, strict base64) and committed by Rust Core with the draft; an invalid file refuses with `invalid_attachments` before anything is stored.
 Storage, authorization or owner-lease failures do not fall back after a native
@@ -111,13 +131,13 @@ processes do not participate in that fence.
 
 ## Remote transport and version refusals (built, not qualified)
 
-The remote endpoint (`crates/workspace-remote`) serves three ALPNs. `cortex-workspace/pair/1` carries pairing and `cortex-workspace/rpc/1` carries the workspace wire (currently 1.13, the generated `WIRE_MAJOR`.`WIRE_MINOR`; the major must match and the minor is the intersection of both sides). `cortex-workspace/version/1` is a probe that needs no authorization: the client sends one byte (`0x01`) and the host answers one length-prefixed JSON frame of constants only, `{"supported":["cortex-workspace/pair/1","cortex-workspace/rpc/1"],"wire":"1.13"}`, then closes. The reply carries no machine name, identity-derived data, device list or pairing state. After a failed pairing or rpc dial a client may probe once; a well-formed reply (at most 256 bytes) that lacks the requested ALPN is the stable refusal `remote_incompatible_version`; a failed probe, a malformed reply or a reply still listing the ALPN leaves the machine `machine_unreachable`. `service.status` reports the actual wire major and minor.
+The remote endpoint (`crates/workspace-remote`) serves three ALPNs. `cortex-workspace/pair/1` carries pairing and `cortex-workspace/rpc/1` carries the workspace wire (currently 1.19, the generated `WIRE_MAJOR`.`WIRE_MINOR`; the major must match and the minor is the intersection of both sides). `cortex-workspace/version/1` is a probe that needs no authorization: the client sends one byte (`0x01`) and the host answers one length-prefixed JSON frame of constants only, `{"supported":["cortex-workspace/pair/1","cortex-workspace/rpc/1"],"wire":"1.19"}`, then closes. The reply carries no machine name, identity-derived data, device list or pairing state. After a failed pairing or rpc dial a client may probe once; a well-formed reply (at most 256 bytes) that lacks the requested ALPN is the stable refusal `remote_incompatible_version`; a failed probe, a malformed reply or a reply still listing the ALPN leaves the machine `machine_unreachable`. `service.status` reports the actual wire major and minor.
 
 Stable refusal codes on this path: `remote_incompatible_version` (probe-confirmed mismatch), `unsupported_pairing_link_version` (pairing link in an unknown format, refused before dialing), `invalid_pairing_link`, `device_rejected` (not or no longer paired), `machine_unreachable`, `pairing_cancelled`, `remote_operation_refused` (allowlist), `remote_state_corrupt` (damaged saved state keeps remote access off) and `remote_state_unavailable` (an owner decision or revoke could not be saved). Desktop bridge refusals `version_mismatch`, `service_protocol_mismatch`, `bridge_invalid_capabilities` and `unsupported_protocol` are shown with reinstall guidance. See [security](security.md#remote-access-built-not-qualified).
 
 ## Local desktop slice (built)
 
-The first implementation covers only the subset below. It is the contract of [CW-S02](backlog/CW-S02.md) to [CW-S12](backlog/CW-S12.md) and is described in [ADR 0014](adr/0014-local-service-transport.md). The wire version is 1.12 and the mapping version is 1. A task waiting for files may include `filesWait` with the same-project holder’s Workspace task ID and the release target text. Clients use the holder’s current display title when available and otherwise show `waitReason`.
+The first implementation covers only the subset below. It is the contract of [CW-S02](backlog/CW-S02.md) to [CW-S12](backlog/CW-S12.md) and is described in [ADR 0014](adr/0014-local-service-transport.md). The current local wire version is 1.19. A task waiting for files may include `filesWait` with the same-project holder’s Workspace task ID and the release target text. Clients use the holder’s current display title when available and otherwise show `waitReason`.
 
 **Transport.** The desktop shell reaches the service through a native bridge. The service listens on a Unix domain socket in a private runtime directory. Frames are length-prefixed UTF-8 JSON with a 4-byte big-endian length and an 8 MiB maximum, carrying JSON-RPC 2.0 requests and bounded subscription notifications. ACP keeps its own newline-delimited framing. No TCP, loopback HTTP or WebSocket listener is used. The service serves at most 64 connections at once; a later caller waits in the listen backlog until one ends and is never accepted and dropped. The desktop bridge keeps at most 48 ordinary requests in flight, so `service.status` and the subscription's own `projects.list` resync always find a connection (see [consistency and recovery](consistency-and-recovery.md)).
 
@@ -317,7 +337,7 @@ are protected; unmerged work requires the owner decision. See [task execution](l
 
 **Local Git and review facts.** `repo.snapshot` and `product.read` expose `hasGit`. A non-Git snapshot still contains the project file tree and its main-folder checkout; Git-only controls must not be inferred from a non-null snapshot. Initialize explicitly through `machine.call {op:"git", projectId, params:{action:"git_init"}}`; the service also accepts the project-scoped `op:"git_init"` alias. This only runs `git init`, refuses an existing repository and returns `{done:true, hasGit:true}`. A native bridge with a closed operation list must allow the alias before using it; the existing `git` route avoids needing that extra bridge operation. No commit, remote, account configuration or task start is implied. `product.read.tasks[taskId].reviewActions` exposes the owner review gate; see [review behavior](local-task-execution.md#integration-and-conflicts). These helper facts are reread independently of runtime projection versions.
 
-**Mutation envelope.** `{protocol:{major,minor}, requestId, projectId, actorId, operation, target, expectedVersion, ownerEpoch, payload}`. `expectedVersion` is 0 for creation and a positive per-entity version afterwards. `ownerEpoch` is required for execution and decision authority and is null before ownership exists. The service derives the actor from the authenticated local peer, so client JSON cannot choose another actor. Public sequence numbers, versions and epochs are decimal strings. Result Accept sends `results.get.version` (the UI's `sourceVersion`) with the reviewed digest to `product.task`; the displayed result sequence is not that source version. The persisted acceptance retains the source version, and the UI labels it with the matching result sequence. A rerun that records a technical blocker still changes evidence: refresh the source version before accepting. Control replies with a refusal outcome and message are not successful no-ops.
+**Mutation envelope.** `{protocol:{major,minor}, requestId, projectId, actorId, operation, target, expectedVersion, ownerEpoch, payload}`. `expectedVersion` is 0 for creation and a positive per-entity version afterwards. `ownerEpoch` is required for execution and decision authority and is null before ownership exists. The service derives the actor from the authenticated local peer, so client JSON cannot choose another actor. Public sequence numbers, versions and epochs are decimal strings. Result Accept sends `results.get.version` (the UI's `sourceVersion`) with the reviewed digest to `product.task`; the displayed result sequence is not that source version. The persisted acceptance retains the source version. Board and detail reads keep the saved `acceptance.version` and `acceptance.digest` unchanged and can add `acceptance.displayVersion`, the task-local result ordinal used by labels only. Consent to Automatic finish after manual acceptance still binds the exact result version and digest. A rerun that records a technical blocker still changes evidence: refresh the source version before accepting. Control replies with a refusal outcome and message are not successful no-ops.
 
 **Receipt.** `{requestId, outcome, target, entityVersion, executionId?, ownerEpoch?, reason?, recordedAt}`. Outcomes are `recorded`, `already_resolved`, `stale_version`, `stale_epoch`, `superseded`, `expired`, `unauthorized`, `unsupported`, `busy`, `invalid_request`, `payload_conflict` and `unknown_outcome`. A recorded request is not displayed as completed work.
 
@@ -429,9 +449,9 @@ supplied. Conflict-resolution guidance carries attachments through the same prom
 on-demand read-back, without enlarging board DTOs. Product-state saves refuse explicitly before exceeding
 the frame budget.
 
-**Limits, version 1.** 50 task summaries per page; 100 events or history rows per page; 64 KiB of content per response page; 8 MiB per local JSON frame; 32,000 characters per description or answer; request identities of at most 128 characters. Oversized content is marked unavailable or delivered through bounded text pages; it is never silently truncated.
+**Limits, version 1.** 50 task summaries per page; 100 events or history rows per page; 64 KiB of content per response page; 8 MiB per local JSON frame; 500,000 characters per description, message or answer (wire 1.19; 32,000 before, and a peer that still reports 32,000 is negotiated down to it); request identities of at most 128 characters. Oversized content is marked unavailable or delivered through bounded text pages; it is never silently truncated.
 
-**Version.** The public wire version is 1.12 (prior fingerprints remain in the lock), independent of the product version and of ACP protocol version 1. The schema is canonical JSON Schema 2020-12 with a committed fingerprint. Commands are strict; responses may add fields.
+**Version.** The public wire version is 1.19 (prior fingerprints remain in the lock), independent of the product version and of ACP protocol version 1. The schema is canonical JSON Schema 2020-12 with a committed fingerprint. Commands are strict; responses may add fields.
 
 
 ### Local project release policy controls

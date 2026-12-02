@@ -1,7 +1,7 @@
 //! Worker check history is evidence, not a model-provided certification.
 //! Parity reference: delegation/evidence.py current_outcomes/accept_checks.
 use super::{
-    completion::{diagnostic_exit, trivial_command},
+    completion::{diagnostic_exit, trivial_command, unproved_inline_shell},
     probe_correction,
 };
 use crate::{CoreError, CoreResult};
@@ -90,6 +90,19 @@ impl Run {
             || self.receipt["complete"] != true
             || !self.receipt["failure"].is_null()
             || self.receipt["exit_code"].as_i64().is_none()
+    }
+    fn is_unproved_inline_shell(&self) -> bool {
+        serde_json::from_value::<Vec<String>>(self.receipt["argv"].clone())
+            .is_ok_and(|argv| unproved_inline_shell(&argv))
+    }
+    fn latest_rerun<'a>(&self, runs: &'a [Self]) -> Option<&'a Self> {
+        runs.iter()
+            .filter(|r| r.order > self.order && r.same(self))
+            .max_by_key(|r| r.order)
+    }
+    fn unique_reference(&self, runs: &[Self]) -> bool {
+        !self.reference().is_empty()
+            && runs.iter().filter(|r| r.reference() == self.reference()).take(2).count() == 1
     }
     fn complete(&self) -> bool {
         self.receipt["complete"] == true
@@ -328,11 +341,20 @@ pub fn accept_recorded_bindings(
     runs: &mut [Run],
 ) -> CoreResult<()> {
     for check in checks {
-        let binding = &check["revision_binding"];
-        if binding["kind"] != "work_set" || check["evidence_strength"] != "verified" {
+        if check["evidence_strength"] != "verified" {
             continue;
         }
-        let Some(reference) = check["tool_call_ref"].as_str() else {
+        let (binding, reference) = if check["outcome"] == "failed"
+            && check["closed_as"] == "runtime_observed_inline_rerun"
+        {
+            (&check["rerun_binding"], &check["closed_by"])
+        } else {
+            (&check["revision_binding"], &check["tool_call_ref"])
+        };
+        if binding["kind"] != "work_set" {
+            continue;
+        }
+        let Some(reference) = reference.as_str() else {
             continue;
         };
         let Some(record) = work_set_record(db, task, reference)? else {
@@ -366,6 +388,22 @@ pub fn relevant_references(checks: &[Value], runs: &[Run]) -> std::collections::
         .collect();
     runs.iter()
         .filter(|r| cited.contains(r.reference()) || identities.iter().any(|c| r.same(c)))
+        .map(|r| r.reference().to_owned())
+        .collect()
+}
+
+/// Only the latest matching inline-shell rerun of an observed failure needs a
+/// submission-time work-set comparison. Its exit status can close history, not
+/// prove the named check passed.
+pub fn inline_rerun_references(checks: &[Value], runs: &[Run]) -> std::collections::BTreeSet<String> {
+    checks
+        .iter()
+        .filter(|c| c["outcome"] == "failed")
+        .filter_map(|c| c["tool_call_ref"].as_str())
+        .filter_map(|reference| runs.iter().find(|r| r.reference() == reference))
+        .filter(|r| r.verified_failure() && r.is_unproved_inline_shell())
+        .filter_map(|r| r.latest_rerun(runs))
+        .filter(|r| r.complete() && r.receipt["exit_code"] == 0 && r.unique_reference(runs))
         .map(|r| r.reference().to_owned())
         .collect()
 }
@@ -490,6 +528,7 @@ pub fn evaluate(checks: &[Value], runs: &[Run], digest: Option<&str>) -> CoreRes
             "revision_digest",
             "revision_binding",
             "closed_as",
+            "rerun_binding",
             "flaky",
             "attributed_to",
             "foreign_failure",
@@ -544,10 +583,9 @@ pub fn evaluate(checks: &[Value], runs: &[Run], digest: Option<&str>) -> CoreRes
             }
         } else if check["outcome"] == "failed" && a.strength == "verified" {
             let run = &runs[a.run.unwrap()];
-            let latest = runs.iter().filter(|r| r.same(run)).max_by_key(|r| r.order);
-            if let Some(latest) = latest
-                .filter(|r| r.order > run.order && r.complete() && r.receipt["exit_code"] == 0)
-            {
+            if let Some(latest) = run.latest_rerun(runs).filter(|r| {
+                r.complete() && r.receipt["exit_code"] == 0 && r.unique_reference(runs)
+            }) {
                 let cited: Vec<_> = checks
                     .iter()
                     .zip(&assessments)
@@ -568,20 +606,31 @@ pub fn evaluate(checks: &[Value], runs: &[Run], digest: Option<&str>) -> CoreRes
                     c["closed_by"] = json!(latest.reference());
                 } else if cited.is_empty()
                     && !checks.iter().any(|x| x["tool_call_ref"] == latest.reference())
-                    && latest.identity()
-                    && latest.exact(digest)
-                    && !serde_json::from_value::<Vec<String>>(latest.receipt["argv"].clone())
-                        .map(|a| trivial_command(&a))
-                        .unwrap_or(true)
                     && !unknown_later
                 {
-                    // The identical command later passed on the exact submitted checkout and
-                    // the runtime observed that run itself: the failure was flaky. It stays
-                    // in the record as a failed run, closed by the observed rerun and marked
-                    // so; no passed check is created for it.
-                    c["closed_by"] = json!(latest.reference());
-                    c["closed_as"] = json!("runtime_observed_rerun");
-                    c["flaky"] = json!(true);
+                    if latest.is_unproved_inline_shell() {
+                        let binding = if latest.exact(digest) {
+                            Some(json!({"kind":"checkout"}))
+                        } else {
+                            latest.work_set.clone()
+                        };
+                        if let Some(binding) = binding {
+                            // Only the exit of the same invocation is known. Keep
+                            // the original failure; never certify a check or mark it flaky.
+                            c["closed_by"] = json!(latest.reference());
+                            c["closed_as"] = json!("runtime_observed_inline_rerun");
+                            c["rerun_binding"] = binding;
+                        }
+                    } else if latest.exact(digest)
+                        && serde_json::from_value::<Vec<String>>(latest.receipt["argv"].clone())
+                            .is_ok_and(|a| !trivial_command(&a))
+                    {
+                        // The identical nontrivial command later passed on the
+                        // submitted checkout, without creating a passed check.
+                        c["closed_by"] = json!(latest.reference());
+                        c["closed_as"] = json!("runtime_observed_rerun");
+                        c["flaky"] = json!(true);
+                    }
                 }
             }
         }
@@ -703,7 +752,7 @@ fn gap_hint(gap: &str) -> &'static str {
     match gap {
         "revision_mismatch" => "it observed neither the submitted checkout nor an unchanged work set (this assignment's scope and written files changed during or after the run, or the run has no work-set record): rerun it unchanged after your last edit and cite the new run",
         "call_incomplete" => "it has no complete result or its retained output is not intact: inspect it with command_status, or rerun it",
-        "trivial_command" => "its command cannot verify a check (a read, search, no-op or unproved inline shell): run the real check command directly",
+        "trivial_command" => "a read, search or no-op cannot verify or close this check; run the real check directly for separate evidence, and retain the original failure if it cannot be closed",
         "later_run_failed" => "a later run of the same command failed",
         "later_run_unresolved" => "a later run of the same command has no result yet: inspect it with command_status",
         _ => "it is not a verified pass",
@@ -729,6 +778,10 @@ pub fn open_items(evaluated: &[Value], runs: &[Run]) -> Vec<String> {
         let reference = check["tool_call_ref"].as_str().unwrap_or("");
         let label = format!("{} [{}]", name(check), reference);
         if check["claimed_outcome"] == "passed" {
+            if runs.iter().any(|r| r.reference() == reference && r.is_unproved_inline_shell()) {
+                items.push(format!("{label}: nonzero_exit: cite the original failing inline shell as failed, not passed. Fix the cause and rerun it unchanged; describe any exact exit-0 rerun in the report rather than citing it as passed."));
+                continue;
+            }
             let gap = check["evidence_gap"].as_str().unwrap_or("nonzero_exit");
             items.push(match gap {
                 "later_run_failed" => format!("{label}: later_run_failed: a later run of the same command failed; fix the cause, rerun it and cite that latest passing run"),
@@ -746,17 +799,18 @@ pub fn open_items(evaluated: &[Value], runs: &[Run]) -> Vec<String> {
         let Some(failed) = runs.iter().find(|r| r.reference() == reference) else {
             continue;
         };
-        let later = runs
-            .iter()
-            .filter(|r| r.same(failed) && r.order > failed.order)
-            .max_by_key(|r| r.order);
-        let Some(latest) = later else {
+        let Some(latest) = failed.latest_rerun(runs) else {
             let original = if failed.operation == "outside_command" {
                 "the original outside_command receipt"
             } else {
                 "command_status for the original receipt"
             };
-            items.push(format!("{label}: no_passing_rerun: no later run of the same {} argv, cwd and profile; use {original} to recover the argv and cwd, repeat them unchanged after your last edit and cite the passing run under the same name", program(failed)));
+            let citation = if failed.is_unproved_inline_shell() {
+                "cite only the failed check and describe the exit-zero rerun in the report; use a separate direct command to verify the check"
+            } else {
+                "cite the passing run under the same name"
+            };
+            items.push(format!("{label}: no_passing_rerun: no later run of the same {} argv, cwd and profile; use {original} to recover the argv and cwd, repeat them unchanged after your last edit; {citation}", program(failed)));
             continue;
         };
         let rerun = latest.reference();
@@ -768,11 +822,30 @@ pub fn open_items(evaluated: &[Value], runs: &[Run]) -> Vec<String> {
             items.push(format!("{label}: later_run_failed: the latest rerun [{rerun}] failed too; fix the cause and rerun"));
             continue;
         }
+        if !latest.unique_reference(runs) {
+            items.push(format!("{label}: rerun_ambiguous_ref: the latest rerun has no unique receipt; rerun the same command"));
+            continue;
+        }
+        if latest.is_unproved_inline_shell() {
+            if evaluated.iter().any(|c| c["tool_call_ref"] == rerun) {
+                items.push(format!("{label}: rerun_trivial_command: [{rerun}] cannot verify a pass; submit only the failed check for this command and describe the rerun in the report. The runtime can close its history if the rerun binds to the submitted checkout or unchanged work set. Run the real check directly for a verified pass."));
+            } else if latest.work_set.is_some() {
+                items.push(format!("{label}: later_run_unrecorded: [{rerun}] binds only to its work set and a later command has unknown identity. Obtain an exact rerun bound to the entire submitted checkout through an authorized route; cite the original failure, not the rerun as passed."));
+            } else {
+                items.push(format!("{label}: inline_rerun_unbound: [{rerun}] cannot close the failure. Rerun the same command after your last edit with complete output and a stable checkout or work set; submit the failed check without citing the rerun as passed. If no eligible rerun is possible, retain the failure and name the blocker in a failed assignment."));
+            }
+            continue;
+        }
         let cited: Vec<&Value> = evaluated
             .iter()
             .filter(|c| c["tool_call_ref"] == rerun && c["claimed_outcome"] != "failed")
             .collect();
         match cited.as_slice() {
+            [] if serde_json::from_value::<Vec<String>>(latest.receipt["argv"].clone())
+                .is_ok_and(|a| trivial_command(&a)) =>
+            {
+                items.push(format!("{label}: rerun_trivial_command: [{rerun}] cannot verify or close this check. Retain the failure and name the blocker if no eligible rerun is possible."));
+            }
             [] => items.push(format!("{label}: rerun_not_cited: the latest rerun [{rerun}] passed; cite it as a passed check named \"{}\"", name(check))),
             [c] if c["outcome"] != "passed" => {
                 let gap = c["evidence_gap"].as_str().unwrap_or("unverified");
@@ -1488,6 +1561,51 @@ mod tests {
         ];
         assert!(!resolved(&evaluate_pair(&[check("failed", "bad")], &runs).unwrap()[0]));
     }
+    #[test]
+    fn inline_shell_rerun_closes_failed_history_but_never_proves_a_pass() {
+        let argv = json!(["bash", "-lc", "node scripts/check.mjs > check.log"]);
+        let failed = run("bad", 1, 1, argv.clone(), "failed");
+        let rerun = run("good", 2, 0, argv, "passed");
+        let failed_check = check("failed", "bad");
+        let runs = [failed.clone(), rerun.clone()];
+
+        let without_rerun = evaluate_pair(&[failed_check.clone()], &runs[..1]).unwrap();
+        assert!(open_items(&without_rerun, &runs[..1])[0].contains("cite only the failed check"));
+        let out = evaluate_pair(&[failed_check.clone()], &runs).unwrap();
+        assert_eq!(out[0]["closed_by"], "good");
+        assert_eq!(out[0]["outcome"], "failed");
+        assert_eq!(out.len(), 1);
+        let unrelated = evaluate_pair(&[check("passed", "good")], &runs).unwrap();
+        assert_eq!(unrelated[0]["outcome"], "unverified");
+        assert_eq!(unrelated[0]["evidence_gap"], "trivial_command");
+
+        let cited =
+            evaluate_pair(&[failed_check.clone(), check("passed", "good")], &runs).unwrap();
+        assert!(!resolved(&cited[0]));
+        assert!(open_items(&cited, &runs)[0].contains("submit only the failed check"));
+
+        for change in ["cwd", "profile", "checkout", "stale", "output", "duplicate", "later"] {
+            let mut candidates = runs.to_vec();
+            match change {
+                "cwd" => candidates[1].receipt["cwd"] = json!("/elsewhere"),
+                "profile" => candidates[1].receipt["profile"] = json!("guarded"),
+                "checkout" => candidates[1].receipt["checkout"] = json!({"different":true}),
+                "stale" => candidates[1].receipt["revision_digest"] = json!("b".repeat(64)),
+                "output" => candidates[1].output_verified = false,
+                "duplicate" => candidates.push(rerun.clone()),
+                "later" => {
+                    let mut later = failed.clone();
+                    later.order = 3;
+                    later.receipt["tool_call_ref"] = json!("later");
+                    candidates.push(later);
+                }
+                _ => unreachable!(),
+            }
+            let out = evaluate_pair(&[failed_check.clone()], &candidates).unwrap();
+            assert!(!resolved(&out[0]), "{change}");
+        }
+    }
+
     #[test]
     fn named_paths_are_project_relative_files_only() {
         let out = "FAIL src/a/b.test.tsx:12:3\n  at /usr/lib/x.js:1\n--> crates/x/src/y.rs:9:1\nnode_modules/z/q.js foo.bar ../up/f.rs";

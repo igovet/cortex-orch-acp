@@ -1,4 +1,5 @@
 import { LoadingBar, LoadingStrip } from "./skeleton";
+import { shortcutKey } from "./markdown-field";
 import { createEffect, createMemo, createSignal, createUniqueId, For, lazy, on, onCleanup, Show, Suspense, untrack, useContext } from "solid-js";
 import type { FolderListing, FolderOverview, ProjectRepo, RepoCheckout } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
@@ -287,9 +288,9 @@ export function CodeView(props: { repo: ProjectRepo; checkout: RepoCheckout; fil
   }));
   const onKey = (e: KeyboardEvent) => {
     if (!shown() || document.querySelector("dialog[open]") || !(e.ctrlKey || e.metaKey) || e.altKey) return;
-    if (e.key.toLowerCase() === "p" && !e.shiftKey) { e.preventDefault(); setGoTo(true); }
-    else if (e.key.toLowerCase() === "s" && !e.shiftKey && buffer()) { e.preventDefault(); saveNow(); }
-    else if (e.key.toLowerCase() === "f" && e.shiftKey) { e.preventDefault(); ws.setCodeLeft("search"); }
+    if (shortcutKey(e) === "p" && !e.shiftKey) { e.preventDefault(); setGoTo(true); }
+    else if (shortcutKey(e) === "s" && !e.shiftKey && buffer()) { e.preventDefault(); saveNow(); }
+    else if (shortcutKey(e) === "f" && e.shiftKey) { e.preventDefault(); ws.setCodeLeft("search"); }
   };
   document.addEventListener("keydown", onKey);
   onCleanup(() => document.removeEventListener("keydown", onKey));

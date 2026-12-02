@@ -4,12 +4,14 @@ import { Workspace } from "../src";
 import { emptyWorkspace, LOCAL_MACHINE_ID } from "@cortex/workspace-domain";
 import { flush, projection, scriptedPort } from "./support";
 import type { TerminalPort } from "../src/terminal-client";
-const xterm = vi.hoisted(() => ({ data: (_data: string) => {}, writes: [] as Uint8Array[], focus: vi.fn(), dispose: vi.fn() }));
+const xterm = vi.hoisted(() => ({ data: (_data: string) => {}, keys: (_event: KeyboardEvent): boolean => true, writes: [] as Uint8Array[], focus: vi.fn(), dispose: vi.fn() }));
 vi.mock("@xterm/xterm", () => ({ Terminal: class {
   options: any = {}; cols = 80; rows = 24;
   open() {} reset() {} loadAddon() {} focus() { xterm.focus(); }
   write(bytes: Uint8Array, done: () => void) { xterm.writes.push(bytes); done(); }
   onData(fn: (data: string) => void) { xterm.data = fn; }
+  attachCustomKeyEventHandler(fn: (event: KeyboardEvent) => boolean) { xterm.keys = fn; }
+  input(data: string, user: boolean) { if (user) xterm.data(data); }
   dispose() { xterm.dispose(); }
 } }));
 vi.mock("@xterm/addon-fit", () => ({ FitAddon: class { fit() {} } }));
@@ -56,6 +58,42 @@ it("opens on Ctrl+J, preserves input order, hides without closing, and explicitl
   await flush();
   expect(terminal.close).toHaveBeenCalledWith("p","s");
   expect(document.querySelector(".terminal-status")?.textContent).toBe("Closed");
+});
+it("sends the ordinary terminal Ctrl+C byte when WebKit omits the Latin keyCode", async () => {
+  const terminal = client(); await mount(terminal); shortcut(); await flush(); await flush();
+  const base = {
+    type: "keydown", key: "с", code: "KeyC", ctrlKey: true, isTrusted: true, keyCode: 0,
+    getModifierState: () => false, preventDefault: vi.fn(), stopPropagation: vi.fn(),
+  };
+  const key = (overrides: Partial<KeyboardEvent> = {}) => ({ ...base, ...overrides }) as KeyboardEvent;
+  expect(xterm.keys(key())).toBe(false);
+  await flush();
+  expect(terminal.write).toHaveBeenCalledExactlyOnceWith("p", "s", "\x03");
+  expect(base.preventDefault).toHaveBeenCalledOnce();
+  expect(base.stopPropagation).toHaveBeenCalledOnce();
+  for (const extra of [{ keyCode: 67 }, { isTrusted: false }, { ctrlKey: false }, { shiftKey: true }, { isComposing: true }, { type: "keyup" }]) {
+    expect(xterm.keys(key(extra))).toBe(true);
+  }
+  expect(terminal.write).toHaveBeenCalledTimes(1);
+});
+
+it("keeps an initialized terminal in an older project tab, even with its panel hidden", async () => {
+  const terminal = client();
+  await mount(terminal); shortcut(); await flush(); await flush();
+  const screen = document.querySelector(".terminal-screen");
+  expect(screen).not.toBeNull();
+  shortcut(); await flush();
+  for (let n = 0; n < 4; n++) {
+    document.querySelector<HTMLButtonElement>('button[aria-label="New tab"]')!.click();
+    await flush();
+  }
+  expect(screen?.closest(".ws-pane[data-parked]")).not.toBeNull();
+  expect(xterm.dispose).not.toHaveBeenCalled();
+  document.querySelector<HTMLButtonElement>(".ws-tab-name")!.click(); await flush();
+  shortcut(); await flush();
+  expect(document.querySelector(".ws-pane:not([data-parked]) .terminal-screen")).toBe(screen);
+  expect(terminal.open).toHaveBeenCalledTimes(1);
+  expect(terminal.close).not.toHaveBeenCalled();
 });
 it("ignores a stale input refusal after an explicit close", async () => {
   const terminal = client();

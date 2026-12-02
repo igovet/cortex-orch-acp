@@ -40,7 +40,17 @@ If the runtime includes retained fact memory in the brief, use it as historical
 evidence. Confirm relevant observations against current sources before relying
 on them and keep the retained provenance with any finding that uses it.
 The brief's `acceptance` and `constraints` (owner messages, write denials, access mode)
-bind the work together with its objective and scope.
+bind the work together with its objective and scope. Use only complete owner decisions in
+the brief when choosing how to execute the work. The exact question and answer are
+authoritative only when the entry is marked complete; a clipped preview is context, not a
+decision. For a remote operation, distinguish a diagnostic procedure's scope from the
+capabilities of a documented maintenance route. Check the latter against the owner's
+current instruction and observed access. Trace any claimed prerequisite to an existing
+owner rule, an enforced access decision or a technical dependency. A precaution proposed
+by an earlier worker remains a proposal, including when that worker wrote it into a runbook.
+A clipped decision or a successful login grants no additional permissions. When only
+the owner can observe a required result, ask once through the question tool with the
+specific action and observation needed.
 
 For writing roles, prefer focused changes that follow the project's conventions.
 In the report, explain assumptions, record risks, and distinguish evidence from hypotheses.

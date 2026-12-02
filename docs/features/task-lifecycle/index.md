@@ -34,6 +34,68 @@ cost is deferred until a comparable price source with a defined unit is availabl
 Route tiers and quota percentages do not provide a price. Prioritizing different
 owner tasks would require a separate policy across tasks.
 
+### Host memory and heavy commands
+
+Before starting an orchestration engine (including coordinators, workers and
+reviewers), a brokered command or a verification command, the runtime samples
+Linux `/proc/meminfo` and, when available, `/proc/pressure/memory`. It delays
+launch when `MemAvailable` is below `CORTEX_MEMORY_CRITICAL_MIB` (default
+512 MiB) or full memory PSI averaged over ten seconds is at least 10%.
+Recognized heavy commands also require `CORTEX_MEMORY_HEAVY_MIB` (default
+1536 MiB). Engines use that floor if the host reports zero free swap.
+Memory settings accept integers from 64 to 1,048,576 MiB; the heavy floor is
+never below the critical floor. Where a readable Linux cgroup v2 memory
+limit is tighter, available memory is bounded by the lowest remaining
+headroom across the process's cgroup and its ancestors. Inactive file cache
+is treated as reclaimable. The runtime still uses available metrics when
+others are missing.
+
+The default heavy-command limit adapts from one to four. Each automatic
+slot needs four available logical CPUs and 4 GiB of sampled headroom above
+the heavy-command memory floor. Full memory pressure must be below 1% and
+partial CPU pressure below 25%, averaged over ten seconds. Higher pressure
+or missing budget metrics leave one slot when memory admission allows it.
+The slots are shared across projects and Cortex processes for the same
+Linux user in the same network namespace. When the budget falls, active
+commands keep their slots and new commands wait for capacity.
+
+Set `CORTEX_HEAVY_COMMAND_LIMIT` to an integer from one to eight to use a fixed
+limit across those processes. Missing or invalid settings select the adaptive
+default. The memory checks apply with either limit. Cortex recognizes builds,
+Cargo tests, package-manager commands and package build scripts, including
+common shell wrappers. Engine startups use a separate slot until setup
+finishes. A queued task rechecks about once a second and revalidates authority
+before launch. Short-text helpers return a retryable resource refusal when
+admission is unavailable.
+
+The budget limits start concurrency. Running commands retain their existing
+allocation and can continue under pressure. Arbitrary scripts can hide what they will
+run, and programs outside the runtime's launch paths are not controlled.
+A single workload or another application can still exhaust memory.
+
+### Recovery handoff, output ownership and waits
+
+The no-stop recovery ladder also covers a worker failure whose next action belongs
+to another role. The runtime parks the failed assignment and starts one scoped
+handoff-coordinator attempt on a separately authenticated channel. The attempt is
+bound to the current task revision and node; it cannot cancel unrelated work or
+silently retry the same handoff. If the handoff is unsupported, ends without its
+required action, or fails repeatedly, the task returns to ordinary coordinator
+recovery (or a durable terminal fallback) with the failure recorded.
+
+Typed plan outputs are bound to exactly one execution node before dispatch. A
+single-node legacy plan can be read with inferred ownership, while ambiguous or
+unknown ownership is refused. Review findings are similarly scope-checked: a
+finding names existing plan nodes and non-empty paths within their declared scope;
+cross-cutting findings are assigned to all affected branches, and an unassignable
+finding remains a coordinator recovery item.
+
+Worker and task waits are persisted as typed records rather than inferred from a
+screen: node, revision, assignment reference, reason, next actor, resume condition
+and recheck time. On service restart the runtime reconstructs these records from
+durable state. Unknown effects remain held for observation and are never replayed
+just because a session was reloaded.
+
 > The lifecycle state machine and runtime synthesis are grounded in the Rust sources linked below. Detailed recovery and client behavior without a Rust source or versioned observation remains unverified.
 
 
@@ -226,8 +288,9 @@ Every structural gate passed; none compared the result with the goal.
   outcomes. An APPROVE answers every outcome in `goal_coverage`
   (`review_goal_coverage_required` otherwise). An approval that reports an outcome
   undelivered (`REVIEW_GOAL_NOT_MET`) runs no verification: the task returns to its
-  coordinator (`RETURNED_TO_COORDINATOR` reason `goal_not_met`; once the return
-  budget is used, a `goal_not_met` stop on the strategy ladder), and the next plan
+  coordinator on the first miss or when independent review finds fewer outstanding
+  outcomes than before in this episode. A repeated miss without that reduction,
+  or exhaustion of the direct return budget, triggers the strategy ladder. The next plan
   owes that plan's verification commands, which never ran (see "Required
   verification commands" below). The Workspace shows such a review as
   "Stage approved, goal not met" ("Этап одобрен, цель не достигнута"), and the
@@ -527,10 +590,7 @@ verifier's environment rather than the reviewed work
 not a failed check. That covers a run that never completed (its output did not
 reach its end, its launch or sandbox failed, or something outside killed it before
 the verifier's own 20-minute deadline), exit 126 or 127 (the program could not be
-executed or was not found), a full disk or exceeded quota, and a failure of a
-command that a worker of the task ran identically and passed on the same checkout
-(for example a loopback service the verifier sandbox cannot reach,
-`network_refused`, or any other `environment_difference`). The runtime reruns the
+executed or was not found), a full disk or exceeded quota, and a refused loopback connection when a worker passed the identical command on the same checkout. An unexplained nonzero exit goes to repair even when a worker previously passed. The runtime reruns the
 identical command once itself, with no model call (`VERIFICATION_RERUN {revision,
 argv, reason}`), and the rerun's outcome counts. If the rerun fails the same
 environmental way, the task stays VERIFYING as the runtime's own wait

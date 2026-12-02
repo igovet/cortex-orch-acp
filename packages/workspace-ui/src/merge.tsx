@@ -1,5 +1,5 @@
 import { createMemo, createSignal, createUniqueId, For, Show } from "solid-js";
-import { capabilityOf, type BlockChoice, type CodeSide, type ConflictBlock, type ConflictFile, type MergeState, type Task } from "@cortex/workspace-domain";
+import { acceptedVersionSuffix, capabilityOf, type BlockChoice, type CodeSide, type ConflictBlock, type ConflictFile, type MergeState, type Task } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
 import { Code, GitLetter } from "./diff";
 import { createTicker } from "./freshness";
@@ -213,7 +213,7 @@ export function ReadyPanel(props: { m: SessionModel; route: TaskRoute }) {
       </div>
     </Show>
     <Show when={t().status === "ready_to_merge" && !contained() && !same() && t().acceptance}>{a => <div class="rcard">
-      <div class="rcard-h"><I n="merge" s={14} class="st-merge" />Ready to merge<span class="r">Accepted v{a().version} {a().automatic ? "automatically" : "by you"}{a().at != null ? `, ${clock(a().at!)}` : ""}</span></div>
+      <div class="rcard-h"><I n="merge" s={14} class="st-merge" />Ready to merge<span class="r">Accepted{acceptedVersionSuffix(a())} {a().automatic ? "automatically" : "by you"}{a().at != null ? `, ${clock(a().at!)}` : ""}</span></div>
       <div class="rcard-b"><ResultText text={t().result?.summary} /><Show when={view().sprint && dependents().length > 0}> This task is part of the {view().sprint!.description} sprint, and <A class="lnk" to={{ name: "task", machine: view().machine.id, task: dependents()[0].id }}>{dependents()[0].title}</A> depends on its checked result. The queue does not wait for a merge.</Show></div>
       <Outcomes checks={t().result?.checks ?? []} />
       <Show when={t().integration?.method === "pr"}><CreatedPrRow task={t()} /></Show>

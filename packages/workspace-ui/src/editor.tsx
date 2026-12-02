@@ -1,7 +1,8 @@
 import { createEffect, createMemo, on, onCleanup } from "solid-js";
-import { defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory } from "@codemirror/commands";
+import { defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory, undo, redo, selectAll } from "@codemirror/commands";
+import { shortcutKey } from "./markdown-field";
 import { bracketMatching, HighlightStyle, indentOnInput, LanguageDescription, LanguageSupport, StreamLanguage, syntaxHighlighting, type StreamParser } from "@codemirror/language";
-import { search, searchKeymap } from "@codemirror/search";
+import { openSearchPanel, search, searchKeymap } from "@codemirror/search";
 import { Annotation, Compartment, RangeSet, EditorState, RangeSetBuilder, StateEffect, StateField, Transaction, type Extension, type TransactionSpec } from "@codemirror/state";
 import { Decoration, drawSelection, EditorView, gutter, GutterMarker, keymap, lineNumbers, type DecorationSet } from "@codemirror/view";
 import type { CodeLspDiagnostic, CodeLspPosition } from "@cortex/workspace-contract";
@@ -196,6 +197,16 @@ export default function CodeEditor(props: { buffer: FileBuffer; locked: boolean;
   const commands = keymap.of([{ key: "Mod-s", preventDefault: true, run: () => { keep.shown?.onSave(); return true; } }, { key: "F12", run: v => keep.shown?.definition(positionOf(v, v.state.selection.main.head)) ?? false }, ...defaultKeymap, ...historyKeymap, ...searchKeymap, indentWithTab]);
 
   const navigation = EditorView.domEventHandlers({
+    keydown(event, v) {
+      if (event.defaultPrevented || !(event.ctrlKey || event.metaKey) || event.altKey) return false;
+      const key = shortcutKey(event);
+      if (!key || key === event.key.toLowerCase()) return false;
+      if (key === "z") return (event.shiftKey ? redo : undo)(v);
+      if (key === "y" && !event.shiftKey) return redo(v);
+      if (key === "a" && !event.shiftKey) return selectAll(v);
+      if (key === "f" && !event.shiftKey) return openSearchPanel(v);
+      return false;
+    },
     mousedown(event, v) {
       if (!(event.ctrlKey || event.metaKey) || event.button !== 0) return false;
       const at = v.posAtCoords({ x: event.clientX, y: event.clientY });

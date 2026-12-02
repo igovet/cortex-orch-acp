@@ -9,6 +9,18 @@ permission bridge and binding registry, capacity, delivery ledger, questions and
 
 A worker that ends its turn after receiving a pending command reply or a `command_not_settled` refusal can receive up to two same-session follow-ups. Workspace waits for the supervised commands identified on that attempt and supplies their final receipts. This also covers a command that settles between the pending reply and the end of the turn. The command supervisor retains its original deadline. Missing terminal evidence blocks continuation.
 
+`command_wait` can also read a settled command receipt on the same channel,
+including a host command that ran without supervised waiting. It does not
+launch or restart anything. A nonzero exit is a recorded exit; a timeout, stop
+or signal is an incomplete command outcome. Both can be returned by a successful
+wait. A live host command still requires supervised waiting to park a worker.
+
+Host command receipts distinguish a deadline (`timeout`) from a process-wait
+error (`wait_failed`). When the broker observes a signal ending the command,
+it records `process_signalled` and the signal number. None of these outcomes
+proves that the command had no effects; reconcile the receipt and current state
+before considering another run.
+
 ## Closing a task with conflicting records
 
 Workspace shows **Not confirmed** when its saved execution records disagree.

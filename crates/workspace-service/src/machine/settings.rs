@@ -119,15 +119,27 @@ impl Lock {
         code: &'static str,
         message: &'static str,
     ) -> Result<Self> {
+        Self::new(state, name)?.named(state, name, code, message)
+    }
+    pub fn try_long(
+        state: &Path,
+        name: &str,
+        code: &'static str,
+        message: &'static str,
+    ) -> Result<Option<Self>> {
+        Self::try_new(state, name)?
+            .map(|lock| lock.named(state, name, code, message))
+            .transpose()
+    }
+    fn named(mut self, state: &Path, name: &str, code: &'static str, message: &'static str) -> Result<Self> {
         debug_assert!(LONG_CODES.contains(&code));
-        let mut lock = Self::new(state, name)?;
         let note = note_path(state, name);
         write_json(
             &note,
             &json!({"pid":std::process::id(),"code":code,"message":message}),
         )?;
-        lock.1 = Some(note);
-        Ok(lock)
+        self.1 = Some(note);
+        Ok(self)
     }
     /// The lock if it is free now; `None` while another holder has it. Never waits.
     pub fn try_new(state: &Path, name: &str) -> Result<Option<Self>> {

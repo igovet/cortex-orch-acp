@@ -3,9 +3,11 @@ import { refOf } from "./attachment-reference";
 import { createSignal } from "solid-js";
 import { render } from "solid-js/web";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { emptyWorkspace, LOCAL_MACHINE_ID, type Message, type ReviewComment, type Task, type WorkspaceCommand } from "@cortex/workspace-domain";
+import { emptySession, emptyWorkspace, LOCAL_MACHINE_ID, type Message, type ReviewComment, type Task, type Worker, type WorkspaceCommand } from "@cortex/workspace-domain";
 import { Workspace } from "../src";
 import { Composer } from "../src/composer";
+import { MAX_ATTACHMENT_BYTES, MAX_TEXT_CHARACTERS, PASTE_ATTACH_CHARS } from "../src/attachments";
+import { MIRROR_MAX_CHARS } from "../src/markdown-field";
 import { COPY } from "../src/copy";
 import { WsContext, type Ws } from "../src/ctx";
 import { Diff } from "../src/diff";
@@ -14,7 +16,7 @@ import { createRealPort } from "../src/port/real";
 import { sessionModel } from "../src/session-model";
 import { createSettingsState } from "../src/settings-state";
 import { createWorkspaceStore } from "../src/store";
-import { capabilitiesWire, draftTask, flush, scriptedPort, scriptedTransport, snapshot, stoppedMerge, wireDecision, wireTask } from "./support";
+import { capabilitiesWire, draftTask, flush, projection, scriptedPort, scriptedTransport, snapshot, stoppedMerge, wireDecision, wireTask, withTask } from "./support";
 
 const OFFERED = ["capabilities.get", "project.snapshot", "tasks.create", "tasks.start", "decisions.list", "decisions.answer", "results.get", "executions.get", "history.page"];
 const png = { name: "clip.png", mimeType: "image/png", data: btoa("fixture png") };
@@ -132,6 +134,152 @@ describe("pasting into a form", () => {
     expect(alertText()).toBe("");
   });
 
+  it("attaches a large pasted text as a plain-text file, with its size, and leaves a note so the message can be sent", async () => {
+    const s = machine();
+    await open(s, NEW_TASK);
+    const long = "a line of a log\n".repeat(900);
+    const event = paste(field("Describe the task"), { types: ["text/plain"], text: long });
+    await settled();
+    expect(event.defaultPrevented).toBe(true);
+    const chip = $(".composer .ws-att")!;
+    expect(chip.textContent).toContain("pasted-text-1.txt");
+    expect(chip.querySelector(".ws-att-size")?.textContent).toBe("14 KB");
+    expect(field("Describe the task").value).toBe("See the attached file pasted-text-1.txt.");
+    // The file body is the pasted text, saved through the ordinary attachment upload, so the engine receives it as text.
+    const upload = machineCalls(s, "product.attachment").find(p => p.action === "upload")!;
+    const [saved] = upload.files as { name: string; mimeType: string; data: string }[];
+    expect(saved.name).toBe("pasted-text-1.txt");
+    expect(saved.mimeType).toBe("text/plain");
+    expect(Buffer.from(saved.data, "base64").toString("utf8")).toBe(long);
+    expect(alertText()).toBe("");
+  });
+
+  it("keeps exactly 4,000 code points inline and attaches the next character", async () => {
+    const s = machine();
+    await open(s, NEW_TASK);
+    const box = field("Describe the task"), boundary = "😀".repeat(4_000);
+    expect(paste(box, { types: ["text/plain"], text: boundary }).defaultPrevented).toBe(false);
+    const long = boundary + "\n";
+    expect(paste(box, { types: ["text/plain"], text: long }).defaultPrevented).toBe(true);
+    await settled();
+    const [saved] = machineCalls(s, "product.attachment").find(p => p.action === "upload")!.files as typeof png[];
+    expect(saved.name).toBe("pasted-text-1.txt");
+    expect(Buffer.from(saved.data, "base64").toString("utf8")).toBe(long);
+  });
+
+  it("attaches text beyond the message limit without changing existing text", async () => {
+    const s = machine();
+    await open(s, NEW_TASK);
+    fill("Describe the task", "Existing text");
+    const long = "x".repeat(500_001);
+    const event = paste(field("Describe the task"), { types: ["text/plain"], text: long });
+    await settled();
+    expect(event.defaultPrevented).toBe(true);
+    expect(field("Describe the task").value).toBe("Existing text");
+    const upload = machineCalls(s, "product.attachment").find(p => p.action === "upload")!;
+    const [saved] = upload.files as { name: string; mimeType: string; data: string }[];
+    expect(saved.mimeType).toBe("text/plain");
+    expect(Buffer.from(saved.data, "base64").toString("utf8")).toBe(long);
+  });
+
+  it("refuses a large paste when all attachment slots are occupied", async () => {
+    const s = machine();
+    await open(s, NEW_TASK);
+    pick(document, Array.from({ length: 8 }, (_, i) => new File(["x"], `file-${i}.txt`, { type: "text/plain" })));
+    await settled();
+    fill("Describe the task", "Existing text");
+    const long = "x".repeat(PASTE_ATTACH_CHARS + 1) + "\r\n";
+    const event = paste(field("Describe the task"), { types: ["text/plain"], text: long });
+    await settled();
+    expect(event.defaultPrevented).toBe(true);
+    expect(field("Describe the task").value).toBe("Existing text" + long.replace(/\r\n/g, "\n"));
+    expect(alertText()).toContain("all 8 attachment slots are occupied");
+    expect(document.querySelectorAll(".composer .ws-att")).toHaveLength(8);
+    expect([...document.querySelectorAll("button")].some(b => b.textContent?.includes("save the pasted text to this checkout"))).toBe(false);
+    button("Save draft").click();
+    await settled();
+    expect(calls(s, "tasks.create")).toHaveLength(0);
+    $<HTMLElement>('[aria-label="Remove file-0.txt"]')!.click();
+    button("Save draft").click();
+    await settled();
+    expect(calls(s, "tasks.create")).toHaveLength(0);
+    button("attach the pasted text").click();
+    await settled();
+    expect(field("Describe the task").value).toBe("Existing text");
+    expect(document.querySelectorAll(".composer .ws-att")).toHaveLength(8);
+    expect(document.querySelector(".composer .ws-atts")?.textContent).toContain("pasted-text-1.txt");
+    const upload = machineCalls(s, "product.attachment").filter(p => p.action === "upload").at(-1)!;
+    expect(Buffer.from((upload.files as typeof png[])[0].data, "base64").toString("utf8")).toBe(long);
+  });
+
+  it("keeps what is already written, numbers a second pasted file, and shows the text when the chip is opened", async () => {
+    const s = machine();
+    await open(s, NEW_TASK);
+    fill("Describe the task", "Find the failure in this log");
+    const first = "first ".repeat(PASTE_ATTACH_CHARS), second = "second ".repeat(PASTE_ATTACH_CHARS);
+    paste(field("Describe the task"), { types: ["text/plain"], text: first });
+    await settled();
+    paste(field("Describe the task"), { types: ["text/plain"], text: second });
+    await settled();
+    expect(field("Describe the task").value).toBe("Find the failure in this log");
+    expect([...document.querySelectorAll(".composer .ws-att")].map(e => e.querySelector(".trunc")?.textContent)).toEqual(["pasted-text-1.txt", "pasted-text-2.txt"]);
+    $<HTMLElement>('[aria-label="Open pasted-text-2.txt"]')!.click();
+    await settled();
+    const shown = $<HTMLElement>("dialog[open] .ws-attachment-text")!;
+    expect(shown.textContent).toBe(second.slice(0, 20_000));
+    expect($("dialog[open] .ws-attachment-note")?.textContent).toContain("first 20,000 characters");
+    // Removing the chip removes the file; the field keeps its text.
+    $<HTMLElement>("dialog[open] .ws-attachment-close")!.click();
+    $<HTMLElement>('[aria-label="Remove pasted-text-1.txt"]')!.click();
+    expect([...document.querySelectorAll(".composer .ws-att .trunc")].map(e => e.textContent)).toEqual(["pasted-text-2.txt"]);
+  });
+
+  it("leaves a short paste inline and reports when a large paste cannot be attached", async () => {
+    const s = machine();
+    await open(s, NEW_TASK);
+    const under = paste(field("Describe the task"), { types: ["text/plain"], text: "x".repeat(PASTE_ATTACH_CHARS) });
+    const text = "é".repeat(MAX_ATTACHMENT_BYTES / 2) + "x";
+    const huge = paste(field("Describe the task"), { types: ["text/plain"], text });
+    await settled();
+    expect(under.defaultPrevented).toBe(false);
+    expect(huge.defaultPrevented).toBe(true);
+    expect(field("Describe the task").value).toBe(text);
+    expect(alertText()).toContain("4,194,305 bytes");
+    expect(alertText()).toContain("4,194,304 bytes total");
+    button("Save draft").click();
+    await settled();
+    expect(calls(s, "tasks.create")).toHaveLength(0);
+    expect(field("Describe the task").value).toBe(text);
+    expect($(".composer .ws-att")).toBeNull();
+    dispose?.(); document.body.innerHTML = "";
+    const off = machine({ attachments: false });
+    await open(off, NEW_TASK);
+    const refused = paste(field("Describe the task"), { types: ["text/plain"], text: "x".repeat(PASTE_ATTACH_CHARS * 2) });
+    await settled();
+    expect(refused.defaultPrevented).toBe(true);
+    expect(field("Describe the task").value).toBe("x".repeat(PASTE_ATTACH_CHARS * 2));
+    expect(alertText()).toContain("Attachments are not available");
+    expect($(".composer .ws-att")).toBeNull();
+  });
+
+  it("takes a very long typed text whole: past the old 32,000 characters, shown as plain text without the Markdown layer", async () => {
+    const s = machine();
+    await open(s, NEW_TASK);
+    const long = `${"word ".repeat(40_000)}end`;
+    expect(long.length).toBeGreaterThan(MIRROR_MAX_CHARS);
+    fill("Describe the task", long);
+    await settled();
+    expect(field("Describe the task").value).toBe(long);
+    expect($(".mc-field")?.hasAttribute("data-large")).toBe(true);
+    expect($(".mc-field .mc-mirror")?.childElementCount).toBe(0);
+    expect(alertText()).toBe("");
+    // Shortened, the Markdown layer returns.
+    fill("Describe the task", "short **text**");
+    await settled();
+    expect($(".mc-field")?.hasAttribute("data-large")).toBe(false);
+    expect($(".mc-field .mc-mirror")?.childElementCount).toBeGreaterThan(0);
+  });
+
   it("says so when a non-text paste has no image, and clears the message on the next good attach", async () => {
     const s = machine();
     await open(s, NEW_TASK);
@@ -193,6 +341,38 @@ describe("invalid files", () => {
 });
 
 describe("the new task and new sprint forms", () => {
+  it.each([
+    [NEW_TASK, "Describe the task", "Save draft"],
+    [NEW_SPRINT, "Describe the sprint", "Start planning"],
+    [TASK, "Message", "Send message now"],
+  ])("moves oversized typed text into a file at submission on %s", async (path, label, action) => {
+    const s = machine();
+    await open(s, path);
+    const long = "x".repeat(MAX_TEXT_CHARACTERS) + "😀\n";
+    fill(label, long);
+    expect(field(label).value).toBe(long);
+    expect(machineCalls(s, "product.attachment").filter(p => p.action === "upload")).toHaveLength(0);
+    button(action).click();
+    await settled();
+    const [saved] = machineCalls(s, "product.attachment").find(p => p.action === "upload")!.files as typeof png[];
+    expect(saved).toMatchObject({ name: "pasted-text-1.txt", mimeType: "text/plain" });
+    expect(Buffer.from(saved.data, "base64").toString("utf8")).toBe(long);
+    const sent = path === NEW_TASK ? (calls(s, "tasks.create")[0]?.message as { payload: Sent }).payload
+      : path === NEW_SPRINT ? machineCalls(s, "product.sprint").find(p => p.action === "create")
+      : calls(s, "executions.prompt")[0]?.message;
+    expect(sent).toMatchObject({ [path === TASK ? "text" : "description"]: "See the attached file pasted-text-1.txt.", attachments: [refOf(saved)] });
+  });
+
+  it("sends a 32,001-character typed description intact without a file", async () => {
+    const s = machine();
+    await open(s, NEW_TASK);
+    const long = "x".repeat(32_001);
+    fill("Describe the task", long);
+    button("Save draft").click();
+    await settled();
+    expect(calls(s, "tasks.create")[0].message).toMatchObject({ payload: { description: long } });
+    expect(machineCalls(s, "product.attachment").filter(p => p.action === "upload")).toHaveLength(0);
+  });
   it("creates a task with what was pasted", async () => {
     const s = machine({ nativeClipboard: [png] });
     await open(s, NEW_TASK);
@@ -286,6 +466,23 @@ describe("attachment overlay", () => {
     expect(edit.open).toBe(true);
     expect(document.activeElement).toBe(chip);
     expect(field("Task description").value).toBe("Unsaved edit");
+  });
+
+  it("moves an oversized saved-task edit into a file when saving", async () => {
+    const s = machine({ started: false });
+    await open(s, TASK);
+    button("Task actions").click();
+    $<HTMLButtonElement>('[data-task-action="edit"]')!.click();
+    await settled();
+    const value = "x".repeat(MAX_TEXT_CHARACTERS) + "\n😀";
+    fill("Task description", value);
+    button("Save changes").click();
+    await settled();
+    const [saved] = machineCalls(s, "product.attachment").find(p => p.action === "upload")!.files as typeof png[];
+    expect(Buffer.from(saved.data, "base64").toString("utf8")).toBe(value);
+    expect(machineCalls(s, "product.task").find(c => c.action === "edit")).toMatchObject({
+      payload: { description: "See the attached file pasted-text-1.txt.", attachments: [refOf(saved)] },
+    });
   });
 
   it("does not render non-raster attachments, but still offers an explicit save", async () => {
@@ -457,6 +654,21 @@ describe("after sending", () => {
 });
 
 describe("every message form sends its files", () => {
+  it("moves oversized typed answer text to a file without losing the chosen option", async () => {
+    const s = machine({ decisions: [wireDecision({ prompt: "Which build?", options: [{ optionId: "o", label: "Nightly" }] })] });
+    await open(s, TASK);
+    optionOf("Nightly").click();
+    const value = " " + "x".repeat(MAX_TEXT_CHARACTERS) + "\n😀 ";
+    fill("Your answer", value);
+    button("Send answer").click();
+    await settled();
+    const [saved] = machineCalls(s, "product.attachment").find(p => p.action === "upload")!.files as typeof png[];
+    expect(Buffer.from(saved.data, "base64").toString("utf8")).toBe(value);
+    expect(calls(s, "decisions.answer")[0].message).toMatchObject({ payload: { answers: [
+      { optionId: "o", text: "Nightly\n\nSee the attached file pasted-text-1.txt.", attachments: [refOf(saved)] },
+    ] } });
+  });
+
   it("a task question's free-form answer, over several lines, carries its files", async () => {
     const s = machine({ decisions: [wireDecision({ prompt: "Which build?" })] });
     await open(s, TASK);
@@ -591,6 +803,54 @@ describe("every message form sends its files", () => {
     expect($(".dock .composer .ws-att")).toBeNull();
   });
 
+  it("a capable worker route receives the exact large paste as an attachment", async () => {
+    const worker = { id: "w1", taskId: "task-1", executionId: "e", role: "Builder", status: "working", lane: "execution", goal: "Build", now: null, waitsFor: null, scope: [], route: null, attempt: null, elapsedMs: null, runningSince: null, context: null, usage: null, activity: [], result: null };
+    const s = machine({ workers: [worker] });
+    await open(s, `${TASK}/workers/w1`);
+    const value = "é".repeat(PASTE_ATTACH_CHARS + 1) + "\r\n";
+    expect(paste(field("Message Builder"), { types: ["text/plain"], text: value }).defaultPrevented).toBe(true);
+    await settled();
+    const [saved] = machineCalls(s, "product.attachment").find(p => p.action === "upload")!.files as typeof png[];
+    expect(Buffer.from(saved.data, "base64").toString("utf8")).toBe(value);
+    button("Send to Builder").click();
+    await settled();
+    expect(calls(s, "executions.control").map(c => c.message)).toContainEqual(expect.objectContaining({ action: "worker_message", workerId: "w1", attachments: [refOf(saved)] }));
+  });
+
+  it("keeps a native worker's large paste, then moves it to the task composer only on request", async () => {
+    const worker: Worker = { id: "w1", taskId: "t", executionId: "e", role: "Builder", status: "working", lane: "execution", goal: "Build", now: null, waitsFor: null, scope: [], route: null, attempt: null, elapsedMs: null, runningSince: null, context: null, usage: null, activity: [], result: null };
+    const state = withTask(emptyWorkspace(), "Live");
+    state.machines[0].connection = "connected";
+    Object.assign(state.tasks[0], { status: "working", process: "live", executionId: "e" });
+    state.workers = [worker]; state.sessions = [emptySession("t")];
+    const s = scriptedPort({ capabilities: { everything: false, operations: ["workspace.attachments", "workspace.worker_messages", "workspace.send_message"] } });
+    history.replaceState(null, "", `/m/${LOCAL_MACHINE_ID}/t/t/workers/w1`);
+    dispose = render(() => <Workspace port={s.port} />, document.body.appendChild(document.createElement("div")));
+    await settled(); s.emit(projection("1", state)); await settled();
+    const short = "short inline message";
+    fill("Message Builder", short);
+    button("Send to Builder").click();
+    await settled();
+    expect(s.commands.map(c => c.payload)).toContainEqual(expect.objectContaining({ type: "send_message", workerId: "w1", text: short, attachments: [] }));
+    const value = "é".repeat(PASTE_ATTACH_CHARS + 1);
+    expect(paste(field("Message Builder"), { types: ["text/plain"], text: value }).defaultPrevented).toBe(true);
+    expect(field("Message Builder").value).toBe(value);
+    button("Send to Builder").click();
+    await settled();
+    expect(s.commands).toHaveLength(1);
+    button("Move text to task message").click();
+    await settled();
+    expect($('[aria-label="Task composer"] .ws-att')?.textContent).toContain("pasted-text-1.txt");
+    expect(s.commands).toHaveLength(1);
+    button("Send message now").click();
+    await settled();
+    const sent = s.commands[1]?.payload as Extract<WorkspaceCommand, { type: "send_message" }>;
+    expect(sent).toMatchObject({ type: "send_message", taskId: "t", text: "See the attached file pasted-text-1.txt." });
+    expect(sent.workerId).toBeUndefined();
+    const [saved] = sent.attachments as typeof png[];
+    expect(Buffer.from(saved.data, "base64").toString("utf8")).toBe(value);
+  });
+
   it("a message to one worker carries its files", async () => {
     const worker = { id: "w1", taskId: "task-1", executionId: "e", role: "Builder", status: "working", lane: "execution", goal: "Build", now: null, waitsFor: null, scope: [], route: null, attempt: null, elapsedMs: null, runningSince: null, context: null, usage: null, activity: [], result: null };
     const s = machine({ workers: [worker] });
@@ -631,6 +891,21 @@ describe("dialogs and comments", () => {
     return { script, open: (d: WsDialog) => openDialog(d) };
   }
   const commandOf = (script: ReturnType<typeof scriptedPort>, type: WorkspaceCommand["type"]) => script.commands.map(c => c.payload as WorkspaceCommand).find(c => c.type === type) as unknown as { attachments?: { name: string }[] };
+
+  it.each(["request_changes", "add_comment"] as const)("moves oversized typed text into a file on %s", async kind => {
+    const h = mount();
+    if (kind === "request_changes") h.open({ kind: "changes", taskId: "t" });
+    else $<HTMLElement>('[aria-label="Comment on line 1"]')!.click();
+    await settled();
+    const value = "x".repeat(MAX_TEXT_CHARACTERS) + "\n😀";
+    fill(kind === "request_changes" ? "What should change" : "Comment", value);
+    button(kind === "request_changes" ? "Send and reopen" : "Save comment").click();
+    await settled();
+    const command = commandOf(h.script, kind);
+    expect(command).toMatchObject({ text: "See the attached file pasted-text-1.txt.", attachments: [{ name: "pasted-text-1.txt", mimeType: "text/plain" }] });
+    const [saved] = command.attachments as typeof png[];
+    expect(Buffer.from(saved.data, "base64").toString("utf8")).toBe(value);
+  });
 
   it("request changes sends its files", async () => {
     const h = mount();
@@ -759,7 +1034,7 @@ describe("dialogs and comments", () => {
     await settled();
     h.script.receipt();
     await settled();
-    expect([...dock().querySelectorAll(".composer .ws-att")].map(e => e.textContent)).toEqual(["clip.png", "other.txt"]);
+    expect([...dock().querySelectorAll(".composer .ws-att")].map(e => e.querySelector(".trunc")?.textContent)).toEqual(["clip.png", "other.txt"]);
     $<HTMLElement>('.composer [aria-label="Remove other.txt"]')!.click();
     await settled();
     button("Send message now").click();

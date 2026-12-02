@@ -9,6 +9,8 @@ pub mod stall;
 mod attachments;
 #[cfg(feature = "desktop")]
 mod desktop;
+#[cfg(any(feature = "desktop", test))]
+mod keyboard;
 #[cfg(feature = "desktop")]
 mod notification;
 #[cfg(feature = "desktop")]

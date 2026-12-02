@@ -790,6 +790,11 @@ project-relative path, converted to SQL `LIKE`), `name_pattern` or
 `qn_pattern` (case-insensitive regular expressions), and a model sent a regex
 `file_pattern` that silently matched nothing. The gateway adds those three
 descriptions; a description the server supplies itself is never replaced.
+The bundled 0.12.1 server exposes graph queries. For text search, use
+`rg` or `grep` through the channel's `command_run` in the task checkout.
+This server release's `search_code` uses the host's shared `/tmp` for scratch,
+outside its private writable directory, so Cortex omits it from the bundled
+tool list.
 
 As additional MCP servers are configured, keep the Codex-visible
 set bounded to those required for the assignment. Cortex filters whole servers

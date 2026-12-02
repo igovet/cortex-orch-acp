@@ -10,6 +10,13 @@ it.each(["mcp__cortex__outside_write","mcp.cortex.project_mkdir","mcp__codebase_
   expect(toolLabel(name)).toBe(presentToolSemantics({name}).label);
   expect(viewOfText(name).label).not.toMatch(/mcp[_.]/);
 });
+it.each(["mcp__cortex__steer_plan", "mcp.cortex.steer_plan"])("names %s as a plan amendment even with execute kind", title => {
+  const view = viewOfText(STEP_PREFIX + JSON.stringify({title, kind:"execute"}));
+  expect(view.label).toBe("Amend plan");
+  // Workspace's row kinds are file/command-specific; a plan action is neither.
+  expect(view.kind).toBe("other");
+  expect(presentToolSemantics({name:title,toolKind:"execute"}).kind).toBe("governance");
+});
 it("filters the actual operation, not just a friendly title, before rows, totals and failed counts",()=>{
   const hidden = {sequence:1,kind:"tool",text:"mcp__cortex__wait_agent",at:1,error:true,args:JSON.stringify({title:"Wait",kind:"read"})};
   const codeName = {...hidden,sequence:2,text:"Tool activity",code:"mcp__cortex__usage_update"};

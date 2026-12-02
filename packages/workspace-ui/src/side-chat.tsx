@@ -1,6 +1,8 @@
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show, useContext, type Accessor } from "solid-js";
 import { orderedEfforts, type SessionOptions, type SideChatEntry, type SideChatPort, type TaskSettings } from "@cortex/workspace-domain";
 import { autoGrow } from "./autogrow";
+import { exceedsTextLimit, PASTE_ATTACH_CHARS, textAtSelection } from "./attachments";
+import { moveSideChatText } from "./composer";
 import { useWs } from "./ctx";
 import { ScreenActive } from "./freshness";
 import { I, Pop, closePop } from "./kit";
@@ -67,6 +69,8 @@ export type SideChatProps = {
   title: string;
   note: string;
   viewport?: () => Viewport;
+  /** Explicitly stage text in the task conversation instead of asking the side chat. */
+  moveToTask?: (text: string, beforeMove: () => void) => string | undefined;
 };
 
 /**
@@ -130,15 +134,23 @@ export function SideChatPanel(props: SideChatProps) {
   const save = (patch: Partial<SideChatPlace>) => props.setPlace({ ...props.place(), ...patch });
   const collapse = () => save({ collapsed: true });
   const close = () => save({ open: false, collapsed: false });
+  // This route is read-only and accepts no files. The task message is a separate, explicit action.
+  const overLimit = () => exceedsTextLimit(text(), PASTE_ATTACH_CHARS);
+  const limitNotice = "Side chat accepts up to 4,000 characters and does not take files. Move longer text to the task conversation to attach it.";
+  const move = () => {
+    if (!props.moveToTask) return;
+    const reason = props.moveToTask(text(), () => { setText(""); close(); });
+    if (reason) setRefusal(reason);
+  };
   const send = async () => {
-    const question = text().trim();
-    if (!question || sending()) return;
+    const draft = text(), question = draft.trim();
+    if (!question || sending() || overLimit()) return;
     setSending(true); setRefusal(null);
     const task = props.taskId;
     try {
       const reply = await props.port.ask({ taskId: task, question, ...(model() ? { model: model() } : {}), ...(effort() ? { effort: effort() } : {}) });
       if (!alive || task !== props.taskId) return;
-      if (reply.ok) { setText(""); keep(reply.entry); if (reply.entry.state === "running") follow(reply.entry.id, task); }
+      if (reply.ok) { if (text() === draft) setText(""); keep(reply.entry); if (reply.entry.state === "running") follow(reply.entry.id, task); }
       else setRefusal(reply.message || "The question could not be asked.");
     } finally { setSending(false); }
   };
@@ -226,12 +238,20 @@ export function SideChatPanel(props: SideChatProps) {
           </Show>
         </div>
         <Show when={refusal()}>{why => <p class="sidechat-why" role="alert">{why()}</p>}</Show>
+        <Show when={overLimit()}><p class="sidechat-why" role="status">{limitNotice}</p></Show>
         <form class="sidechat-form" onSubmit={e => { e.preventDefault(); void send(); }}>
           <textarea ref={el => { field = el; autoGrow(el, text); }} class="inp" rows={2} aria-label="Side chat question" placeholder="Ask about this task" value={text()} onInput={e => setText(e.currentTarget.value)}
+            onPaste={e => {
+              const pasted = e.clipboardData?.getData("text/plain") ?? "";
+              if (!exceedsTextLimit(pasted, PASTE_ATTACH_CHARS)) return;
+              e.preventDefault();
+              setText(textAtSelection(e.currentTarget, pasted));
+            }}
             onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); void send(); } }} />
           <div class="sidechat-actions">
             <button type="button" class="btn btn-sm" aria-disabled={entries().length === 0 ? "true" : undefined} data-why={entries().length === 0 ? "Nothing to clear yet" : undefined} onClick={() => { if (entries().length) void clear(); }}>Clear</button>
-            <button type="submit" class="btn btn-primary btn-sm" aria-disabled={!text().trim() || sending() ? "true" : undefined} data-why={!text().trim() ? "Write a question first" : sending() ? "Sending…" : undefined}><I n="send" s={12} />Ask</button>
+            <Show when={overLimit() && props.moveToTask}><button type="button" class="btn btn-line btn-sm" onClick={move}>Move text to task message</button></Show>
+            <button type="submit" class="btn btn-primary btn-sm" aria-disabled={!text().trim() || sending() || overLimit() ? "true" : undefined} data-why={!text().trim() ? "Write a question first" : sending() ? "Sending…" : overLimit() ? limitNotice : undefined}><I n="send" s={12} />Ask</button>
           </div>
         </form>
         <Show when={!props.phone}><span class="sidechat-grip" aria-hidden="true" onPointerDown={pointer("size")} /></Show>
@@ -262,6 +282,7 @@ export function SideChat(props: { taskId: string; defaults: Accessor<Pick<TaskSe
     onCleanup(() => document.removeEventListener("keydown", onKey));
   });
   return <Show when={shown() && port()}>{p => <SideChatPanel taskId={props.taskId} port={p()} defaults={props.defaults}
+    moveToTask={(text, beforeMove) => moveSideChatText(ws, props.taskId, text, beforeMove)}
     options={() => ws.store.state().options} place={ws.panels.sideChat} setPlace={ws.panels.setSideChat}
     phone={ws.shell.kind === "phone"} title={ws.t("sideChat")} note={ws.t("sideChatNote")} />}</Show>;
 }

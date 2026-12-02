@@ -1,4 +1,4 @@
-import type { Ceiling, EngineKey, Machine, MachineConfig, McpPolicy, McpServer, Problem, Profile, ProfileSection, ProfileSections, RoutingRules, SurfaceKey, TaskSettings, UserDefaults } from "./types";
+import type { Ceiling, EngineKey, EngineSetup, Machine, MachineConfig, McpPolicy, McpServer, Problem, Profile, ProfileSection, ProfileSections, RoutingRules, SurfaceKey, TaskSettings, UserDefaults } from "./types";
 import { engineLabel, ENGINE_KEYS, orderedEfforts, resolveEffort } from "./catalog";
 import { pathMissing } from "./mcp";
 import { coordinatorAllowed, coordinatorEntry, modelLabel, notOffered, profileConstrained, type PreviewContext } from "./routing-rules";
@@ -28,6 +28,16 @@ export function capture(surfaces: MachineConfig["surfaces"], sessions: Record<st
 }
 export const sessionsOf = (machine: Machine) => Object.fromEntries(machine.connections.map(c => [c.id, c.sessions]));
 export const captureProfile = (machine: Machine) => capture(machine.config.surfaces, sessionsOf(machine));
+
+/** The phases of the service's automatic first-run engine setup that are still under way, so the engine's models are still to come. */
+const SETUP_UNDER_WAY: readonly string[] = ["downloading", "connecting", "refreshing_models"];
+/**
+ * Whether an engine's automatic setup (adapter download, native-account connection, first model list) is still running.
+ * Until it ends the machine offers no models, and that is not an answer: it is read again, not shown as unavailable.
+ * A phase that ended (`interrupted`, `setup_failed`, `login_required`, ...) is an answer and does not count.
+ */
+export const engineSetupUnderWay = (setup: Partial<Record<EngineKey, Pick<EngineSetup, "automaticPhase">>> | undefined): boolean =>
+  ENGINE_KEYS.some(engine => SETUP_UNDER_WAY.includes(setup?.[engine]?.automaticPhase ?? ""));
 
 /** Configured effort before narrowing to the particular model's advertised levels. */
 export function machineEffort(machine: Machine): string {

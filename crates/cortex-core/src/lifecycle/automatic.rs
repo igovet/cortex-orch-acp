@@ -548,7 +548,8 @@ fn evidence(db: &Connection, task: &str, revision: i64, reason: &str) -> CoreRes
           'NATIVE_WORKER_ROUTE_BLOCKED','REVIEW_RERUN','ASSIGNMENT_RETRIED',
           'NATIVE_RECOVERY_REQUIRED','REPLAN_REQUEST_ACCEPTED','CONSULTATION_REQUIRED',
           'WORKER_FAILED','NATIVE_PROCESS_SETTLED','NATIVE_PROCESS_UNCONFIRMED','WORKER_STOPPED_BY_OWNER',
-          'REVIEW_DEAD_END_ROUTED','REVIEW_NO_PROGRESS','NATIVE_TURN_DEGENERATE')
+          'WORKER_STOPPED_BY_COORDINATOR','REVIEW_DEAD_END_ROUTED','REVIEW_NO_PROGRESS','NATIVE_TURN_DEGENERATE',
+          'REVIEW_GOAL_NOT_MET')
          AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type='AUTOMATIC_RESUMED'),0)
          ORDER BY id DESC LIMIT 24",
     )?.query_map([task], |r| Ok(json!({"id":r.get::<_, i64>(0)?, "type":r.get::<_, String>(1)?})))?
@@ -561,6 +562,11 @@ fn evidence(db: &Connection, task: &str, revision: i64, reason: &str) -> CoreRes
         .collect::<Result<Vec<_>,_>>()?;
     let mut details =
         json!({"reason":reason,"revision":revision,"events":events,"reports":reports});
+    if reason == "goal_not_met" {
+        if let Some((_, review)) = latest(db, task, "REVIEW_GOAL_NOT_MET")? {
+            details["undelivered"] = review["undelivered"].clone();
+        }
+    }
     let worker: Option<String> = db.query_row(
         "SELECT payload_json FROM runtime_events WHERE task_id=?1 AND type='NATIVE_WORKER_ROUTE_BLOCKED'
             AND json_extract(payload_json,'$.revision')=?2 AND json_extract(payload_json,'$.reason')=?3
@@ -1184,7 +1190,17 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
     let mut ladder = None;
     if class == Some(obstacles::TECHNICAL) && infra.is_none() {
         let detail = found.as_ref().map(|f| f.detail.as_str()).unwrap_or("");
-        let (failed, subject, items) = stop_fingerprint(db, task, revision, reason, detail)?;
+        let (failed, subject, mut items) = stop_fingerprint(db, task, revision, reason, detail)?;
+        // The outstanding statements are evidence for the owner. Swapping one
+        // undelivered outcome for another cannot create a fresh loop fingerprint.
+        if reason == "goal_not_met" {
+            items = details["undelivered"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|outcome| outcome["statement"].as_str().map(str::to_owned))
+                .collect();
+        }
         if routes_unchanged(db, task, revision)? {
             skip.push("escalate_route");
         }
@@ -1449,7 +1465,12 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
     };
     details["count"] = json!(next);
     details["strategy"] = json!(strategy);
-    details["instruction"] = json!(strategy_instruction(strategy));
+    let instruction = strategy_instruction(strategy);
+    details["instruction"] = if reason == "goal_not_met" {
+        json!(format!("{instruction} Use the independent review's undelivered outcomes to change the plan. Tie the next work to evidence that will demonstrate delivery of those outcomes."))
+    } else {
+        json!(instruction)
+    };
     details["switch_coordinator"] =
         json!(reason == "native_turn_degenerate" || strategy == "reassign");
     if let Some((history, verdict, items)) = &ladder {
@@ -1505,16 +1526,21 @@ const INTERRUPTION_OPTIONS_RU: [&str; 3] = [
     LOOP_OPTIONS_RU[1],
     LOOP_OPTIONS_RU[3],
 ];
+const GOAL_OPTIONS_EN: [&str; 3] = [LOOP_OPTIONS_EN[0], LOOP_OPTIONS_EN[1], LOOP_OPTIONS_EN[3]];
+const GOAL_OPTIONS_RU: [&str; 3] = [LOOP_OPTIONS_RU[0], LOOP_OPTIONS_RU[1], LOOP_OPTIONS_RU[3]];
 
 fn question_options(
-    interruption: bool,
+    retry_only: bool,
+    goal_not_met: bool,
     ru: bool,
 ) -> (&'static [&'static str], &'static [&'static str]) {
-    match (interruption, ru) {
-        (true, true) => (&INTERRUPTION_OPTIONS, &INTERRUPTION_OPTIONS_RU),
-        (true, false) => (&INTERRUPTION_OPTIONS, &INTERRUPTION_OPTIONS_EN),
-        (false, true) => (&LOOP_OPTIONS, &LOOP_OPTIONS_RU),
-        (false, false) => (&LOOP_OPTIONS, &LOOP_OPTIONS_EN),
+    match (retry_only, goal_not_met, ru) {
+        (_, true, true) => (&INTERRUPTION_OPTIONS, &GOAL_OPTIONS_RU),
+        (_, true, false) => (&INTERRUPTION_OPTIONS, &GOAL_OPTIONS_EN),
+        (true, false, true) => (&INTERRUPTION_OPTIONS, &INTERRUPTION_OPTIONS_RU),
+        (true, false, false) => (&INTERRUPTION_OPTIONS, &INTERRUPTION_OPTIONS_EN),
+        (false, false, true) => (&LOOP_OPTIONS, &LOOP_OPTIONS_RU),
+        (false, false, false) => (&LOOP_OPTIONS, &LOOP_OPTIONS_EN),
     }
 }
 
@@ -1522,7 +1548,7 @@ fn question_options(
 /// default carries `recommended` (retry now after an interruption, retry later after a
 /// broken loop).
 fn recommended_question_options(interruption: bool, options: &[&str]) -> Vec<Value> {
-    let recommended = if interruption { 0 } else { 3 };
+    let recommended = if interruption { 0 } else { options.len() - 1 };
     options
         .iter()
         .enumerate()
@@ -1616,7 +1642,11 @@ fn loop_question_tx(
     } else {
         format!(" ({detail})")
     };
-    let text = if ru {
+    let text = if reason == "goal_not_met" && ru {
+        format!("Задача «{name}»: {failure}{detail}. Доступные стратегии восстановления исчерпаны. Как продолжить? Попытка {attempt}.")
+    } else if reason == "goal_not_met" {
+        format!("Task \"{name}\": {failure}{detail}. The available recovery strategies are exhausted. How should it continue? Attempt {attempt}.")
+    } else if ru {
         format!(
             "{}Задача «{name}»: {failure}{detail} — повторяется без продвижения. Все 4 стратегии (исправление, более сильные модели, старший консультант, другая роль) испробованы полностью {attempt} раз(а). Как продолжить?",
             if attempt > 1 { format!("Попытка {attempt}. ") } else { String::new() }
@@ -1750,7 +1780,7 @@ pub(crate) fn runtime_question_tx(
 ) -> CoreResult<TaskState> {
     let interruption = interruption_question(&details);
     let retry_only = interruption || details["initial_planning"] == true;
-    let (option_ids, options) = question_options(retry_only, ru);
+    let (option_ids, options) = question_options(retry_only, reason == "goal_not_met", ru);
     let stored = recommended_question_options(retry_only, options);
     let question = format!("pq_{}", uuid::Uuid::new_v4().simple());
     // A runtime transition can be retried after the question transaction has
@@ -1814,14 +1844,14 @@ pub(crate) fn runtime_question_tx(
 
 /// The answer to a loop question: its option id and the owner's own words. An answer
 /// that names no option is the owner's direction (`other_approach`).
-fn loop_choice(answer: &str, interruption: bool) -> (&'static str, String) {
+fn loop_choice(answer: &str, retry_only: bool, goal_not_met: bool) -> (&'static str, String) {
     let first = answer.lines().next().unwrap_or("").trim();
     let rest = answer
         .split_once("\n\n")
         .map(|(_, r)| r.trim().to_owned())
         .unwrap_or_default();
-    let (ids, en) = question_options(interruption, false);
-    let (_, ru) = question_options(interruption, true);
+    let (ids, en) = question_options(retry_only, goal_not_met, false);
+    let (_, ru) = question_options(retry_only, goal_not_met, true);
     for (i, id) in ids.iter().enumerate() {
         let number = (i + 1).to_string();
         if first == en[i] || first == ru[i] || first == *id || first == number {
@@ -1903,7 +1933,11 @@ fn apply_loop_answer(evidence: &mut Value, answer: Option<(String, i64)>) -> Vec
     let initial_planning = evidence["initial_planning"] == true;
     let (choice, words, at) = match answer {
         Some((text, at)) => {
-            let (choice, words) = loop_choice(&text, interruption || initial_planning);
+            let (choice, words) = loop_choice(
+                &text,
+                interruption || initial_planning,
+                evidence["reason"] == "goal_not_met",
+            );
             (choice, words, at)
         }
         // A question another authority replaced: continue as on `retry_now`.

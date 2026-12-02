@@ -211,6 +211,19 @@ pub(crate) fn claude_session_meta() -> Value {
     }}})
 }
 
+/// Managed sessions can authorize native searches against the bound checkout.
+/// Ask by tool name so a project's allow rule cannot silently approve a broader
+/// search before Cortex sees its declared target.
+pub(crate) fn claude_task_session_meta() -> Value {
+    let mut meta = claude_session_meta();
+    let settings = &mut meta["claudeCode"]["options"]["settings"]["permissions"]["ask"];
+    settings
+        .as_array_mut()
+        .expect("Claude permission rules")
+        .extend([json!("Glob"), json!("Grep")]);
+    meta
+}
+
 /// Home locations of credential and key material (beyond the private file names).
 const HOME_CREDENTIALS: &[&str] = &[
     ".ssh",
@@ -669,6 +682,22 @@ mod tests {
         assert!(rules.get("deny").is_none());
         for rule in ["Read(./.cortex/**)", "Read(./.cortex-dev/**)", "Read(**/.env*)"] {
             assert!(rules["ask"].as_array().unwrap().iter().any(|r| r == rule), "{rule}");
+        }
+    }
+
+    #[test]
+    fn managed_claude_sessions_send_searches_to_the_broker() {
+        let ask = |meta: Value| {
+            meta["claudeCode"]["options"]["settings"]["permissions"]["ask"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let managed = ask(claude_task_session_meta());
+        let auxiliary = ask(claude_session_meta());
+        for tool in ["Glob", "Grep"] {
+            assert!(managed.iter().any(|rule| rule == tool));
+            assert!(!auxiliary.iter().any(|rule| rule == tool));
         }
     }
 }

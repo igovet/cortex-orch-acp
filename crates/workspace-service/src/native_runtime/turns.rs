@@ -1,6 +1,6 @@
 //! Engine turn delivery, retry, and outcome evidence.
 use super::*;
-use crate::native_sessions::LaunchInterrupts;
+use crate::native_sessions::{LaunchInterrupts, SteeringPrompt};
 use crate::native_route_hold::{Attempt as RouteAttempt, RouteKey, LIMITED};
 
 struct TurnMarker {
@@ -32,7 +32,7 @@ impl Runtime {
         const DEGENERATE: &str = "native_turn_degenerate";
         let assignment = match &role {
             SessionRole::Worker { assignment } => Some(assignment.clone()),
-            SessionRole::Coordinator | SessionRole::ActiveSteering | SessionRole::OwnerDecision { .. } => None,
+            SessionRole::Coordinator | SessionRole::ActiveSteering | SessionRole::OwnerDecision { .. } | SessionRole::Handoff { .. } => None,
         };
         let retry = route.clone();
         let before = self.turn_marker(task).await?;
@@ -196,8 +196,17 @@ impl Runtime {
         cancelled: watch::Receiver<bool>,
         mut launch: Option<LaunchTicket>,
         merge_handoff: Option<&str>,
-        steering: Option<SteeringPrompt>,
+        steering: Option<SteeringSnapshot>,
     ) -> CoreResult<TurnOutcome> {
+        // A Pull resolver can use normal runtime turns only under its one
+        // live, bound driver. A restart cannot replay this Git authorization.
+        if self.host.workspace_state.is_some() && !self.pull_drivers.lock().await.contains(task) {
+            let task = task.to_owned();
+            let resolver = self.host.executor.read(move |db| {
+                crate::native_controls::pull_resolver(db, &task)
+            })?.await.map_err(|_| CoreError::Refused("native_host_closed"))??;
+            if resolver { return Err(CoreError::Refused("pull_resolution_not_active")); }
+        }
         // The task's settings must still be readable before any turn starts.
         self.task_settings(task).await?;
         let active_steering = matches!(role, SessionRole::ActiveSteering);
@@ -221,7 +230,7 @@ impl Runtime {
             }
         }
         let mut prompt = prompt.to_owned();
-        if self.host.workspace_state.is_some() {
+        if matches!(role, SessionRole::Coordinator) && self.host.workspace_state.is_some() {
             let t = task.to_owned();
             let contract = self.host.executor.read(move |db| {
                 cortex_core::deliverables::runtime_contract(db, &t)
@@ -388,7 +397,7 @@ impl Runtime {
         launch: Option<LaunchTicket>,
         attempt: &mut RouteAttempt,
         merge_handoff: Option<&str>,
-        steering: Option<SteeringPrompt>,
+        steering: Option<SteeringSnapshot>,
     ) -> CoreResult<TurnOutcome> {
         if self.archive_fenced(task, true).await? {
             return Err(CoreError::Refused("task_archived"));
@@ -411,7 +420,7 @@ impl Runtime {
         let (worker_done, worker_finished) = watch::channel(false);
         if let Some(a) = &assignment {
             self.guidance.lock().await.insert(a.clone(), sender);
-            self.worker_stops
+            self.host.worker_stops
                 .lock()
                 .await
                 .insert(a.clone(), (worker_stop, worker_finished));
@@ -433,7 +442,7 @@ impl Runtime {
             Err(error) => {
                 if let Some(a) = &assignment {
                     self.guidance.lock().await.remove(a);
-                    self.worker_stops.lock().await.remove(a);
+                    self.host.worker_stops.lock().await.remove(a);
                 }
                 match error.code() {
                     // No launch to settle. The batch reconciles the current task state.
@@ -452,7 +461,14 @@ impl Runtime {
             }
         };
         driver.treat_refusal_as_degenerate();
-        if let Some(input) = steering {
+        if let Some(snapshot) = steering {
+            // Admission and session configuration can wait for the machine's
+            // shared launch slot. The reply budget starts at prompt delivery.
+            let input = SteeringPrompt {
+                after: snapshot.after,
+                through: snapshot.through,
+                deadline: tokio::time::Instant::now() + self.routes.active_steering_timeout(&self.host.root),
+            };
             let confirmed = if *stop.borrow_and_update() || *cancelled.borrow() {
                 Ok(false)
             } else {
@@ -641,7 +657,7 @@ impl Runtime {
             }
         }
         if let Some(a) = assignment {
-            self.worker_stops.lock().await.remove(&a);
+            self.host.worker_stops.lock().await.remove(&a);
         }
         settled?;
         if attempt.refused_channel.is_some() && !*worker_cancelled.borrow() {

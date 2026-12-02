@@ -5,6 +5,11 @@
 
 Cortex advertises `/skill-management <request>` as an ACP session command. It accepts one text block beginning with the exact command name. A request such as `/skill-management create a release-notes skill`, `/skill-management revise .agents/skills/release-notes`, or `/skill-management import https://example.com/skills/review` enters the skill-management workflow. Ordinary prose, a command with a longer prefix, or a multi-block prompt does not activate it. Clients that display ACP commands can expose it in their command picker; typing the exact command is also recognized by Cortex.
 
+In the [Workspace composer](../../cortex-workspace/local-task-execution.md#file-mentions-commands-and-skills-in-a-message),
+typing the exact `/skill-management` token highlights it without adding it to
+the project skill picker or changing the text. A highlight alone does not run
+anything.
+
 ## Runtime retention command
 
 `/cortex-clear <N|Nd|days N|before YYYY-MM-DD|YYYY-MM-DD> [force] [confirm]` is also
@@ -26,7 +31,7 @@ For creation, revision, and import, the intended source of truth is:
 └── SKILL.md
 ```
 
-Keep the skill directory, frontmatter name, and referenced paths consistent. Add supporting references or scripts only when needed and keep them inside the skill directory. A real Codex project can discover skills below `.agents/skills`; current Codex documentation describes scanning from the working directory through the repository root. Claude Code discovers project skills below `.claude/skills`. With the default unified prompt, Cortex lists these skills to every session that can read project files and reads them through MCP `read_skill` by name or by project path (see [project skills](../unified-system-prompt/index.md#project-skills)); the engines' native catalogs are disabled. When the unified prompt is disabled, Claude's native skill discovery is enabled. The guarded link exposes the same project directory to either discovery path:
+Keep the skill directory, frontmatter name, and referenced paths consistent. Add supporting references or scripts only when needed and keep them inside the skill directory. Cortex supplies a startup catalogue to native sessions that can read project files and serves published entries through MCP `read_skill`. The guarded link also keeps the skill available to standalone Claude Code tooling. See [project skills](../unified-system-prompt/index.md#project-skills).
 
 ```text
 .claude/skills/<name> -> ../../.agents/skills/<name>
@@ -72,7 +77,7 @@ tool or installed-client parity; see [native incoming ACP](../../project/native-
 
 ## Bundled core skills and project extras
 
-The Cortex package ships its own shared skills; a target project does not create them. These include the coordinator-only `requirements-intake` and `design-workflow` guidance and the worker-only `design-*` skills, which are readable only by their stage owners. Their provenance and the design workflow are described in [requirements intake](../requirements-intake/index.md) and [UI/UX design workflow](../design-workflow/index.md#bundled-design-skills). Project-specific procedures are added with `/skill-management` as described above. A session-listed project skill is read by its name or path through `read_skill` (a Cortex id of the same name still selects the Cortex skill, so such a project skill is read by its path), and it can take precedence over a bundled design skill when applicable, as the design workflow instructs.
+The Cortex package ships its own shared skills, including the coordinator-only `requirements-intake` and `design-workflow` guidance and the worker-only `design-*` skills, which are readable only by their stage owners. Their provenance and the design workflow are described in [requirements intake](../requirements-intake/index.md) and [UI/UX design workflow](../design-workflow/index.md#bundled-design-skills). Project-specific procedures are added with `/skill-management` as described above. For a project skill request, the model uses only the startup catalogue of its current checkout and asks the owner when the request is ambiguous. A listed project skill is read by name or path through `read_skill`. A bundled Cortex ID of the same name still selects the role-approved bundled entry, so the project skill is read by path. A project skill can take precedence over a bundled design skill when applicable, as the design workflow instructs.
 
 ## Checks and evidence
 

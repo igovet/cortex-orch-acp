@@ -651,7 +651,7 @@ fn display_row(
     if item
         .text
         .as_ref()
-        .is_some_and(|s| s.chars().count() > 32000)
+        .is_some_and(|s| s.chars().count() > workspace_protocol::TEXT_CHARACTERS)
     {
         item.text = None;
         item.availability = "unavailable".into();

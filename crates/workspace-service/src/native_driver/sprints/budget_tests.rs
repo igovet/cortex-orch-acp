@@ -940,7 +940,7 @@ async fn replacing_an_overlong_request_preserves_saved_work_and_starts_planning(
         &service,
         &project,
         json!({"action":"create",
-        "description":format!("old request {}", "x".repeat(31_900)), "attachments":files}),
+        "description":format!("old request {}", "x".repeat(workspace_protocol::TEXT_CHARACTERS - 12)), "attachments":files}),
     )
     .await;
     call(
@@ -972,7 +972,7 @@ async fn replacing_an_overlong_request_preserves_saved_work_and_starts_planning(
     assert!(failed["planningFailure"]["text"]
         .as_str()
         .unwrap()
-        .contains("limit 32000"));
+        .contains(&format!("limit {}", workspace_protocol::TEXT_CHARACTERS)));
 
     // An older failure may still link a draft without a native planner marker.
     let old = linked_unstarted(&service, &runtime, &project, &id).await;
@@ -1749,7 +1749,7 @@ fn a_sole_planned_task_keeps_the_owner_requirements() {
     assert!(text.starts_with("Build it\n\nOriginal owner requirements"));
     assert!(text.contains("Ask me before choosing the database."));
     assert!(text.ends_with("Owner follow-up:\nUse SQLite"));
-    let long = json!({"description":"x".repeat(32_000),"conversation":[]});
+    let long = json!({"description":"x".repeat(workspace_protocol::TEXT_CHARACTERS),"conversation":[]});
     assert!(finalize_items(
         &long,
         vec![json!({"key":"t1","description":"D","dependsOn":[]})]
@@ -2464,6 +2464,186 @@ async fn delivered_fixture_prompt(path: &Path) -> String {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }).await.expect("the no-paid peer did not receive a coordinator prompt")
+}
+
+/// Drive the project Git endpoint with a real, local bare remote and the
+/// existing blocking, no-paid coordinator peer.
+async fn project_pull_fixture() -> (Scratch, std::path::PathBuf, Arc<Service>, Arc<Runtime>, String, String, String) {
+    let (scratch, service, runtime, project) = planning_fixture("project-pull").await;
+    let folder = scratch.0.join("project");
+    let bare = scratch.0.join("origin.git");
+    let other = scratch.0.join("other");
+    let bare = bare.to_str().unwrap();
+    let other_text = other.to_str().unwrap();
+    let commit = |root: &Path, text: &str| {
+        git_fixture(root, &["config", "user.name", "Pull fixture"]);
+        git_fixture(root, &["config", "user.email", "fixture@example.invalid"]);
+        git_fixture(root, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(root.join("work.txt"), format!("{text}\n")).unwrap();
+        git_fixture(root, &["add", "work.txt"]);
+        git_fixture(root, &["commit", "-m", text]);
+        git_fixture(root, &["rev-parse", "HEAD"])
+    };
+    git_fixture(&folder, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    commit(&folder, "Initial");
+    git_fixture(&folder, &["init", "--bare", "-b", "main", bare]);
+    git_fixture(&folder, &["remote", "add", "origin", bare]);
+    git_fixture(&folder, &["push", "-u", "origin", "main"]);
+    git_fixture(&folder, &["clone", bare, other_text]);
+    let remote = commit(&other, "Remote");
+    git_fixture(&other, &["push", "origin", "main"]);
+    let local = commit(&folder, "Local");
+    (scratch, folder, service, runtime, project, local, remote)
+}
+
+async fn project_git(service: &Service, project: &str, action: &str, fields: Value) -> Value {
+    let mut params = fields;
+    params["action"] = json!(action);
+    params["checkoutId"] = json!(format!("{project}:main"));
+    service.machine(serde_json::from_value(json!({"op":"git","projectId":project,"params":params})).unwrap())
+        .await.unwrap()
+}
+
+async fn pull_phase(service: &Service, project: &str, expected: &str) -> Value {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let facts = call(service, "repo.snapshot", project, json!({})).await;
+            let phase = &facts["checkouts"][0]["pullResolution"];
+            if phase["state"] == expected { break phase.clone(); }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    }).await.unwrap_or_else(|_| panic!("the project pull did not reach {expected}"))
+}
+
+#[tokio::test]
+async fn project_pull_handoff_launches_once_then_stops_on_external_abort() {
+    let (_scratch, folder, service, runtime, project, local, remote) = project_pull_fixture().await;
+    let params = json!({"mode":"merge","confirmed":true,"resolveConflicts":true,"requestId":"pull-with-consent"});
+    let first = project_git(&service, &project, "pull", params.clone()).await;
+    assert_eq!(first["result"]["state"], "resolving", "{first}");
+    let draft = first["result"]["taskId"].as_str().unwrap().to_owned();
+    let id = first["result"]["conflictId"].clone();
+    assert_eq!(project_git(&service, &project, "pull", params).await, first);
+    let same = project_git(&service, &project, "pull_resolve", json!({
+        "confirmed":true,"conflictId":id,"requestId":"another-consent"
+    })).await;
+    assert_eq!(same, first);
+    let prompt = delivered_fixture_prompt(&folder.join(".git/merge-handoff-prompts")).await;
+    let manifest: Value = serde_json::from_str(prompt.lines()
+        .find_map(|line| line.strip_prefix("Merge manifest: ")).unwrap()).unwrap();
+    assert_eq!(manifest, json!({
+        "sourceRevision":local,"targetRevision":remote,"paths":["work.txt"],"complete":true,"truncated":false
+    }));
+    assert_eq!(project_git(&service, &project, "pull_abort", json!({"confirmed":true})).await["code"], "pull_resolution_active");
+    let count = runtime.host.executor.read(move |db| {
+        let n: i64 = db.query_row("SELECT count(*) FROM runtime_events WHERE type='WORKSPACE_PULL_RESOLVER'", [], |row| row.get(0))?;
+        let bound: String = db.query_row("SELECT project_root FROM workspace_tasks
+            JOIN workspace_projects USING(project_id) WHERE task_id=?", [&draft], |row| row.get(0))?;
+        Ok((n, bound))
+    }).unwrap().await.unwrap().unwrap();
+    assert_eq!(count, (1, folder.display().to_string()));
+    assert_eq!(std::fs::read_to_string(folder.join(".git/merge-handoff-prompts")).unwrap().lines().count(), 1);
+    git_fixture(&folder, &["merge", "--abort"]);
+    let stopped = pull_phase(&service, &project, "cancelled").await;
+    assert_eq!(stopped["conflictId"], id);
+    assert_eq!(git_fixture(&folder, &["rev-parse", "HEAD"]), local);
+    assert!(!folder.join(".git/MERGE_HEAD").exists());
+    service.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_pull_handoff_opt_out_blocks_a_writer_and_refuses_a_stale_merge() {
+    let (_scratch, folder, service, runtime, project, _, _) = project_pull_fixture().await;
+    let pulled = project_git(&service, &project, "pull", json!({
+        "mode":"merge","confirmed":true,"resolveConflicts":false,"requestId":"pull-no-agent"
+    })).await;
+    assert_eq!(pulled["code"], "pull_conflict", "{pulled}");
+    let available = pull_phase(&service, &project, "available").await;
+    assert!(available["taskId"].is_null());
+    let start_button = json!({"confirmed":true,"conflictId":available["conflictId"]});
+    let p = project.clone();
+    let (task, execution) = runtime.host.executor.owner_publication(move |store| {
+        let draft = cortex_core::workspace::create_draft(store, &p, &actor(), &json!({
+            "protocol":{"major":1,"minor":8},"projectId":p,"actorId":actor(),"operation":"tasks.create",
+            "target":p,"expectedVersion":"0","ownerEpoch":null,"requestId":"writer-draft",
+            "payload":{"description":"Managed writer fixture","checkout":{"kind":"main"}}
+        }))?.receipt;
+        let admitted = cortex_core::workspace::start_native(store, &p, &actor(), &json!({
+            "protocol":{"major":1,"minor":8},"projectId":p,"actorId":actor(),"operation":"tasks.start",
+            "target":draft["target"],"expectedVersion":draft["entityVersion"],"ownerEpoch":null,
+            "requestId":"writer-start","payload":{}
+        }))?;
+        Ok((admitted["task"].as_str().unwrap().to_owned(), admitted["receipt"]["target"].as_str().unwrap().to_owned()))
+    }).await.unwrap();
+    let refused = project_git(&service, &project, "pull_resolve", start_button.clone()).await;
+    assert_eq!(refused["code"], "checkout_busy", "{refused}");
+    assert!(!folder.join(".git/merge-handoff-prompts").exists());
+    service.cancel_execution(&project, &execution).await.unwrap();
+    let released = runtime.host.executor.read(move |db| Ok(db.query_row(
+        "SELECT state FROM runtime_tasks WHERE task_id=?", [&task], |row| row.get::<_, String>(0))?))
+        .unwrap().await.unwrap().unwrap();
+    assert_eq!(released, "PAUSED");
+
+    git_fixture(&folder, &["merge", "--abort"]);
+    let stale = project_git(&service, &project, "pull_resolve", start_button).await;
+    assert_eq!(stale["code"], "stale_pull_conflict", "{stale}");
+    assert!(!folder.join(".git/merge-handoff-prompts").exists());
+    service.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_pull_handoff_finishes_only_the_bound_index() {
+    for scoped in [true, false] {
+        let (_scratch, folder, service, runtime, project, local, remote) = project_pull_fixture().await;
+        assert_eq!(project_git(&service, &project, "pull", json!({
+            "mode":"merge","confirmed":true,"resolveConflicts":false,"requestId":"pull-manual"
+        })).await["code"], "pull_conflict");
+        let available = pull_phase(&service, &project, "available").await;
+        let started = project_git(&service, &project, "pull_resolve", json!({
+            "confirmed":true,"conflictId":available["conflictId"]
+        })).await;
+        assert_eq!(started["result"]["state"], "resolving", "{started}");
+        let draft = started["result"]["taskId"].as_str().unwrap().to_owned();
+        delivered_fixture_prompt(&folder.join(".git/merge-handoff-prompts")).await;
+        std::fs::write(folder.join("work.txt"), "Staged resolution\n").unwrap();
+        git_fixture(&folder, &["add", "work.txt"]);
+        if !scoped {
+            std::fs::write(folder.join("not-a-conflict.txt"), "Unrelated\n").unwrap();
+            git_fixture(&folder, &["add", "not-a-conflict.txt"]);
+        }
+        let driver = runtime.host.driver.lock().await;
+        std::fs::write(folder.join(".git/release-merge-handoff"), "").unwrap();
+        let task = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let draft = draft.clone();
+                let delivered = runtime.host.executor.read(move |db| {
+                    use rusqlite::OptionalExtension;
+                    Ok(db.query_row("SELECT e.runtime_task_id FROM workspace_executions e
+                        JOIN runtime_events r ON r.task_id=e.runtime_task_id
+                        WHERE e.task_id=? AND r.type='WORKSPACE_MERGE_HANDOFF_DELIVERED'",
+                        [&draft], |row| row.get::<_, String>(0)).optional()?)
+                }).unwrap().await.unwrap().unwrap();
+                if let Some(task) = delivered { break task; }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("the fake peer did not settle the real handoff turn");
+        // Stand in for a completed plan/review cycle after real ACP delivery.
+        // Git finalization, parent and index checks still belong to the service.
+        complete(&runtime, &task, None).await;
+        drop(driver);
+        if scoped {
+            pull_phase(&service, &project, "resolved").await;
+            assert_eq!(git_fixture(&folder, &["show", "-s", "--format=%P", "HEAD"]), format!("{local} {remote}"));
+            assert!(!folder.join(".git/MERGE_HEAD").exists());
+            assert_eq!(git_fixture(&folder, &["show", "HEAD:work.txt"]), "Staged resolution");
+        } else {
+            let failure = pull_phase(&service, &project, "failed").await;
+            assert!(failure["message"].is_string());
+            assert_eq!(git_fixture(&folder, &["rev-parse", "HEAD"]), local);
+            assert!(folder.join(".git/MERGE_HEAD").exists());
+        }
+        service.stop().await.unwrap();
+    }
 }
 
 struct MergeFixture {
@@ -3558,7 +3738,7 @@ async fn automatic_sprint_refuses_both_sprint_and_native_draft_worktrees() {
         assert!(projected["pauseReason"]
             .as_str()
             .unwrap()
-            .contains("separate worktree"));
+            .contains("checkout"));
         assert_eq!(
             git_fixture(&root, &["worktree", "list", "--porcelain"])
                 .lines()
@@ -3572,6 +3752,38 @@ async fn automatic_sprint_refuses_both_sprint_and_native_draft_worktrees() {
         );
         service.stop().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn isolated_automatic_sprint_admits_independent_drafts_with_capacity() {
+    let (_scratch, _root, service, runtime, project, id, tasks) =
+        automatic_fixture("dev", "worktree", "worktree").await;
+    let mut snapshot = runtime.sprint_queue_snapshot(project, id.as_str().unwrap().to_owned())
+        .await.unwrap();
+    snapshot.sprint["checkout"]["shared"] = json!(false);
+    assert!(snapshot.isolated_checkout(&tasks[0]));
+    assert!(snapshot.isolated_checkout(&tasks[1]));
+    snapshot.tasks.get_mut(&tasks[0]).unwrap()["phase"] = json!("execution");
+    let decision = |snapshot: &Snapshot, limit| {
+        let disposition = queue_disposition(snapshot);
+        match observed_step_with_limit(snapshot, &disposition, false, limit) {
+            QueueStep::Start(task) => Some(task.to_owned()),
+            QueueStep::Wait => None,
+            _ => panic!("unexpected queue decision"),
+        }
+    };
+    assert_eq!(decision(&snapshot, 4), None, "unfinished prerequisite");
+    snapshot.records[&tasks[1]]["dependencies"] = json!([]);
+    assert_eq!(decision(&snapshot, 2), Some(tasks[1].clone()));
+    assert_eq!(decision(&snapshot, 1), None, "active member fills the cap");
+    assert_eq!(decision(&snapshot, 0), None, "pressure defers admission");
+    snapshot.tasks.get_mut(&tasks[0]).unwrap()["phase"] = json!("result");
+    snapshot.records[&tasks[0]]["status"] = json!("ready_to_merge");
+    snapshot.records[&tasks[0]]["acceptance"] = json!({"automatic": true});
+    assert_eq!(decision(&snapshot, 1), Some(tasks[1].clone()));
+    snapshot.sprint["checkout"]["shared"] = json!(true);
+    assert_eq!(decision(&snapshot, 4), None, "shared checkout remains sequential");
+    service.stop().await.unwrap();
 }
 
 /// Automatic is allowed in one worktree shared by the whole sprint: the first member starts
@@ -3882,6 +4094,23 @@ async fn automatic_sprint_owner_finish_consent_completes_manual_owner_acceptance
     );
     let board = call(&service, "product.board", &project, json!({})).await;
     let acceptance = board["tasks"][&tasks[0]]["acceptance"].clone();
+    assert_eq!(acceptance["version"], review["version"]);
+    assert_eq!(acceptance["digest"], review["digest"]);
+    assert_eq!(acceptance["displayVersion"], 1);
+    assert_ne!(acceptance["version"], acceptance["displayVersion"]);
+    for (version, digest) in [
+        (json!("1"), acceptance["digest"].clone()),
+        (acceptance["version"].clone(), json!("wrong-digest")),
+    ] {
+        let reply = service.machine(serde_json::from_value(json!({
+            "op":"product.task","projectId":project,
+            "params":{"action":"accept","taskId":tasks[0],"version":version,"digest":digest,
+                "automaticFinish":{"sprintId":id,"targetBranch":"dev"}}
+        })).unwrap()).await.unwrap();
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["code"], "stale_result");
+        assert_eq!(sprint(&service, &project, &id).await["automaticQueue"]["code"], "owner_accepted");
+    }
     call(
         &service,
         "product.task",

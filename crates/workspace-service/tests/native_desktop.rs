@@ -13,6 +13,10 @@ mod service_regressions;
 mod external_job_wait;
 #[path = "support/typed_deliverables.rs"]
 mod typed_deliverables;
+#[path = "support/handoff_pump.rs"]
+mod handoff_pump;
+#[path = "support/waits_restart.rs"]
+mod waits_restart;
 #[cfg(feature = "test-observations")]
 #[path = "support/native_baseline.rs"]
 mod native_baseline;
@@ -111,7 +115,12 @@ impl NativeRoutes for Routes {
             .into(),
             parameters: BTreeMap::new(),
             instructions: "No-paid fixture.".into(),
-            deadline: Duration::from_secs(if scenario == "active-steering-hold" { 12 } else { 3 }),
+            deadline: Duration::from_secs(match scenario.as_str() {
+                "active-steering-stop" => 30,
+                "active-steering-hold" => 12,
+                "active-steering-regression-hold" => 8,
+                _ => 3,
+            }),
         })
     }
 }
@@ -122,7 +131,13 @@ impl Fixture {
         // Unique per fixture: a lingering service from an earlier journey in this process
         // must never see (and recreate the private store of) a later journey's project.
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let p = std::env::temp_dir().join(format!(
+        // Connection roots must not be nested below a project marker. A configured build
+        // mount may itself be a registered project; keep this fixture outside it.
+        let temp = std::env::temp_dir();
+        let temp = if temp.ancestors().any(|a| [".git", ".cortex", ".cortex-dev"].iter().any(|m| a.join(m).symlink_metadata().is_ok())) {
+            PathBuf::from("/tmp")
+        } else { temp };
+        let p = temp.join(format!(
             "nd-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -1208,8 +1223,10 @@ async fn active_steering_regressions() {
         && active_with_state("terminated", "released") == 8).await;
     assert_eq!(pending().len(), 7);
     assert_eq!(events("STEERING_DELIVERED"), 1);
+    std::fs::write(marker("steer-regression-slow-start"), "").unwrap();
     send("delayed").await;
     wait_for("delayed peer received exact prompt", &|| marker("steer-regression-delayed").exists()).await;
+    std::fs::remove_file(marker("steer-regression-slow-start")).unwrap();
     wait_for("fenced peer entered its shutdown hold", &|| marker("steer-regression-cleanup-held").exists()).await;
     assert_eq!(events("NATIVE_ACTIVE_STEER_EXPIRED"), 2);
     assert_eq!(events("NATIVE_ACTIVE_STEER_CHANNEL"), 9);
@@ -1237,6 +1254,105 @@ async fn active_steering_regressions() {
     service.stop().await.unwrap();
     runner.await.unwrap().unwrap();
     println!("9 active-steering regression cases passed: two limited stops, empty, blank, ignored, persistence failure, valid, silent, delayed settlement");
+    planning_steering_journey(false).await;
+    planning_steering_journey(true).await;
+    println!("Planning burst delivered in order both normally and after cancellation, restart, and resume");
+}
+
+/// The fake coordinator calls through the real broker while a command wait is open.
+async fn coordinator_stops_exact_worker_and_replans() {
+    let f = Fixture::new();
+    let project = f.0.join("project");
+    std::fs::write(project.join("scenario.txt"), "active-steering-stop").unwrap();
+    let service = Service::bind_native(f.config(), Arc::new(Routes)).await.unwrap();
+    let registered = service.register(&project, "Coordinator stop").await.unwrap();
+    let id = registered["projectId"].as_str().unwrap();
+    service.activate(id).await.unwrap();
+    let runner = tokio::spawn(service.clone().serve());
+    let store = f.store();
+    let created = service.workspace(command(id, "tasks.create", json!(id), "create",
+        json!({"description":"Coordinator stop fixture","checkout":{"kind":"main"}}))).await.unwrap();
+    let started = service.workspace(command(id, "tasks.start", created["target"].clone(), "start",
+        json!({}))).await.unwrap();
+    let execution = started["target"].as_str().unwrap();
+    let count = |sql: &str| store.read(|db| Ok(db.query_row(sql, [], |r| r.get::<_, i64>(0))?)).unwrap();
+    let wait = async |sql: &str| {
+        tokio::time::timeout(Duration::from_secs(22), async {
+            while count(sql) == 0 { tokio::time::sleep(Duration::from_millis(20)).await; }
+        }).await.unwrap_or_else(|_| {
+            let recent = store.read(|db| Ok(db.prepare(
+                "SELECT type FROM runtime_events ORDER BY id DESC LIMIT 25"
+            )?.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?)).unwrap();
+            panic!("did not observe {sql}; recent event kinds: {recent:?}")
+        });
+    };
+    wait("SELECT count(*) FROM runtime_events WHERE type='WORKER_WAIT_CHANGED'
+        AND json_extract(payload_json,'$.kind')='command' AND json_extract(payload_json,'$.status')='open'").await;
+    wait("SELECT count(*) FROM delegation_provisioning p JOIN runtime_nodes n ON n.assignment_ref=p.idempotency_key
+        WHERE n.node_id='second' AND p.status='ready'").await;
+    assert_eq!(count("SELECT count(*) FROM runtime_requests WHERE request_key='stop-live-command'
+        AND json_extract(result_json,'$.settled') IS NOT 1"), 1);
+    service.prompt_execution(id, execution, "Stop the first worker and replan", Some("stop-source"), json!([])).await.unwrap();
+    wait("SELECT count(*) FROM host_transcript WHERE text='Steering reply: Stop the first worker and replan'").await;
+    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='WORKER_STOPPED_BY_COORDINATOR'
+        AND json_extract(payload_json,'$.accepted')=0
+        AND json_extract(payload_json,'$.reason')='The owner needs a different approach.'"), 1);
+    assert_eq!(count("SELECT count(*) FROM runtime_nodes n JOIN delegation_provisioning p ON n.assignment_ref=p.idempotency_key
+        JOIN trusted_channels c ON c.channel_id=p.channel_id JOIN capacity_reservations r ON r.attempt_id=p.attempt_id
+        WHERE n.revision=1 AND n.node_id='work' AND n.status='cancelled' AND n.result_json IS NULL
+          AND p.status='terminated' AND c.revoked_at IS NOT NULL
+          AND r.state='released' AND r.release_observation='process_exited'"), 1);
+    assert_eq!(count("SELECT count(*) FROM runtime_requests WHERE request_key='stop-live-command'
+        AND json_extract(result_json,'$.settled')=1 AND json_extract(result_json,'$.complete')=0
+        AND json_extract(result_json,'$.failure') IN ('owner_stopped','authority_changed')"), 1);
+    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='WORKER_WAIT_CHANGED'
+        AND json_extract(payload_json,'$.kind')='command' AND json_extract(payload_json,'$.status')='cancelled'"), 1);
+    // Check the owned supervisor has actually exited. The pid and start time
+    // are recorded before the payload was released, not inferred from a missing row.
+    let supervisor: Value = store.read(|db| {
+        let raw: String = db.query_row("SELECT json_extract(e.payload_json,'$.process_identity')
+            FROM runtime_events e JOIN runtime_requests q ON q.task_id=e.task_id
+            AND json_extract(q.result_json,'$.tool_call_ref')=json_extract(e.payload_json,'$.ref')
+            WHERE e.type='NATIVE_COMMAND_PROCESS' AND q.request_key='stop-live-command'
+            AND json_extract(e.payload_json,'$.supervised')=1", [], |r| r.get(0))?;
+        Ok(serde_json::from_str(&raw)?)
+    }).unwrap();
+    let pid = supervisor["pid"].as_u64().unwrap();
+    let ticks = supervisor["start_ticks"].as_u64().unwrap();
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => {
+            let live_ticks = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap().parse::<u64>().unwrap();
+            assert_ne!(ticks, live_ticks, "the exact command supervisor is still present");
+        }
+        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "could not verify supervisor exit: {error}"),
+    }
+    let call = serde_json::from_value(json!({"op":"product.facts","projectId":id,"params":{}})).unwrap();
+    let facts = service.machine(call).await.unwrap();
+    let stopped = facts["result"]["workers"].as_array().unwrap().iter()
+        .find(|worker| worker["node"] == "work").unwrap();
+    assert_eq!(stopped["status"], "cancelled");
+    assert_eq!(stopped["endedReason"], "stopped_by_coordinator");
+    assert_eq!(stopped["stopReason"], "The owner needs a different approach.");
+    assert!(stopped["result"].is_null());
+    assert_ne!(stopped["stopping"], true);
+    assert_ne!(stopped["stopUnconfirmed"], true);
+
+    // Release the unaffected peer via its normal fixture path. No replacement
+    // or unclaimed work can start while this sibling still owns its scope.
+    assert_eq!(count("SELECT count(*) FROM delegation_provisioning p JOIN runtime_nodes n ON n.assignment_ref=p.idempotency_key
+        WHERE n.node_id='second' AND p.status='ready'"), 1);
+    assert_eq!(count("SELECT count(*) FROM runtime_tasks WHERE revision=1 AND state='EXECUTING'"), 1);
+    std::fs::write(project.join(".git/steer-second-release"), "").unwrap();
+    wait("SELECT count(*) FROM runtime_nodes WHERE node_id='work' AND revision=2
+        AND objective='Replace the stopped work with the requested approach'").await;
+    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='RETURNED_TO_COORDINATOR'
+        AND json_extract(payload_json,'$.reason')='worker_stopped_by_coordinator'"), 1);
+    assert_eq!(count("SELECT count(*) FROM runtime_tasks t, json_each(t.plan_json,'$.outcomes') o
+        WHERE json_extract(o.value,'$.id')='goal' AND json_extract(o.value,'$.statement')='The requested change is made'"), 1);
+    wait("SELECT count(*) FROM runtime_events WHERE type='VERIFICATION_PASSED'").await;
+    assert_eq!(count("SELECT count(*) FROM runtime_nodes WHERE revision=2 AND stage='review' AND status='completed'"), 1);
+    service.stop().await.unwrap();
+    runner.await.unwrap().unwrap();
 }
 
 /// A message the owner queues while a worker runs stays in the machine's queue and
@@ -1299,7 +1415,18 @@ async fn active_steering_journey() {
     assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='NATIVE_PERMISSION_AUTO_ALLOWED'
         AND json_extract(payload_json,'$.request_id')=701 AND json_extract(payload_json,'$.rule')='channel_mcp'
         AND json_extract(payload_json,'$.outcome.optionId')='allow_once'"), 1);
+    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='NATIVE_PERMISSION_AUTO_ALLOWED'
+        AND json_extract(payload_json,'$.request_id')=703 AND json_extract(payload_json,'$.rule')='channel_mcp'
+        AND json_extract(payload_json,'$.outcome.optionId')='allow_once'"), 1);
+    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='NATIVE_PERMISSION_AUTO_ALLOWED'
+        AND json_extract(payload_json,'$.request_id')=702"), 0);
+    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='PLAN_AMENDED'
+        AND json_extract(payload_json,'$.source_request')='live-2'"), 1);
     assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='PLAN_AMENDED'"), 1);
+    assert_eq!(count("SELECT count(*) FROM runtime_tasks t, json_each(t.plan_json,'$.outcomes') o
+        WHERE json_extract(o.value,'$.id')='goal' AND json_extract(o.value,'$.statement')='The requested change is made'"), 1);
+    assert_eq!(count("SELECT count(*) FROM runtime_tasks t, json_each(t.plan_json,'$.outcomes') o
+        WHERE json_extract(o.value,'$.id')='owner_addition'"), 1);
     assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='NATIVE_COORDINATOR_GUIDANCE_QUEUED'"), 1);
     assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED'"), 3);
     assert_eq!(count("SELECT count(*) FROM runtime_nodes WHERE node_id='third' AND objective='Use the amended pending objective'"), 1);
@@ -1312,15 +1439,128 @@ async fn active_steering_journey() {
     send("live-4", "Try the worker that finishes before tool admission").await;
     wait("SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED' AND json_extract(payload_json,'$.request')='live-4'").await;
     assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='NATIVE_COORDINATOR_GUIDANCE_QUEUED'"), 1);
+    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='PLAN_AMENDED'
+        AND json_extract(payload_json,'$.source_request')='live-4'"), 1);
+    assert_eq!(count("SELECT count(*) FROM runtime_tasks t, json_each(t.plan_json,'$.outcomes') o
+        WHERE json_extract(o.value,'$.id') IN ('goal','owner_addition','later_addition')"), 3);
+    assert_eq!(count("SELECT count(*) FROM runtime_nodes WHERE revision=1 AND node_id='work'
+        AND status='completed' AND result_json IS NOT NULL"), 1);
+    wait("SELECT count(*)=3 FROM runtime_nodes WHERE revision=1 AND stage='execution' AND status='completed'").await;
+    send("stale-amendment", "Request an amendment on a stale plan").await;
+    wait("SELECT count(*) FROM host_transcript WHERE text='Steering reply: Request an amendment on a stale plan'").await;
+    send("burst-gate", "Hold steering before the burst").await;
+    mark("steer-burst-entered").await;
+    send("burst-0", "Cancel the first burst handoff").await;
+    for i in 1..16 {
+        send(&format!("burst-{i}"), &format!("Queued behind the active handoff {i}")).await;
+    }
+    send("burst-tail", "Add the burst follow-up").await;
+    std::fs::write(project.join(".git/steer-burst-release"), "").unwrap();
+    wait("SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED' AND json_extract(payload_json,'$.request')='burst-tail'").await;
+    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='PLAN_AMENDED'
+        AND json_extract(payload_json,'$.source_request')='burst-tail'"), 1);
+    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED'
+        AND json_extract(payload_json,'$.request') IN ('stale-amendment','burst-0')"), 0);
+    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='STEERING_HANDED'
+        AND json_extract(payload_json,'$.request') LIKE 'burst-%'"), 18);
+    let facts = machine(&service, "product.facts", id, json!({"taskIds":[created["target"]]})).await;
+    let visible_plan = &facts["product"]["tasks"][created["target"].as_str().unwrap()]["workerPlan"];
+    assert_eq!(visible_plan["revision"], 1);
+    assert_eq!(count("SELECT count(*) FROM (SELECT e.summary FROM editions e
+        JOIN reports r ON r.id=e.report_id WHERE r.kind='pipeline' ORDER BY e.sequence DESC LIMIT 1)
+        WHERE summary='Plan revision 1; stage EXECUTING. Amendments: 3.'"), 1);
+    assert!(visible_plan["nodes"].as_array().unwrap().iter().any(|node| {
+        node["id"] == "burst_followup" && node["title"] == "Keep the last request in the burst"
+    }), "{visible_plan}");
+    // Earlier unconfirmed input fences in-batch refill. The amendment is
+    // already visible, but this new worker must wait for the next safe claim.
+    assert_eq!(count("SELECT count(*) FROM runtime_nodes WHERE revision=1 AND node_id='burst_followup'
+        AND status='pending' AND assignment_ref IS NULL"), 1);
     send("live-5", "Hold the final steering reply").await;
     mark("steer-final-entered").await;
     std::fs::write(project.join("scenario.txt"), "complete").unwrap();
-    wait("SELECT count(*)=3 FROM runtime_nodes WHERE revision=1 AND stage='execution' AND status='completed'").await;
+    wait("SELECT count(*)=4 FROM runtime_nodes WHERE revision=1 AND stage='execution' AND status='completed'").await;
     assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='REVIEW_STARTED'"), 0);
-    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED'"), 4);
+    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED'"), 6);
     std::fs::write(project.join(".git/steer-final-release"), "").unwrap();
     wait("SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED' AND json_extract(payload_json,'$.request')='live-5'").await;
-    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='USER_STEERING'"), 5);
+    wait("SELECT count(*)=5 FROM runtime_nodes WHERE revision=1 AND stage='execution' AND status='completed'").await;
+    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='USER_STEERING'"), 24);
+    service.stop().await.unwrap();
+    runner.await.unwrap().unwrap();
+}
+
+/// Exercise the Workspace entry and actual coordinator prompt on both sides
+/// of a cancelled planning turn, without starting an external model.
+async fn planning_steering_journey(restart: bool) {
+    let f = Fixture::new();
+    let project = f.0.join("project");
+    std::fs::write(project.join("scenario.txt"), "steering-planning-hold").unwrap();
+    let service = Service::bind_native(f.config(), Arc::new(Routes)).await.unwrap();
+    let registered = service.register(&project, "Planning steering").await.unwrap();
+    let id = registered["projectId"].as_str().unwrap();
+    service.activate(id).await.unwrap();
+    let runner = tokio::spawn(service.clone().serve());
+    let store = f.store();
+    let created = service.workspace(command(id, "tasks.create", json!(id), "create",
+        json!({"description":"Planning steering fixture","checkout":{"kind":"main"}}))).await.unwrap();
+    let started = service.workspace(command(id, "tasks.start", created["target"].clone(), "start", json!({}))).await.unwrap();
+    let execution = started["target"].as_str().unwrap();
+    let count = |sql: &str| store.read(|db| Ok(db.query_row(sql, [], |r| r.get::<_, i64>(0))?)).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !project.join(".git/steer-planning-entered").exists() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }).await.expect("initial planning prompt did not reach the peer");
+    for (key, text) in [
+        ("planning-first", "Add the first planning requirement"),
+        ("planning-second", "Add the second planning requirement; deny-write: locked.txt"),
+    ] {
+        service.prompt_execution(id, execution, text, Some(key), json!([])).await.unwrap();
+    }
+    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='USER_STEERING'
+        AND json_extract(payload_json,'$.delivery')='boundary'"), 2);
+    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type IN ('STEERING_HANDED','PLAN_ACCEPTED')"), 0);
+
+    let (service, runner) = if restart {
+        service.cancel_execution(id, execution).await.unwrap();
+        assert_eq!(count("SELECT count(*) FROM runtime_tasks WHERE state='PAUSED'"), 1);
+        assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED'"), 0);
+        service.stop().await.unwrap();
+        runner.await.unwrap().unwrap();
+        drop(service);
+        let reopened = Service::bind_native(f.config(), Arc::new(Routes)).await.unwrap();
+        reopened.activate(id).await.unwrap();
+        let runner = tokio::spawn(reopened.clone().serve());
+        let paused = read_page(&reopened, json!({"protocol":{"major":2,"mapping":2},"requestId":"page",
+            "projectId":id,"operation":"tasks.page","payload":{"target":id,"cursor":null,"limit":50}})).await;
+        reopened.control_execution(json!({"projectId":id,"executionId":execution,"requestId":"resume",
+            "action":"resume","expectedVersion":paused["data"]["value"]["items"][0]["version"]})).await.unwrap();
+        (reopened, runner)
+    } else {
+        std::fs::write(project.join(".git/steer-planning-release"), "").unwrap();
+        (service, runner)
+    };
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while count("SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED'
+            AND json_extract(payload_json,'$.request') IN ('planning-first','planning-second')") < 2 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }).await.unwrap_or_else(|_| {
+        let events = store.read(|db| Ok(db.prepare("SELECT type FROM runtime_events ORDER BY id DESC LIMIT 20")?
+            .query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?)).unwrap();
+        panic!("planning inputs did not settle (restart={restart}): {events:?}");
+    });
+    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='STEERING_HANDED'"), 2);
+    assert_eq!(count("SELECT count(*) FROM runtime_tasks t, json_each(t.plan_json,'$.outcomes') o
+        WHERE json_extract(o.value,'$.id') IN ('goal','first_owner','second_owner')"), 3);
+    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='PLAN_ACCEPTED'"), if restart { 1 } else { 2 });
+    assert_eq!(count("SELECT count(*) FROM runtime_nodes WHERE objective='Change work.txt' AND assignment_ref IS NOT NULL"), 0);
+    let facts = machine(&service, "product.facts", id, json!({"taskIds":[created["target"]]})).await;
+    let task = &facts["product"]["tasks"][created["target"].as_str().unwrap()];
+    assert_eq!(task["workerPlan"]["nodes"][0]["title"], "Deliver both planning requirements");
+    assert_eq!(task["writeDenials"][0]["path"], "locked.txt");
     service.stop().await.unwrap();
     runner.await.unwrap().unwrap();
 }
@@ -2565,7 +2805,10 @@ async fn controls(scenario: &str, action: &str) {
                     (SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED'),
                     (SELECT count(*) FROM runtime_events WHERE type='TURN_INTERRUPTED')",
             [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?)).unwrap();
-        assert_eq!((completed, applied, delivered, interrupted), (1, 1, 1, 0));
+        assert_eq!((completed, applied, delivered, interrupted), (1, 0, 1, 0));
+        assert_eq!(store.read(|db| Ok(db.query_row(
+            "SELECT count(*) FROM runtime_events WHERE type='STEERING_COORDINATION_REQUIRED'",
+            [], |r| r.get::<_, i64>(0))?)).unwrap(), 1);
         assert_eq!(store.read(|db| Ok(db.query_row(
             "SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED' AND json_type(payload_json,'$.channel_id')='text'",
             [], |r| r.get::<_, i64>(0))?)).unwrap(), 1);
@@ -3101,7 +3344,12 @@ async fn coordinator_prompt_language(
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }).await.unwrap_or_else(|_| {
-            panic!("{engine:?} {language} did not observe {phase}: {:?}", observations(&project));
+            let events = store.read(|db| Ok(db.prepare(
+                "SELECT id, type, substr(coalesce(json_extract(payload_json,'$.reason'), json_extract(payload_json,'$.node'), json_extract(payload_json,'$.state'), ''),1,60)
+                 FROM runtime_events ORDER BY id DESC LIMIT 30")?
+                .query_map([], |row| Ok(format!("{} {} {}", row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))?
+                .collect::<Result<Vec<_>, _>>()?)).unwrap_or_default();
+            panic!("{engine:?} {language} did not observe {phase}: {:?}\nnewest runtime events first:\n{}", observations(&project), events.join("\n"));
         });
     };
     wait_for_prompt("worker").await;
@@ -5619,6 +5867,14 @@ async fn terminal_mcp_journey(scenario: &str, engine: &str) {
     runner.await.unwrap().unwrap();
 }
 
+fn coordinator_worker_stop_probe() {
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        tokio::time::timeout(Duration::from_secs(70), coordinator_stops_exact_worker_and_replans())
+            .await.expect("coordinator worker stop journey timed out");
+    });
+    println!("Coordinator stop: exact refusal and replay, supervised command and wait settled, sibling retained, replacement reviewed and verified");
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref()
         == Some(workspace_service::native_command_supervisor::MODE)
@@ -5653,6 +5909,25 @@ fn main() {
             tokio::time::timeout(Duration::from_secs(110), typed_deliverables::run(mode.ends_with("replan-probe"), mode.ends_with("auto-probe")))
                 .await.expect("typed deliverables timed out").expect("typed deliverables refused");
         });
+        return;
+    }
+    if matches!(mode.as_str(), "handoff-pump-probe" | "handoff-pump-interrupt-probe") {
+        assert!(!namespace_host::assert_unavailable_view(), "the handoff pump journey needs the real plan-admission namespace");
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            tokio::time::timeout(Duration::from_secs(110), handoff_pump::run(mode.contains("interrupt")))
+                .await.expect("handoff pump journey timed out").expect("handoff pump journey refused");
+        });
+        println!("handoff pump journey ({mode}) passed");
+        return;
+    }
+    if matches!(mode.as_str(), "waits-restart-handoff-probe" | "waits-restart-outage-probe") {
+        assert!(!namespace_host::assert_unavailable_view(), "the waits restart journey needs the real plan-admission namespace");
+        let outage = mode.contains("outage");
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            tokio::time::timeout(Duration::from_secs(150), waits_restart::run(outage))
+                .await.expect("waits restart journey timed out").expect("waits restart journey refused");
+        });
+        println!("waits restart journey ({mode}) passed");
         return;
     }
     if mode == "language-probe" {
@@ -5754,6 +6029,31 @@ fn main() {
     if mode == "coordinator-prompt-language-probe" {
         assert!(!namespace_host::assert_unavailable_view(), "the prompt language probe needs the real plan-admission namespace");
         assert_coordinator_prompt_language(&tokio::runtime::Runtime::new().unwrap());
+        return;
+    }
+
+    if mode == "coordinator-worker-stop-probe" {
+        assert!(!namespace_host::assert_unavailable_view(), "the stop fixture needs the real plan-admission namespace");
+        coordinator_worker_stop_probe();
+        return;
+    }
+    // Unlike the generic task controls, this journey needs a worker ID and
+    // reason bound to the exact live assignment.
+    if mode == "control-probe=stop-siblings:worker_stop" {
+        assert!(!namespace_host::assert_unavailable_view(), "the owner stop fixture needs the real plan-admission namespace");
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            tokio::time::timeout(Duration::from_secs(30), positive_owner_control("worker_stop"))
+                .await.expect("owner worker stop journey timed out");
+        });
+        println!("Owner worker stop: exact worker exited and independent sibling finished");
+        return;
+    }
+    if mode == "active-steering-journey-probe" {
+        assert!(!namespace_host::assert_unavailable_view(), "the steering journey needs the real plan-admission namespace");
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            tokio::time::timeout(Duration::from_secs(60), active_steering_journey())
+                .await.expect("active steering journey timed out");
+        });
         return;
     }
 
@@ -5924,6 +6224,7 @@ fn main() {
     }
     if mode.is_empty() {
         assert_coordinator_prompt_language(&tokio::runtime::Runtime::new().unwrap());
+        coordinator_worker_stop_probe();
     }
     if mode.is_empty() || mode == "active-steering-probe" {
         tokio::runtime::Runtime::new().unwrap().block_on(async {

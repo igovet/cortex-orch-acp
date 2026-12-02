@@ -35,6 +35,19 @@ describe("workers kept from a read that could not be refreshed", () => {
   });
 });
 
+it("keeps queued worker guidance out of the coordinator queue", () => {
+  const s = state({ status: "working", executionId: "e" }, [worker()]);
+  const message = { taskId: "t", text: "hello", mode: "send_now" as const, delivery: "queued" as const, at: 1, deliveredAt: null, failure: null };
+  s.messages = [
+    { ...message, id: "worker", workerId: "w1" },
+    { ...message, id: "unbound-direct", workerId: null },
+    { ...message, id: "coordinator", mode: "queue", workerId: null },
+  ];
+  const m = sessionModel(buildIndex(s, 0), "t")!;
+  expect(m.queue.map(x => x.id)).toEqual(["coordinator"]);
+  expect(m.messages.find(x => x.id === "worker")?.workerId).toBe("w1");
+});
+
 it("retains the observation without announcing a live wait after disconnect or execution change", () => {
   const wait = { runId: "job", open: true, state: "running", observedAt: 100, nextCheck: 200, deadline: 300 };
   const source = state({ status: "working", process: "live", executionId: "e" }, [worker({ externalWait: wait })]);

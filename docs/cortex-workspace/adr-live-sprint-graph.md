@@ -28,6 +28,7 @@ Create tasks turns an approved plan version into drafts. Afterwards the owner ma
 - Older services, offline caches and partly read sprints stay read-only, with the reason shown.
 - A concurrent edit is refused with `stale_graph_revision`; the owner sees the new graph and repeats.
 - The live graph may diverge from the approved plan; the page says how.
+- The model and effort selected for a new sprint control its planning conversation. Created plan tasks normally use the routing profile per planned complexity, supported efforts and observed provider usage. Older saved sprints with an explicit task-wide route retain it; if no usable profile route exists, the task uses the default coordinator.
 
 ## References
 

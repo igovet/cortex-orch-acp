@@ -56,6 +56,7 @@ mod native_documents;
 mod native_driver;
 mod native_effects;
 mod native_cargo;
+mod native_shared_verification;
 mod native_engine_policy;
 mod native_instructions;
 pub mod native_mcp;
@@ -76,6 +77,7 @@ mod native_results;
 mod native_publication_language;
 mod native_review_delivery;
 mod native_route_hold;
+mod native_resources;
 pub mod native_routes;
 pub mod native_runtime;
 mod release_failure_log;
@@ -859,6 +861,7 @@ impl Service {
                         // is resumed, never left in RECOVERING. A failure to relaunch
                         // leaves an explicit, stoppable task, not a failed project.
                         Ok(()) => {
+                            let _ = runtime.recover_pull_resolution(id).await;
                             let _ = runtime.continue_owed_tasks().await;
                             Ok(runtime)
                         }
@@ -1363,7 +1366,7 @@ impl Service {
             "service.stop" if params == json!({}) => Ok(json!({"outcome":"stop_requested"})),
             "service.capabilities" if params == json!({}) => Ok(
                 json!({"channel":workspace_protocol::channel::current().name,"application":workspace_protocol::channel::current().title,"methods":["native.query","native.board","native.history.follow","service.status","service.capabilities","service.subscribe","service.subscribe.code","sidebar.read","sidebar.markSeen","projectRelease.propose","projectRelease.show","projectRelease.approve","projectRelease.run","projectRelease.status","service.stop","projects.list","projects.register","projects.rename","projects.remove","projects.activate","projects.status","workspace","executions.cancel","executions.prompt","executions.control","machine.call","directories.search","directories.cancel","terminal.open","terminal.read","terminal.write","terminal.resize","terminal.close","voice.settings","voice.setLanguage","voice.start","voice.download","voice.read","voice.stop","voice.cancel","remote.status","remote.enable","remote.pairing.start","remote.pairing.cancel","remote.pairing.decide","remote.devices.revoke","remote.relay.set","remote.sudo.set","askpass.list","askpass.answer","owner_actions.list","owner_actions.act","notifications.report","notifications.opened","notifications.take","releaseQualification.run","releaseQualification.status","releaseQualification.artifact","releaseQualification.log"],"releaseQualificationProfiles":[cortex_core::lifecycle::release_qualification::PROFILE_ID],"machine":true,"permissions":false,"sessionOptions":false,
-                    "taskWorktrees":true,"resultQa":true,"codeLsp":true,"codeLspDevOverrides":workspace_protocol::channel::current().is_dev()}),
+                    "taskWorktrees":true,"resultQa":true,"backgroundGitFetch":true,"codeLsp":true,"pasteProjectFile":true,"codeLspDevOverrides":workspace_protocol::channel::current().is_dev()}),
             ),
             "sidebar.read" | "sidebar.markSeen" => self.sidebar(method, params).await,
             method if method.starts_with("projectRelease.") => self.project_release_call(method, params).await,

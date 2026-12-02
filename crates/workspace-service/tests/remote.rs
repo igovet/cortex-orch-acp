@@ -319,6 +319,8 @@ async fn scenario() {
             json!({"op":"repo.file.save","projectId":"p","params":{}}),
         ),
         ("machine.call", json!({"op":"repo.file.lease.acquire","projectId":"p","params":{"file":"a.txt"}})),
+        ("machine.call", json!({"op":"project.paste_file","projectId":"p","params":{"action":"stage"}})),
+        ("machine.call", json!({"op":"project.paste_file","projectId":"p","params":{"action":"save","confirmed":true}})),
         ("machine.call", json!({"op":"repo.file.lease.renew","projectId":"p","params":{"file":"a.txt"}})),
         ("machine.call", json!({"op":"repo.file.lease.release","projectId":"p","params":{"file":"a.txt"}})),
         ("machine.call", json!({"op":"repo.file.lease.status","projectId":"p","params":{"file":"a.txt"}})),

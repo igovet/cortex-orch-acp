@@ -212,6 +212,8 @@ pub enum CoreQuery {
     TasksBoard(Target),
     #[serde(rename = "tasks.get")]
     TaskGet(Target),
+    #[serde(rename = "tasks.description")]
+    TaskDescription(Target),
     #[serde(rename = "tasks.state")]
     TaskState(Target),
     #[serde(rename = "tasks.options")]
@@ -361,7 +363,7 @@ pub fn identity(id: &str) -> Result<(), &'static str> {
     }
 }
 fn text(value: &str) -> Result<(), &'static str> {
-    if value.chars().count() > 32000 {
+    if value.chars().count() > crate::TEXT_CHARACTERS {
         Err("text_too_large")
     } else {
         Ok(())
@@ -437,6 +439,7 @@ impl NativeBody for CoreQuery {
             }
             Self::TasksBoard(t)
             | Self::TaskGet(t)
+            | Self::TaskDescription(t)
             | Self::TaskState(t)
             | Self::TaskOptions(t)
             | Self::ExecutionGet(t)

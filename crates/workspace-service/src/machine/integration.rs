@@ -263,6 +263,20 @@ pub(super) async fn automatic(
     integrate(root, project, state, params, git, true).await
 }
 
+/// A separate per-task worktree is a valid Automatic sprint checkout only when
+/// the saved sprint and its membership agree. This keeps malformed legacy task
+/// checkouts on the existing fail-closed path.
+fn separate_worktree_sprint_member(saved: &Value, task: &str, sprint_id: &Value) -> bool {
+    saved["sprints"].as_array().into_iter().flatten().any(|sprint| {
+        sprint["id"] == *sprint_id
+            && sprint["checkout"]["kind"] == "worktree"
+            && sprint["checkout"]["shared"] == false
+            && sprint["taskIds"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id == task))
+    })
+}
+
 fn automatic_member(saved: &Value, task: &str, expected_sprint: &Value, recheck: &Value) -> bool {
     let record = &saved["tasks"][task];
     record["sprintId"] == *expected_sprint
@@ -438,12 +452,6 @@ async fn integrate(
         {
             return Ok(json!({"deferred":true}));
         }
-        if record["checkout"]["kind"] != "main" && !context::shared_member(root, project, task)? {
-            return Err(refuse(
-                "native_worktree_unavailable",
-                "Automatic requires the project folder checkout.",
-            ));
-        }
         let accepted = &record["acceptance"];
         let consent = &accepted["finishConsent"];
         let finish_consent_target = super::task_review::finish_branch(&consent["targetBranch"]);
@@ -595,6 +603,25 @@ async fn integrate(
     }
     if no_file_changes {
         return finish_no_changes(root, project, state, task, record, scheduler_sprint, recheck, automatic);
+    }
+    if automatic
+        && record["checkout"]["kind"] == "worktree"
+        && !context::shared_member(root, project, task)?
+    {
+        if separate_worktree_sprint_member(&saved, task, scheduler_sprint) {
+            // This branch runs only after the accepted runtime result and its
+            // current source have been verified. Keep the task ready for owner
+            // integration; never commit into the project's open checkout here.
+            return Ok(json!({
+                "ownerIntegration": true,
+                "code": "separate_worktree_merge",
+                "reason": "This task is complete in its own worktree. Review and merge its branch yourself."
+            }));
+        }
+        return Err(refuse(
+            "native_worktree_unavailable",
+            "Automatic requires the project folder checkout or an admitted separate-worktree sprint.",
+        ));
     }
     if contained {
         return already_in_target();

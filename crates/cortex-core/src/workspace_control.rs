@@ -977,7 +977,7 @@ pub fn rework_binding_for_execution(
     db: &Connection, root: &str, project: &str, actor: &str, execution: &str,
 ) -> CoreResult<Binding> {
     let b = binding_with(db, root, project, actor, execution, true)?;
-    let raw = projections::task_with_disposition(db, project, root, &b.draft, false)?
+    let raw = projections::task_with_disposition(db, project, root, &b.draft, false, false)?
         .ok_or(CoreError::Refused("native_execution_binding_invalid"))?;
     if raw.execution_id.as_deref() != Some(execution)
         || raw.warnings.iter().any(|w| w == projections::CONTRADICTORY_EVIDENCE)
@@ -1095,7 +1095,7 @@ fn unsettled_tx(db: &rusqlite::Transaction<'_>, task: &str) -> CoreResult<bool> 
     )?)
 }
 pub(super) fn checked_owner_text(request: &Value) -> CoreResult<(&str, Vec<String>, Vec<String>)> {
-    let text=request["text"].as_str().filter(|s|!s.trim().is_empty()&&s.chars().count()<=32_000).ok_or(CoreError::Refused("invalid_message"))?;
+    let text=request["text"].as_str().filter(|s|!s.trim().is_empty()&&s.chars().count()<=workspace_protocol::TEXT_CHARACTERS).ok_or(CoreError::Refused("invalid_message"))?;
     if request.get("attachments").is_some_and(|a|a.as_array().is_none_or(|a|!a.is_empty())) {return refuse("native_attachments_unavailable");}
     // Parsed before anything is kept: a denial outside the project refuses whole.
     let denied=lifecycle::steering::parse_denials(text)?;
@@ -1783,10 +1783,39 @@ pub fn decisions(store: &Store, project: &str, actor: &str, request: &Value) -> 
         let token=crate::digest(format!("{revision}:{limit}").as_bytes());
         let after=if let Some(c)=request["cursor"].as_str() {c.strip_prefix(&format!("{token}.")).and_then(|s|s.parse::<usize>().ok()).ok_or(CoreError::Refused("invalid_cursor"))?}else{0};
         if after>items.len(){return refuse("invalid_cursor");}
-        let next=(after+limit).min(items.len());
-        let watermark:i64=db.query_row("SELECT coalesce((SELECT high_watermark FROM workspace_outbox_state WHERE project_id=?),0)",[project],|r|r.get(0))?;
-        let result=json!({"items":items[after..next],"nextCursor":if next<items.len(){Some(format!("{token}.{next}"))}else{None},"highWatermark":watermark.to_string(),"decisionRevision":revision});
-        workspace_protocol::validate("DecisionPage",&result).map_err(|_|CoreError::Refused("native_decision_page_unavailable"))?;
+        let watermark: i64 = db.query_row(
+            "SELECT coalesce((SELECT high_watermark FROM workspace_outbox_state WHERE project_id=?),0)",
+            [project], |r| r.get(0),
+        )?;
+        let cursor = |next| (next < items.len()).then(|| format!("{token}.{next}"));
+        let mut result = json!({
+            "items": [], "nextCursor": null, "highWatermark": watermark.to_string(),
+            "decisionRevision": revision,
+        });
+        // Fit complete cards, including escaped answer text, separators and the actual
+        // next cursor. The cursor still binds the requested limit and decision revision.
+        let empty_bytes = serde_json::to_vec(&result)?.len();
+        let mut item_bytes = 0;
+        let mut next = after;
+        for item in &items[after..after.saturating_add(limit).min(items.len())] {
+            let added = serde_json::to_vec(item)?.len() + usize::from(next > after);
+            let cursor_bytes = serde_json::to_vec(&cursor(next + 1))?.len();
+            if empty_bytes - b"null".len() + cursor_bytes + item_bytes + added
+                > workspace_protocol::PAGE_CONTENT_BYTES
+            {
+                break;
+            }
+            item_bytes += added;
+            next += 1;
+        }
+        // Never skip an oversized card or return a cursor without progress.
+        if next == after && after < items.len() {
+            return refuse("native_decision_page_unavailable");
+        }
+        result["items"] = json!(items[after..next]);
+        result["nextCursor"] = json!(cursor(next));
+        workspace_protocol::validate("DecisionPage", &result)
+            .map_err(|_| CoreError::Refused("native_decision_page_unavailable"))?;
         Ok(result)
     })
 }

@@ -299,6 +299,7 @@ pub struct NativeHost {
     pub(super) executor: Arc<StoreExecutor>,
     pub(super) root: PathBuf,
     pub(super) driver: tokio::sync::Mutex<()>,
+    pub(super) verification_running: std::sync::Mutex<std::collections::HashSet<String>>,
     pub(super) commands: crate::native_commands::Running,
     pub(super) worker_stops: WorkerStops,
     pub(super) capacity_changed: Arc<tokio::sync::Notify>,
@@ -435,6 +436,7 @@ impl NativeHost {
             executor,
             root,
             driver: tokio::sync::Mutex::new(()),
+            verification_running: Default::default(),
             commands: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             worker_stops: Default::default(),
             capacity_changed: Arc::new(tokio::sync::Notify::new()),
@@ -986,6 +988,7 @@ impl NativeHost {
             executor: self.executor.clone(),
             credential: credential.clone(),
             root: root.clone(),
+            project_skills: std::sync::OnceLock::new(),
             logical: self.root.clone(),
             worktree: worktree.clone(),
             owner: owner.clone(),
@@ -1057,6 +1060,14 @@ impl NativeHost {
                 return Err(error);
             }
         };
+        if crate::native_skills::project_files(&identity.role, identity.profile.as_deref(), identity.stage.as_deref()) {
+            let checkout = root.clone();
+            let channel = credential.channel_id.clone();
+            let catalogue = tokio::task::spawn_blocking(move || crate::native_skills::StartupCatalogue::capture(&checkout, &channel))
+                .await
+                .unwrap_or_else(|_| crate::native_skills::StartupCatalogue::unavailable());
+            let _ = policy.project_skills.set(Arc::new(catalogue));
+        }
         if let Some(error) = wait.as_ref().and_then(WorkerLaunch::interruption) {
             self.settle_unstarted(credential, reservation).await?;
             return Err(error);
@@ -1073,14 +1084,6 @@ impl NativeHost {
         if worktree.is_some() {
             crate::native_instructions::append(&mut instructions, "\n\nThis task uses a linked checkout. Use advertised Cortex project file tools for assigned repository edits. External MCP servers are not attached to this checkout.");
         }
-        let project_context = crate::native_skills::project_files(
-            &identity.role,
-            identity.profile.as_deref(),
-            identity.stage.as_deref(),
-        )
-        .then(|| crate::native_skills::section(&root))
-        .flatten()
-        .unwrap_or_default();
         let mut attempt: u32 = 0;
         let launch_wait_began = tokio::time::Instant::now();
         let mut launch_backoff = Duration::from_secs(1);
@@ -1226,7 +1229,7 @@ impl NativeHost {
                 // tools, bypass, hooks, plugins, skills or other MCP configuration.
                 let meta = (engine_kind == cortex_engine::environment::EngineKind::Claude)
                     .then(|| {
-                        let mut meta = crate::native_engine_policy::claude_session_meta();
+                        let mut meta = crate::native_engine_policy::claude_task_session_meta();
                         meta["systemPrompt"] = json!(&instructions);
                         if worktree.is_some() {
                             // Worktree code is not an authority for native settings.
@@ -1506,7 +1509,6 @@ impl NativeHost {
             session,
             instructions,
             competency_modules,
-            project_context,
             engine_kind,
             policy,
             active_steering: steering,
@@ -1756,7 +1758,6 @@ pub struct SessionDriver {
     session: Session,
     instructions: String,
     competency_modules: Vec<Value>,
-    project_context: String,
     engine_kind: cortex_engine::environment::EngineKind,
     policy: Arc<CorePolicy>,
     active_steering: bool,
@@ -1953,7 +1954,8 @@ impl SessionDriver {
             }
             None => format!("{evidence_text}{text}{live_steering}"),
         };
-        let mut prompt = format!("{}\n\n{capsule}\n\n{brief}", self.project_context);
+        let project_context = self.policy.project_skills.get().map_or("", |catalogue| catalogue.prompt.as_str());
+        let mut prompt = format!("{project_context}\n\n{capsule}\n\n{brief}");
         if self.engine_kind == EngineKind::OpenCode {
             prompt = format!("{}\n\n{prompt}", self.instructions);
         }
@@ -3439,6 +3441,7 @@ struct CorePolicy {
     executor: Arc<StoreExecutor>,
     credential: Credential,
     root: PathBuf,
+    project_skills: std::sync::OnceLock<Arc<crate::native_skills::StartupCatalogue>>,
     logical: PathBuf,
     worktree: Option<String>,
     owner: OwnerEpoch,
@@ -3722,7 +3725,7 @@ impl PermissionPolicy for CorePolicy {
             // the runtime for a policy refusal or a card nobody could answer.
             let mut decider = "runtime".to_owned();
             let mut owner_outcome: Option<(&str, String, Value)> = None;
-            if worktree {
+            if worktree && verdict.rule != "native_project_search" {
                 verdict.action = Action::Refuse;
                 verdict.rule = "worktree_native_effect_unavailable";
             }
@@ -3829,6 +3832,7 @@ impl GatewayCore for CorePolicy {
         matches!(
             name,
             "read_skill"
+                | "list_project_skills"
                 | "read_batch"
                 | "ask_question"
                 | "user_question_request"
@@ -3848,6 +3852,7 @@ impl GatewayCore for CorePolicy {
                 | "escalation_request"
                 | "command_wait"
                 | "external_job_wait"
+                | cortex_core::scheduler::policy::SHARED_FILE_COORDINATION
         ) || name == crate::native_related::TOOL
             || crate::native_task_proposals::supports(name)
             || name == crate::native_release_verification::TOOL
@@ -4424,6 +4429,20 @@ impl CorePolicy {
                     self.steer_worker_stop(channel, arguments).await.map(crate::native_sources::reply),
                 );
             }
+            if name == cortex_core::scheduler::policy::SHARED_FILE_COORDINATION {
+                if arguments["path"].as_str().is_some_and(|path| crate::native_project::protected(&self.root, path).is_some()) {
+                    return Ok(crate::native_tool_errors::reply("invalid_shared_file_coordination"));
+                }
+                let (credential, expected) = (self.credential.clone(), channel.clone());
+                let result = receive(self.executor.write(move |db| {
+                    let identity = channels::authenticate(db, &credential.channel_id, credential.secret(), true)?;
+                    if !same(&identity, &expected) {
+                        return Err(CoreError::Refused("channel_identity_changed"));
+                    }
+                    cortex_core::scheduler::policy::shared_file_coordination(db, &identity, &credential.channel_id, &arguments)
+                }).map_err(tool_error)?).await;
+                return crate::native_tool_errors::outcome(result.map(crate::native_sources::reply));
+            }
             if name == "command_wait" {
                 let (c, expected) = (self.credential.clone(), channel.clone());
                 let result = receive(self.executor.write(move |db| {
@@ -4827,6 +4846,18 @@ impl CorePolicy {
                     json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"isError":false}),
                 );
             }
+            if name == "list_project_skills" {
+                if !same(&self.identity(true).await?, channel) {
+                    return Err(Error::Refused("channel_identity_changed"));
+                }
+                let Some(catalogue) = self.project_skills.get() else {
+                    return Ok(crate::native_tool_errors::reply("project_skills_unavailable"));
+                };
+                return Ok(match catalogue.page(&arguments) {
+                    Ok(page) => crate::native_sources::reply(page),
+                    Err(code) => crate::native_tool_errors::reply(code),
+                });
+            }
             if name == "read_skill" {
                 let value = receive(
                     self.executor
@@ -4865,10 +4896,11 @@ impl CorePolicy {
                 // precise, correctable tool error, never a bare authority refusal.
                 let (valid, profile, project, arguments) = value;
                 let root = self.root.clone();
+                let catalogue = self.project_skills.get().cloned();
                 let result = tokio::task::spawn_blocking(move || {
                     let skill = arguments["skill"].as_str().unwrap_or("");
                     if valid {
-                        crate::native_skills::read(&root, &profile, skill, project)
+                        crate::native_skills::read_published(&root, &profile, skill, catalogue.as_deref().filter(|_| project))
                     } else {
                         crate::native_skills::invalid(skill, &profile, project)
                     }

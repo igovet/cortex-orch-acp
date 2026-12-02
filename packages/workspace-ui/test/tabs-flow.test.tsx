@@ -48,6 +48,16 @@ describe("browser tabs", () => {
     expect(where()).toBe(HOME);
   });
 
+  it("opens a new task from a Cyrillic shortcut in a focused input", async () => {
+    await mount(HOME);
+    const input = document.createElement("input"); document.body.append(input); input.focus();
+    const e = new KeyboardEvent("keydown", { key: "т", code: "KeyN", ctrlKey: true, bubbles: true, cancelable: true });
+    input.dispatchEvent(e); await flush(); await flush();
+    expect(e.defaultPrevented).toBe(true);
+    expect(where()).toBe(NEW);
+    input.remove();
+  });
+
   it("a sidebar link changes only the active tab", async () => {
     await mount(HOME);
     await newTab();
@@ -199,8 +209,61 @@ describe("browser tabs", () => {
     expect(document.getElementById(ids[0])?.closest(".ws-pane")).toBe(shown());
   });
 
-  it("ten tabs add no timers, and a parked tab reads the machine only when it is back on view", async () => {
+  it("releases older read-only pane bodies without closing their tabs or losing Back and Forward", async () => {
+    await mount(INBOX);
+    await open(TASK);
+    const first = shown(), firstContent = first.firstElementChild;
+    await newTab(); await open(TASK);
+    const second = shown(), secondContent = second.firstElementChild;
+    await newTab(); await open(TASK);
+    expect(first.firstElementChild).toBe(firstContent);
+    await newTab(); await open(TASK);
+    expect(tabs()).toHaveLength(4);
+    expect(first.childElementCount).toBe(0);
+    expect(firstContent?.isConnected).toBe(false);
+    expect(second.firstElementChild).toBe(secondContent);
+    expect(all(".ws-pane").filter(pane => pane.childElementCount > 0)).toHaveLength(3);
+
+    tabs()[0].click(); await flush(); await flush();
+    expect(shown()).toBe(first);
+    expect(where()).toBe(TASK);
+    expect(first.firstElementChild).not.toBe(firstContent);
+    expect(first.childElementCount).toBeGreaterThan(0);
+    expect(second.childElementCount).toBe(0);
+    $<HTMLButtonElement>('button[aria-label="Back"]')!.click(); await flush();
+    expect(where()).toBe(INBOX);
+    $<HTMLButtonElement>('button[aria-label="Forward"]')!.click(); await flush();
+    expect(where()).toBe(TASK);
+  });
+
+  it("does not release an older conversation with an unsent message", async () => {
     const script = scriptedPort();
+    await mount(TASK, script.port);
+    script.emit(projection("2", state({ status: "working", executionId: "e", process: "live" })));
+    await flush(); await flush();
+    const pane = shown(), message = pane.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')!;
+    typeInto(message, "Keep this unsent message");
+    for (let i = 0; i < 4; i++) await newTab();
+    expect(pane.contains(message)).toBe(true);
+    tabs()[0].click(); await flush();
+    expect(shown().querySelector('textarea[aria-label="Message"]')).toBe(message);
+    expect(message.value).toBe("Keep this unsent message");
+    typeInto(message, "");
+    for (const tab of tabs().slice(1)) { tab.click(); await flush(); }
+    expect(pane.childElementCount).toBe(0);
+  });
+
+  it("ten tabs add no timers, and a recent parked tab reads the machine only when it is back on view", async () => {
+    const script = scriptedPort();
+    const interests = new Set<{ kind: string; task?: string }>();
+    script.port.interest = (_project, kind, task) => {
+      const hold = { kind, task };
+      interests.add(hold);
+      return () => { interests.delete(hold); };
+    };
+    // The title band holds status and the visible conversation holds facts.
+    const activeReads = () => [...interests].sort((a, b) => a.kind.localeCompare(b.kind));
+    const expectedReads = [{ kind: "facts", task: "t" }, { kind: "status", task: "t" }];
     const live = new Set<unknown>();
     const { setInterval: set, clearInterval: clear } = globalThis;
     globalThis.setInterval = ((f: () => void, ms?: number) => { const id = set(f, ms); if ((ms ?? 0) >= 100) live.add(id); return id; }) as typeof setInterval; // jsdom's rAF is a 16 ms interval.
@@ -214,15 +277,23 @@ describe("browser tabs", () => {
       tabs()[0].click(); await flush();
       expect(live.size).toBe(baseline);
       expect(tabs()[0].textContent).toBe("Fix the race");
-      const parked = all('.ws-pane[data-parked]')[0];
+      expect(activeReads()).toEqual(expectedReads);
+      const parked = $('[aria-labelledby="ws-tab-10"]')!;
       const before = parked.textContent;
+      expect(before).toContain("Fix the race");
       script.emit(projection("2", state({ description: "Words that arrived later", title: "Renamed" })));
       await flush();
       expect(parked.textContent).toBe(before);
       expect(titles().every(t => t === "Renamed")).toBe(true);
-      tabs()[1].click(); await flush(); await flush();
+      tabs()[9].click(); await flush(); await flush();
       expect(shown()).toBe(parked);
       expect(parked.textContent).toContain("Words that arrived later");
+      $(".ws-tab[data-on] .ws-tab-x")!.click(); await flush();
+      expect(parked.isConnected).toBe(false);
+      expect(activeReads()).toEqual(expectedReads);
+      unmount();
+      expect(interests.size).toBe(0);
+      expect(live.size).toBe(0);
     } finally { globalThis.setInterval = set; globalThis.clearInterval = clear; }
   });
 });

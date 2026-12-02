@@ -28,12 +28,13 @@ const NO_UPSTREAM = "No upstream branch";
 const NOTHING_TO_PULL = "Nothing to pull in the last fetched state. Fetch to check the upstream.";
 const NOTHING_TO_PUSH = "Nothing to push";
 const NOTHING_TO_COMMIT = "Nothing to commit";
+const WORKTREE_UNAVAILABLE = "Worktree unavailable. Restore the original checkout and refresh.";
 const MERGING = "A merge of this task is in progress. Resolve or abort it first.";
 /** Local and remote both have commits the other lacks (last fetched state): a fast-forward is impossible and Cortex never force-pushes. */
-export const DIVERGED = "The local and remote histories diverged. Choose Pull… to merge or rebase the remote commits, then push.";
+export const DIVERGED = "The local and remote histories diverged. Choose Pull… to merge the remote commits, then push.";
 export const PULL_FIRST = "The remote has commits you do not have. Pull first.";
 /** A merge or rebase over uncommitted changes could not be aborted exactly, and nothing here stashes. */
-export const DIRTY = "Commit your uncommitted changes first. A merge or rebase over them could not be aborted exactly, and nothing is stashed.";
+export const DIRTY = "Commit your uncommitted changes first. A merge over them could not be aborted exactly, and nothing is stashed.";
 export const DETACHED = "This checkout is not on a branch (detached HEAD)";
 /** What every other Git action says while a pull is stopped in the checkout. */
 export const STOPPED = "A pull is stopped in this checkout. Continue or abort it first.";
@@ -104,28 +105,32 @@ export function viewPrItem(task: Task, f: Pick<GitFacts, "offered" | "gate">): G
   return { id: "view_pr", label: "View PR", icon: "external", why: task.integration.url ? f.gate("open_pull_request") : PR_UNKNOWN };
 }
 
+export const pullResolving = (c: RepoCheckout) => c.pullResolution?.state === "starting" || c.pullResolution?.state === "resolving";
+
 /** The menu: always the same items in the same order, each on or off with its reason. Task-only items need a task on view. */
 export function gitItems(f: GitFacts): GitItem[] {
   const c = f.checkout, v = f.task, t = v?.task;
   const busy = f.running ? RUNNING : undefined;
   const merging = t && inConflict(t) ? MERGING : undefined;
   const stopped = stoppedPull(c, t);
-  const held = merging ?? (stopped ? STOPPED : undefined);
+  const resolving = c && pullResolving(c) ? "Conflict resolution is running. Stop the resolving task first." : undefined;
+  const held = resolving ?? merging ?? (stopped ? STOPPED : undefined);
   const up = c ? hasUpstream(f.repo, c) : false;
   const remote = !!f.repo?.remote.trim();
   const boundMissing = !c && t?.checkout.kind === "worktree";
-  const unknown = c ? undefined : boundMissing ? "Task worktree unavailable; restore the original checkout and refresh." : "Git state not read yet";
+  const unknown = c?.unavailable ? WORKTREE_UNAVAILABLE : c ? undefined : boundMissing ? "Task worktree unavailable; restore the original checkout and refresh." : "Git state not read yet";
   const diverged = up && !!c && c.ahead > 0 && c.behind > 0;
+  const confirmPull = diverged || c?.pullHandoffAvailable;
   const detached = c && !c.branch ? DETACHED : undefined;
-  // Bringing remote commits into a branch that has its own: a merge or rebase the owner chooses, never over uncommitted work.
+  // Pulling may merge even if the last fetched counts suggested a fast-forward.
   const reconcile = () => detached ?? (trackedChanges(c!) ? DIRTY : t?.process === "live" ? `${LIVE_WRITER} Stop it first.` : f.gate("git_pull"));
   const items: GitItem[] = [
     { id: "commit", label: "Commit…", icon: "commit", why: busy ?? unknown ?? held ?? (c!.files.length ? f.gate("git_commit") : NOTHING_TO_COMMIT) },
   ];
   // A repository without a remote is local-only: it is offered no network action at all, rather than dead ones.
   if (remote) items.push(
-    { id: "fetch", label: "Fetch", icon: "cloud", why: busy ?? (boundMissing ? unknown : undefined) ?? f.gate("git_fetch") },
-    { id: "pull", label: diverged ? "Pull…" : "Pull", icon: "download", why: busy ?? unknown ?? held ?? (!up ? NO_UPSTREAM : !c!.behind ? NOTHING_TO_PULL : diverged ? reconcile() : detached ?? f.gate("git_pull")) },
+    { id: "fetch", label: "Fetch", icon: "cloud", why: busy ?? (boundMissing || c?.unavailable ? unknown : undefined) ?? f.gate("git_fetch") },
+    { id: "pull", label: confirmPull ? "Pull…" : "Pull", icon: "download", why: busy ?? unknown ?? held ?? (!up ? NO_UPSTREAM : reconcile()) },
     { id: "push", label: "Push", icon: "upload", why: busy ?? unknown ?? held ?? (up && !c!.ahead ? NOTHING_TO_PUSH : diverged ? `${PULL_FIRST} ${DIVERGED}` : f.gate("git_push")) },
     { id: "pull_push", label: "Pull and push", icon: "refresh", why: busy ?? unknown ?? held ?? (!up ? NO_UPSTREAM : !c!.behind ? NOTHING_TO_PULL : !c!.ahead ? NOTHING_TO_PUSH : diverged ? DIVERGED : f.gate("git_pull") ?? f.gate("git_push")) },
   );
@@ -134,8 +139,8 @@ export function gitItems(f: GitFacts): GitItem[] {
     const left = stopped.conflicts.length, word = operationWord(stopped);
     items.push(
       { id: "resolve", label: "Resolve conflicts", icon: "alert", why: busy ?? (left ? undefined : "No conflicts left. Continue the pull."), sub: left ? `${left} file${left === 1 ? "" : "s"} in conflict` : undefined },
-      { id: "continue", label: `Continue ${word}`, icon: "check", why: busy ?? (left ? `Resolve ${left} conflicting file${left === 1 ? "" : "s"} and mark ${left === 1 ? "it" : "them"} resolved first` : f.gate("git_pull_continue")) },
-      { id: "abort_pull", label: `Abort ${word}…`, icon: "x", why: busy ?? f.gate("git_pull_abort") },
+      { id: "continue", label: `Continue ${word}`, icon: "check", why: busy ?? resolving ?? (left ? `Resolve ${left} conflicting file${left === 1 ? "" : "s"} and mark ${left === 1 ? "it" : "them"} resolved first` : f.gate("git_pull_continue")) },
+      { id: "abort_pull", label: `Abort ${word}…`, icon: "x", why: busy ?? resolving ?? f.gate("git_pull_abort") },
     );
   }
   if (!v || !t) return items;
@@ -165,6 +170,7 @@ export function gitPrimary(f: GitFacts, items = gitItems(f)): GitPrimary {
     return { id: f.running, label: f.progress ?? PROGRESS[f.running] ?? i.label, icon: "loader", why: RUNNING };
   }
   const c = f.checkout, v = f.task;
+  if (c?.unavailable) return { id: null, label: "Worktree unavailable", icon: "alert", why: WORKTREE_UNAVAILABLE };
   // A stopped pull comes first: until it is continued or aborted, nothing else of this checkout can run.
   const stopped = stoppedPull(c, v?.task);
   if (stopped) {
@@ -179,7 +185,7 @@ export function gitPrimary(f: GitFacts, items = gitItems(f)): GitPrimary {
   const remote = !!f.repo?.remote.trim(), up = remote && hasUpstream(f.repo, c);
   // Diverged: Pull… asks how to bring the remote commits in; a push can follow once the branch has them.
   if (up && c.ahead && c.behind) { const i = of("pull"); return { id: "pull", label: "Pull…", icon: "download", why: i.why }; }
-  if (up && c.behind) { const i = of("pull"); return { id: "pull", label: "Pull", icon: "download", why: i.why }; }
+  if (up && c.behind) { const i = of("pull"); return { id: "pull", label: i.label, icon: "download", why: i.why }; }
   if (up && c.ahead) { const i = of("push"); return { id: "push", label: "Push", icon: "upload", why: i.why }; }
   return { id: null, label: "Up to date", icon: "check", why: !remote ? `${NOTHING_TO_COMMIT}. This repository is local only.` : !up ? `${NOTHING_TO_COMMIT}. ${NO_UPSTREAM} to compare with.` : "Nothing to commit, pull or push in the last fetched state" };
 }

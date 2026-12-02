@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createSignal, createUniqueId, For, Match, on, onCleanup, onMount, Show, Switch, untrack, type Accessor } from "solid-js";
 import type { PlanItem } from "@cortex/workspace-domain";
+import { shortcutKey } from "./markdown-field";
 import { useWs } from "./ctx";
 import { REQUESTING, RequestLabel } from "./request-feedback";
 import { A, I, Keyed, MenuItem, place, Pop } from "./kit";
@@ -568,7 +569,7 @@ export function GraphView(props: GraphViewProps) {
       if (props.full) return act(() => props.onFull(false));
       return;
     }
-    if (((k === "/" && !ctrl && !e.altKey) || (ctrl && !e.altKey && k.toLowerCase() === "f")) && !typing(t)) { if (hasSearch()) { e.preventDefault(); focusSearch(); } return; }
+    if (((k === "/" && !ctrl && !e.altKey) || (ctrl && !e.altKey && shortcutKey(e) === "f")) && !typing(t)) { if (hasSearch()) { e.preventDefault(); focusSearch(); } return; }
     if (typing(t) || !inGraph(t) || e.altKey) return;
     // The minimap pans with its own arrows and keeps the focus, so they never reach the tasks behind it.
     if (k.startsWith("Arrow") && t instanceof Node && map.contains(t)) return;

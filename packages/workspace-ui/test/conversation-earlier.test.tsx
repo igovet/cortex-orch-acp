@@ -9,7 +9,7 @@ import { createWorkspaceStore } from "../src/store";
 import { STEP_PREFIX } from "../src/tool-names";
 import { conversationOf } from "../src/port/history";
 import { firstWindowEntries } from "../src/first-view";
-import { edgeReach } from "../src/edge-pager";
+import { createRevealer, edgeReach } from "../src/edge-pager";
 import { capabilitiesWire, flush, scriptedTransport, wireDecision, wireTask } from "./support";
 
 /**
@@ -127,8 +127,10 @@ afterEach(() => { dispose?.(); dispose = undefined; document.body.innerHTML = ""
 /** These cases are about wire page boundaries: a screen of 100 entries makes the first window one whole wire page of
  *  100 rows, as each case lays out its rows. Without it, the first window is the window's own height (`firstWindowEntries`). */
 const PAGE_SCREEN = () => 100;
-function open(s: ReturnType<typeof service>["s"], firstWindow?: () => number) {
-  const store = createRoot(d => { dispose = d; return createWorkspaceStore(createRealPort({ transport: s.transport, actorId: "owner", registry: true, firstWindow })); });
+function open(s: ReturnType<typeof service>["s"], firstWindow?: () => number, explicitViews = false) {
+  const port = createRealPort({ transport: s.transport, actorId: "owner", registry: true, firstWindow });
+  if (explicitViews) port.declareConversationViews();
+  const store = createRoot(d => { dispose = d; return createWorkspaceStore(port); });
   const session = () => store.state().sessions.find(x => x.taskId === "task-1");
   const timeline = () => session()?.timeline ?? [];
   const texts = () => timeline().flatMap((e: TimelineEntry) => e.kind === "cortex" || e.kind === "said" ? [e.text] : []);
@@ -312,7 +314,10 @@ it("keeps the last matched native window through a crossed update and preserves 
   const permission = wireDecision({ decisionId: "perm", executionId: "execution", kind: "permission", status: "answered",
     allowedOperations: [], conversationSequence: "120", conversationTieBreaker: "02", createdAt: "2021-01-01T00:00:00Z" });
   const svc = service({ decisions: [permission, question], decisionRevision: "a".repeat(64) });
-  for (let n = 1; n <= 150; n++) svc.add("user", `Message ${n}`);
+  for (let n = 1; n <= 150; n++) {
+    if (n === 100) svc.add("assistant", "Retained reply.");
+    else svc.add("user", `Message ${n}`);
+  }
   const { store, session, timeline } = open(svc.s, PAGE_SCREEN);
   await vi.waitFor(() => expect(session()?.historyEarlier?.state).toBe("available"));
   const ids = () => timeline().map(e => e.id);
@@ -409,6 +414,122 @@ it("reads a short conversation in one read and shows it exactly as a read from t
   expect(b.session()!.historyEarlier).toBeUndefined();
   // The service without backward reads was asked once and then read forward from the beginning, as before.
   expect(whole.reads.map(r => r.operation)).toEqual(["history.earlier", "history.page"]);
+});
+
+it("keeps the phone-sized first view loading and does not silently hide a reply beyond the cold-read budget", async () => {
+  const svc = service();
+  for (let i = 0; i < 300; i++) svc.add("user", `Old message ${i}`);
+  for (let i = 0; i < 180; i++) svc.add("assistant", `Reply fragment ${i}. `);
+  for (let i = 0; i < 11; i++) svc.add("user", `Recent owner message ${i}`);
+  const release = svc.holdNext();
+  history.replaceState(null, "", `/m/${LOCAL_MACHINE_ID}/t/task-1`);
+  const root = document.createElement("div"); document.body.append(root);
+  dispose = render(() => <Workspace port={createRealPort({
+    transport: svc.s.transport, actorId: "phone", registry: true, firstWindow: () => 12,
+  })} />, root);
+  try {
+    await vi.waitFor(() => expect(svc.reads).toHaveLength(2));
+    expect(root.querySelector(".timeline[aria-busy=true]")).not.toBeNull();
+    expect(root.querySelector(".timeline")?.textContent).not.toContain("Recent owner message");
+  } finally { release(); }
+
+  await vi.waitFor(() => expect(root.querySelector(".timeline")?.textContent).toContain("A reply starts in earlier history."));
+  expect(root.querySelector(".timeline")?.textContent).toContain("Recent owner message 10");
+  expect(root.querySelector(".timeline")?.textContent).not.toContain("Reply fragment 179.");
+  expect(root.querySelector(".timeline")?.textContent).not.toContain("Old message 0");
+  expect(svc.limits).toEqual(Array(13).fill(12));
+  expect(svc.reads.every(r => r.operation === "history.earlier")).toBe(true);
+
+  root.querySelector<HTMLButtonElement>(".ws-earlier button")!.click();
+  await vi.waitFor(() => expect(root.querySelector(".timeline .ai")?.textContent).toContain("Reply fragment 179."));
+  expect(root.querySelector(".timeline .ai")?.textContent).toContain("Reply fragment 0.");
+  expect(root.querySelector(".timeline")?.textContent).not.toContain("A reply starts in earlier history.");
+});
+
+it("includes a reply across the cold-window boundary before revealing a phone-sized conversation", async () => {
+  const svc = service();
+  for (let i = 0; i < 300; i++) svc.add("user", `Old message ${i}`);
+  for (let i = 0; i < 22; i++) svc.add("assistant", `Reply fragment ${i}. `);
+  for (let i = 0; i < 13; i++) svc.add("user", `Recent owner message ${i}`);
+  svc.add("system", "Display update: progress"); // Latest raw page alone does not fill the viewport.
+  const { texts } = open(svc.s, () => 12);
+  await vi.waitFor(() => expect(texts().at(-1)).toBe("Recent owner message 12"));
+  expect(svc.limits).toEqual([12, 12, 12, 12]);
+  expect(texts().find(text => text.startsWith("Reply fragment 0."))).toContain("Reply fragment 21.");
+  expect(texts()).not.toContain("Old message 0");
+});
+
+it.each([12, 24])("reads past a dense owner tail on a %i-row screen before revealing current history", async screen => {
+  const svc = service({ decisionRevision: "a".repeat(64) });
+  for (let i = 0; i < 300; i++) svc.add("user", `Old message ${i}`);
+  svc.add("assistant", "Retained coordinator reply.");
+  for (let i = 0; i < screen; i++) svc.add("user", `Latest owner message ${i}`);
+  const release = svc.holdNext();
+  history.replaceState(null, "", `/m/${LOCAL_MACHINE_ID}/t/task-1`);
+  const root = document.createElement("div"); document.body.append(root);
+  dispose = render(() => <Workspace port={createRealPort({
+    transport: svc.s.transport, actorId: "owner", registry: true, firstWindow: () => screen,
+  })} />, root);
+  try {
+    await vi.waitFor(() => expect(svc.reads).toHaveLength(2));
+    expect(root.querySelector(".timeline[aria-busy=true]")).not.toBeNull();
+    expect(root.querySelector(".timeline")?.textContent).not.toContain("Latest owner message");
+  } finally { release(); }
+  await vi.waitFor(() => expect(root.querySelector(".timeline .ai")?.textContent).toBe("Retained coordinator reply."));
+  expect(root.querySelector(".timeline")?.textContent).toContain(`Latest owner message ${screen - 1}`);
+  expect(svc.limits).toEqual([screen, screen]);
+});
+
+it("opens another conversation in the same project while a parked conversation waits for a page", async () => {
+  const svc = service();
+  svc.add("user", "First owner");
+  svc.add("assistant", "Second task reply.");
+  const board = svc.s.answers["native.board"]!;
+  svc.s.answers["native.board"] = params => {
+    const reply = board(params) as { data: { value: { items: ReturnType<typeof wireTask>[] } } };
+    reply.data.value.items.push({ ...reply.data.value.items[0]!, taskId: "second-task", executionId: "second-execution" });
+    return reply;
+  };
+  const read = svc.s.answers["native.query"]!;
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  svc.s.answers["native.query"] = async raw => {
+    if ((raw as { payload: { target: string } }).payload.target === "task-1") await held;
+    return read(raw);
+  };
+  const { store } = open(svc.s, undefined, true);
+  const stop = store.interest("p", "facts", "task-1", true);
+  try {
+    await vi.waitFor(() => expect(svc.s.calls.some(call => call.operation === "native.query")).toBe(true));
+    stop();
+    const stopSecond = store.interest("p", "facts", "second-task", true);
+    try {
+      await vi.waitFor(() => expect(store.state().sessions.find(session => session.taskId === "second-task")?.timeline)
+        .toContainEqual(expect.objectContaining({ kind: "cortex", text: "Second task reply." })));
+    } finally { stopSecond(); }
+  } finally { stop(); release(); }
+});
+
+it("stops a scheduled reveal when its pane parks and resumes from the remaining rows", async () => {
+  let parked = true, remaining = 20;
+  const reveal = vi.fn((count: number) => {
+    if (!parked) remaining -= count;
+  });
+  const frame = vi.fn();
+  vi.stubGlobal("requestAnimationFrame", frame);
+  const draw = createRoot(end => {
+    dispose = end;
+    return createRevealer({ hidden: () => remaining, room: () => true, reveal });
+  });
+  draw();
+  await flush();
+  expect(reveal).toHaveBeenCalledTimes(1);
+  expect(frame).not.toHaveBeenCalled();
+  expect(remaining).toBe(20);
+  parked = false;
+  draw();
+  await flush();
+  expect(remaining).toBe(0);
 });
 
 /** Model the flow and scroll bounds in JSDOM (which has no layout). Each row is 50 px unless overridden. */

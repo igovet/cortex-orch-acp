@@ -34,11 +34,12 @@ describe("a diverged checkout in the title band", () => {
     const why = Object.fromEntries(gitItems(f).map(i => [i.id, i.why]));
     expect(why.push).toBe(`${PULL_FIRST} ${DIVERGED}`);
     expect(why.push).toContain("The remote has commits you do not have. Pull first.");
-    // Pull… asks how to bring the remote commits in (merge or rebase); Pull and push stays off until the branch has them.
+    // Pull… confirms a merge; Pull and push stays off until the branch has the remote commits.
     expect(why.pull).toBeUndefined();
     expect(why.pull_push).toBe(DIVERGED);
     expect(DIVERGED).toMatch(/diverged/);
-    expect(DIVERGED).toMatch(/merge or rebase/);
+    expect(DIVERGED).toMatch(/merge the remote commits/);
+    expect(DIVERGED).not.toMatch(/rebase/);
     expect(DIVERGED).not.toMatch(/force/i);
     expect(gitPrimary(f)).toMatchObject({ id: "pull", label: "Pull…", why: undefined });
     // Only ahead, or only behind, is unchanged.

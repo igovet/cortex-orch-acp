@@ -47,6 +47,67 @@ export function wireAttachments(files: AttachmentInput[] = []): (Attachment | At
   return files as (Attachment | AttachmentRef)[];
 }
 
+/** Count Unicode code points, as the service does. Avoid copying a large draft into a character array. */
+export function exceedsTextLimit(text: string, limit: number): boolean {
+  if (text.length <= limit) return false;
+  let count = 0;
+  for (const _ of text) if (++count > limit) return true;
+  return false;
+}
+export const PASTE_ATTACH_CHARS = 4_000, MAX_TEXT_CHARACTERS = LIMITS.textCharacters;
+export const PASTED_TEXT_STEM = "pasted-text";
+/** Whether a file's name is one `pastedTextFile` gives. */
+export const pastedText = (name: string) => new RegExp(`^${PASTED_TEXT_STEM}(-\\d+)?\\.txt$`).test(name);
+const pastedName = (taken: Set<string>) => {
+  for (let n = 1; ; n++) { const name = `${PASTED_TEXT_STEM}-${n}.txt`; if (!taken.has(name)) return name; }
+};
+export const textAttachmentNote = (name: string) => `See the attached file ${name}.`;
+const byteCount = (bytes: number) => bytes.toLocaleString("en-US");
+function checkTextFile(bytes: number, existing: readonly AttachmentInput[]) {
+  if (existing.length >= MAX_ATTACHMENT_FILES)
+    throw new Error(`Cannot attach this text (${byteCount(bytes)} bytes): all ${MAX_ATTACHMENT_FILES} attachment slots are occupied.`);
+  const used = existing.reduce((n, f) => n + attachmentBytes(f), 0);
+  if (bytes + used > MAX_ATTACHMENT_BYTES)
+    throw new Error(`Cannot attach this text (${byteCount(bytes)} bytes): attachments are limited to ${byteCount(MAX_ATTACHMENT_BYTES)} bytes total (4 MiB), with ${byteCount(Math.max(0, MAX_ATTACHMENT_BYTES - used))} bytes available.`);
+}
+export function pastedTextFile(text: string, existing: readonly AttachmentInput[]): File {
+  const file = new File([text], pastedName(new Set(existing.map(attachmentName))), { type: "text/plain" });
+  checkTextFile(file.size, existing);
+  return file;
+}
+
+/** Keep valid inline text unchanged; move the entire over-limit draft, not a truncated suffix. */
+export function prepareTextSubmission(text: string, attachments: AttachmentInput[], allowFiles: boolean, prefix = "") {
+  if (!exceedsTextLimit(prefix + text, MAX_TEXT_CHARACTERS)) return { text: prefix + text, attachments };
+  if (!allowFiles) throw new Error(`Inline text is limited to ${MAX_TEXT_CHARACTERS.toLocaleString("en-US")} characters. This field cannot send text files.`);
+  const bytes = new TextEncoder().encode(text);
+  checkTextFile(bytes.length, attachments);
+  let raw = "";
+  for (let i = 0; i < bytes.length; i += 0x4000) raw += String.fromCharCode(...bytes.subarray(i, i + 0x4000));
+  const name = pastedName(new Set(attachments.map(attachmentName)));
+  return { text: prefix + textAttachmentNote(name), attachments: [...attachments, { name, mimeType: "text/plain", data: btoa(raw) }] };
+}
+
+/** Keep an unattachable paste at the selection rather than dropping its content. */
+export function textAtSelection(field: HTMLTextAreaElement, pasted: string): string {
+  return field.value.slice(0, field.selectionStart) + pasted + field.value.slice(field.selectionEnd);
+}
+const TEXT_FILE = /^(text\/|application\/(json|xml|x-yaml|yaml|toml|javascript|typescript|sql|x-sh)$)/;
+/** The first `limit` characters of a text file this window holds, to preview it; null for any other kind of file. */
+export function attachmentText(f: AttachmentInput, limit = 20_000): { text: string; truncated: boolean } | null {
+  const file = attachmentFile(f);
+  if (!file || !TEXT_FILE.test(file.mimeType.toLowerCase())) return null;
+  // No character takes more than four bytes, so this prefix (a whole number of base64 groups) holds the first `limit` characters.
+  const prefix = file.data.slice(0, Math.ceil(limit * 4 / 3) * 4);
+  let raw: string;
+  try { raw = atob(prefix); } catch { return null; }
+  const chars = [...new TextDecoder("utf-8").decode(Uint8Array.from(raw, c => c.charCodeAt(0)))];
+  const truncated = prefix.length < file.data.length || chars.length > limit;
+  return { text: chars.slice(0, limit).join(""), truncated };
+}
+/** `1.2 KB`, `340 KB`: a file's size for a chip. */
+export const sizeLabel = (bytes: number) => bytes < 1000 ? `${bytes} B` : bytes < 1e6 ? `${bytes < 1e4 ? (bytes / 1e3).toFixed(1) : Math.round(bytes / 1e3)} KB` : `${(bytes / 1e6).toFixed(1)} MB`;
+
 /** A clipboard image can arrive with no name of its own. */
 const fileName = (file: File) => file.name || `pasted.${(/^image\/([a-z0-9]+)/.exec(file.type)?.[1] ?? "bin")}`;
 

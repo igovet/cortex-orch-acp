@@ -1,7 +1,8 @@
 import { createComputed, createEffect, createMemo, createSignal, For, Index, Match, on, onCleanup, Show, Switch, untrack, type Accessor, type Setter } from "solid-js";
 import { createOpenState, DiffBox, Fold, OutputBox, StepRow, type OpenState } from "./feed";
 import { FEATURES, type Activity, type ExternalJobWait, type Check, type Message, type Worker, type WorkspaceCommand } from "@cortex/workspace-domain";
-import { AttachChips, createAttachments, createDictation, MessageComposer } from "./composer";
+import { AttachChips, createAttachments, createDictation, MessageComposer, pasteTargetForTask, stageTaskText } from "./composer";
+import { exceedsTextLimit, MAX_TEXT_CHARACTERS, PASTE_ATTACH_CHARS } from "./attachments";
 import { useWs } from "./ctx";
 import { createTicker, createUnsent } from "./freshness";
 import { A, Count, createFollow, I, MenuItem, Modal, Pop } from "./kit";
@@ -221,18 +222,32 @@ function WorkerComposer(props: { model: Accessor<SessionModel>; w: Worker; onSen
   const empty = () => !text().trim();
   // A machine that cannot reach one worker still reaches Cortex, which runs them all. The message says who it is for, and the field says where it goes.
   const direct = () => ws.can(FEATURES.workerMessages);
+  const textOnly = () => direct() && !ws.can(FEATURES.workerAttachments);
+  const [unattachedPaste, setUnattachedPaste] = createSignal(false);
+  const needsTaskMessage = (value: string) => textOnly() && (exceedsTextLimit(value, MAX_TEXT_CHARACTERS) ||
+    unattachedPaste() && exceedsTextLimit(value, PASTE_ATTACH_CHARS));
+  const moveNotice = "Files can't be sent directly to one worker. Move this text to the task conversation to attach it for the coordinator.";
+  const routes = useTaskRoutes(() => ({ machine: props.model().view.machine.id, id: props.model().view.id }));
+  const move = () => {
+    const reason = stageTaskText(ws, props.model().view.id, text(), () => { write(""); files.clear(); setUnattachedPaste(false); });
+    if (reason) { files.refuse(reason); return; }
+    ws.go(routes.conversation());
+  };
   const send = (value: string) => {
-    if (!value.trim() || closed() || files.busy()) return;
+    if (!value.trim() || closed() || files.busy() || needsTaskMessage(value)) return;
     const taskId = props.model().view.id, now = ws.store.clock();
+    const worker = direct();
+    const prepared = files.prepare(value, !textOnly(), worker ? "" : `For ${workerLabel(props.w)}: `);
+    if (!prepared) return;
     // A direct message reads in this feed from the press, and leaves the field then; one that did not arrive keeps its text
     // and files on its line, with Retry and Edit. Through the coordinator it reads in the task's conversation, so the field
     // keeps it until the machine has it.
     if (local.enabled()) {
       if (value !== text()) local.set(value);
-      const worker = direct(), attachments = files.files(), draft = local.snapshot();
+      const draft = local.snapshot();
       const clearSubmitted = files.clearSubmitted();
       const command: WorkspaceCommand = { type: "send_message", taskId, ...(worker ? { workerId: props.w.id } : {}),
-        text: worker ? value : `For ${workerLabel(props.w)}: ${value}`, mode: "send_now", now, attachments };
+        ...prepared, mode: "send_now", now };
       if (draft) ws.store.sends.trackDraft(command, worker ? draft : {
         park: () => undefined,
         confirm: () => { draft.confirm(); clearSubmitted(); },
@@ -242,8 +257,8 @@ function WorkerComposer(props: { model: Accessor<SessionModel>; w: Worker; onSen
       if (!worker) props.onSend?.();
       return;
     }
-    if (direct()) { const attachments = files.files(); write(""); files.clear(); void ws.run({ type: "send_message", taskId, workerId: props.w.id, text: value, mode: "send_now", now, attachments }); return; }
-    ws.ok({ type: "send_message", taskId, text: `For ${workerLabel(props.w)}: ${value}`, mode: "send_now", now, attachments:files.files() }, () => { write(""); files.clear(); });
+    if (worker) { write(""); files.clear(); void ws.run({ type: "send_message", taskId, workerId: props.w.id, ...prepared, mode: "send_now", now }); return; }
+    ws.ok({ type: "send_message", taskId, ...prepared, mode: "send_now", now }, () => { write(""); files.clear(); });
     // Sent from this feed, it brings this feed's end back as a direct message does, though it reads in the conversation.
     props.onSend?.();
   };
@@ -262,9 +277,11 @@ function WorkerComposer(props: { model: Accessor<SessionModel>; w: Worker; onSen
   const stopEffect = () => props.w.status === "working" ? `Stop ends only ${workerLabel(props.w)}; the task keeps running. Write a message to send it instead.`
     : `Stop ends only ${workerLabel(props.w)}; the task keeps running.`;
   return <MessageComposer group="Worker composer" label={`Message ${workerLabel(props.w)}`} placeholder={direct() ? `Message ${workerLabel(props.w)} directly, tag @files…` : `Message ${workerLabel(props.w)}, tag @files…`} text={text()} onText={write} files={files} mic={mic} off={closed()}
+    pasteTarget={pasteTargetForTask(props.model().view)}
     draft={{ shown: local.hasDraft(), warning: local.warning() ? ws.t("textDraftStorageUnavailable") : undefined, discard: () => local.set("") }}
     suggest={{ projectId: props.model().view.project.id, taskId: props.model().view.id }}
-    attachOff={direct() && !ws.can(FEATURES.workerAttachments) ? "Files can't be sent to one worker. Attach them to a message about the task instead." : undefined}
+    attachOff={textOnly() ? moveNotice : undefined} onTextOnlyPaste={() => { if (textOnly()) setUnattachedPaste(true); }}
+    extra={<Show when={needsTaskMessage(text())}><span class="cap st-warn" role="status">{moveNotice}</span><button type="button" class="btn btn-line btn-sm" onClick={move}>Move text to task message</button></Show>}
     effect={stop() ? stopEffect() : direct() ? `To ${workerLabel(props.w)}, this attempt only. It does not widen scope or access.` : `To the coordinator about ${workerLabel(props.w)}. It decides how to pass it on and does not widen scope or access.`}
     route={<div class="c-route"><Show when={route()}>{r => <span class="sel mc-fixed" role="note" aria-label={`Recorded model: ${r()}`}><I n="cpu" s={14} /><span class="sel-t">{r()}</span></span>}</Show></div>}
     delivery={<Show when={direct()}>
@@ -276,7 +293,7 @@ function WorkerComposer(props: { model: Accessor<SessionModel>; w: Worker; onSen
       </Pop>
     </Show>}
     send={stop() ? { label: "Stop worker…", needs: "stop_worker", go: () => props.onStop?.(), run: { icon: "stop" } }
-      : { label: `Send to ${workerLabel(props.w)}`, needs: "send_message", why: files.busy() ? "Attachments are still loading" : empty() ? "Write a message first" : undefined, go: () => send(text()), insertAndSend: send }} />;
+      : { label: `Send to ${workerLabel(props.w)}`, needs: "send_message", why: files.busy() ? "Attachments are still loading" : needsTaskMessage(text()) ? moveNotice : empty() ? "Write a message first" : undefined, go: () => send(text()), insertAndSend: send }} />;
 }
 
 /** A reason for a stop: the shared writing surface with dictation. The stop itself is the dialog's own confirmation. */
@@ -545,6 +562,7 @@ export function Head(props: { w: Worker; now: number }) {
     <Show when={detailsOpen()}><div class="ws-head-body" id={`head-${props.w.id}`}>
     <div class={`d-goal${folds() ? goalOpen() ? " ws-goal-open" : " ws-goal-folded" : ""}`} id={`goal-${props.w.id}`}><ResultText breaks text={props.w.goal} /></div>
     <Show when={folds()}><button class="lnk ws-goal-toggle" aria-expanded={goalOpen() ? "true" : "false"} aria-controls={`goal-${props.w.id}`} onClick={() => setGoalOpen(!goalOpen())}>{goalOpen() ? "Show less of the goal" : "Show the whole goal"}</button></Show>
+    <Show when={props.w.stopReason}>{reason => <p class="cap">{reason()}</p>}</Show>
     <Grid w={props.w} now={props.now} />
     <ReviewDetails w={props.w} />
     </div></Show>
@@ -553,6 +571,7 @@ export function Head(props: { w: Worker; now: number }) {
 
 /** The one-line reason a worker with no result ended, from what the runtime recorded. */
 const noResult = (ended: Worker["endedReason"]) => ended === "stopped_by_owner" ? "You stopped this worker before it reported a result."
+  : ended === "stopped_by_coordinator" ? "The coordinator requested this stop before the worker reported a result."
   : ended === "cancelled_by_coordinator" ? "The coordinator cancelled this worker (the plan changed) before it reported a result."
   : ended === "worker_lost" ? "This worker was lost (the service restarted or its engine session ended) before it reported a result."
   : "This worker reported no result.";
@@ -769,6 +788,35 @@ export function WorkerPane(props: { model: Accessor<SessionModel>; pick: string;
   const w = () => worker()!;
   const coordinatorRoute = () => ws.route(recordedCoordinatorRoute(m(), ws.store.mode === "demo"));
   const check = () => verificationFace(m());
+  const verificationGroups = () => {
+    const groups = new Map<string, NonNullable<ReturnType<typeof session>["verificationCommands"]>>();
+    const legacy: NonNullable<ReturnType<typeof session>["verificationCommands"]> = [];
+    for (const command of session().verificationCommands ?? []) {
+      if (!command.verificationRun) { legacy.push(command); continue; }
+      const list = groups.get(command.verificationRun) ?? [];
+      list.push(command); groups.set(command.verificationRun, list);
+    }
+    const result = Array.from(groups, ([id, commands], index) => ({ id: id as string | null, commands, ordinal: index + 1 })).reverse();
+    if (legacy.length) result.push({ id: null, commands: legacy, ordinal: 0 });
+    return result;
+  };
+  const commandRow = (c: NonNullable<ReturnType<typeof session>["verificationCommands"]>[number]) => <div class="chk"><I n={c.command?.state === "passed" ? "check" : c.command?.state === "running" ? "circle" : "x"} s={14} /><code>{c.text}</code><span class="src">{c.command?.state === "failed" ? `Failed, exit ${c.command.exit}` : c.command?.state === "passed" ? "Passed" : c.command?.state}</span></div>;
+  const commandSlots = (commands: Activity[]) => {
+    const slots: Activity[][] = [];
+    const byIndex = new Map<number, Activity[]>();
+    for (const command of commands) {
+      const index = command.verificationIndex;
+      if (index == null) { slots.push([command]); continue; }
+      let slot = byIndex.get(index);
+      if (!slot) { slot = []; byIndex.set(index, slot); slots.push(slot); }
+      slot.push(command);
+    }
+    return slots;
+  };
+  const commandSlot = (attempts: Activity[]) => <>
+    {commandRow(attempts[attempts.length - 1])}
+    <Show when={attempts.length > 1}><details><summary>Earlier attempts ({attempts.length - 1})</summary><For each={attempts.slice(0, -1)}>{commandRow}</For></details></Show>
+  </>;
   const body = () => {
     if (props.pick === CORTEX) return <>
       <div class="d-h"><div class="d-title">Coordinator<span class={`st ${m().view.fact.tone}`}>{m().view.fact.text}</span></div>
@@ -786,7 +834,10 @@ export function WorkerPane(props: { model: Accessor<SessionModel>; pick: string;
           </Show></div>}>
           <div class="res-sec"><div class="res-h">Checks</div><For each={check().checks}>{c => <div class="chk"><I n={CHECK_ICON[c.outcome].icon} s={14} class={CHECK_ICON[c.outcome].tone} /><code>{c.name}</code><span class="src">{checkSource(c, ws.t("unsourcedCheck"))}</span></div>}</For></div>
         </Show>
-        <Show when={(session().verificationCommands ?? []).length > 0}><div class="res-sec"><div class="res-h">Verification commands</div><For each={session().verificationCommands}>{c => <div class="chk"><I n={c.command?.state === "passed" ? "check" : c.command?.state === "running" ? "circle" : "x"} s={14} /><code>{c.text}</code><span class="src">{c.command?.state === "failed" ? `Failed, exit ${c.command.exit}` : c.command?.state === "passed" ? "Passed" : c.command?.state}</span></div>}</For></div></Show>
+        <Show when={(session().verificationCommands ?? []).length > 0}><div class="res-sec"><div class="res-h">Verification commands</div>
+          <For each={verificationGroups()}>{(group, i) => <Show when={i() === 0 && group.id !== null} fallback={<details><summary>{group.id === null ? "Earlier runs (unidentified)" : `Earlier run ${group.ordinal}`}</summary><For each={commandSlots(group.commands)}>{commandSlot}</For></details>}>
+            <div class="res-h">Latest run</div><For each={commandSlots(group.commands)}>{commandSlot}</For>
+          </Show>}</For></div></Show>
       </div>
     </>;
     // Until the task's first facts read is in, a worker missing from them is not yet known, not absent.

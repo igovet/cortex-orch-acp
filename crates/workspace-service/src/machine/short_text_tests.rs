@@ -613,24 +613,33 @@ fn draft_jobs_are_shared_only_for_the_same_method_target_paths_and_remote() {
 // ---------------------------------------------------------------- a model that never answers
 
 /// Projects whose title jobs run on a model that answers only once released, as an engine that never answers would.
-fn held() -> &'static StdMutex<Vec<(PathBuf, Arc<std::sync::atomic::AtomicBool>)>> {
-    static HELD: std::sync::OnceLock<StdMutex<Vec<(PathBuf, Arc<std::sync::atomic::AtomicBool>)>>> =
+#[derive(Clone, Default)]
+struct HeldPeer {
+    release: Arc<std::sync::atomic::AtomicBool>,
+    dispatches: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn held() -> &'static StdMutex<Vec<(PathBuf, HeldPeer)>> {
+    static HELD: std::sync::OnceLock<StdMutex<Vec<(PathBuf, HeldPeer)>>> =
         std::sync::OnceLock::new();
     HELD.get_or_init(Default::default)
 }
 /// The route a title job of `root` takes when a test holds that project's model.
 pub(super) fn held_route(root: &Path) -> Option<std::result::Result<Chosen, &'static str>> {
-    let release = held()
+    let peer = held()
         .lock()
         .unwrap()
         .iter()
         .find(|(r, _)| r == root)
-        .map(|(_, release)| release.clone())?;
+        .map(|(_, peer)| peer.clone())?;
     Some(Ok(Chosen {
         route: route(),
         run: Box::new(move |_, budget| {
+            use std::sync::atomic::Ordering::SeqCst;
+
+            peer.dispatches.fetch_add(1, SeqCst);
             let until = Instant::now() + budget;
-            while !release.load(std::sync::atomic::Ordering::SeqCst) {
+            while !peer.release.load(SeqCst) {
                 if Instant::now() >= until {
                     return Err("timeout");
                 }
@@ -645,9 +654,16 @@ pub(super) fn held_route(root: &Path) -> Option<std::result::Result<Chosen, &'st
 /// answers at once while the job still runs, and the job then ends with the description label as the task's title.
 #[tokio::test]
 async fn a_title_job_without_an_answer_delays_no_read_and_no_save() {
-    use std::os::unix::fs::PermissionsExt;
-    let base = temp("held-model");
-    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+    use std::sync::atomic::Ordering::SeqCst;
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let scratch = Scratch(temp("held-model"));
+    let base = &scratch.0;
     let root = base.join("project");
     std::fs::create_dir(&root).unwrap();
     let root = root.canonicalize().unwrap();
@@ -660,8 +676,8 @@ async fn a_title_job_without_an_answer_delays_no_read_and_no_save() {
         shutdown_timeout: Duration::from_millis(150),
         event_capacity: 128,
     };
-    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    held().lock().unwrap().push((root.clone(), release.clone()));
+    let peer = HeldPeer::default();
+    held().lock().unwrap().push((root.clone(), peer.clone()));
     let service =
         crate::Service::bind_native(config, Arc::new(crate::native_runtime::UnqualifiedRoutes))
             .await
@@ -676,15 +692,67 @@ async fn a_title_job_without_an_answer_delays_no_read_and_no_save() {
             "operation":"tasks.create","target":id,"expectedVersion":"0","ownerEpoch":null,
             "payload":{"description":description,"checkout":{"kind":"main"}}})
     };
+    let call = |op: &str, params: Value| -> super::super::MachineCall {
+        serde_json::from_value(json!({"op":op,"projectId":id,"params":params})).unwrap()
+    };
+    // The New task and Knowledge and skills forms share the authenticated create
+    // operation. A manual title must be visible before any subsequent write.
+    for (key, description) in [
+        ("direct", "Read the next page"),
+        ("knowledge", "/harvest Document task readback"),
+    ] {
+        let mut command = create(key, description);
+        command["protocol"]["minor"] = json!(17);
+        command["payload"]["draftTitle"] = json!("  Manual title 📝  ");
+        let receipt = service.workspace(command.clone()).await.unwrap();
+        assert_eq!(receipt["outcome"], "recorded");
+        assert_eq!(receipt["entityVersion"], "1");
+        assert_eq!(service.workspace(command.clone()).await.unwrap(), receipt);
+        let task = receipt["target"].as_str().unwrap();
+        command["payload"]["draftTitle"] = json!("Another title");
+        assert_eq!(
+            service.workspace(command).await.unwrap()["outcome"],
+            "payload_conflict"
+        );
+        for op in ["product.board", "product.read"] {
+            let reply = service.machine(call(op, Value::Null)).await.unwrap();
+            let record = &reply["result"]["tasks"][task];
+            assert_eq!(record["title"], "Manual title 📝", "{op}");
+            assert_eq!(record["titleState"], "user", "{op}");
+        }
+        let skipped = service
+            .machine(call(
+                "product.task",
+                json!({"action":"generate_title","taskId":task}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            skipped["result"],
+            json!({"jobId":null,"skipped":"owner_title"})
+        );
+    }
+    for (minor, title) in [
+        (16, json!("Unexpected on the older contract")),
+        (17, json!("  \n ")),
+        (17, json!("x".repeat(201))),
+        (17, Value::Null),
+    ] {
+        let mut invalid = create("invalid", "Task not to be saved");
+        invalid["protocol"]["minor"] = json!(minor);
+        invalid["payload"]["draftTitle"] = title;
+        let err = service.workspace(invalid).await.unwrap_err();
+        assert_eq!(err.to_string(), "invalid_workspace_request");
+    }
+    assert_eq!(peer.dispatches.load(SeqCst), 0);
+
     let receipt = service
         .workspace(create("first", "Held title task. More text."))
         .await
         .unwrap();
     assert_eq!(receipt["outcome"], "recorded");
     let task = receipt["target"].as_str().unwrap().to_owned();
-    let call = |op: &str, params: Value| -> super::super::MachineCall {
-        serde_json::from_value(json!({"op":op,"projectId":id,"params":params})).unwrap()
-    };
+    // An ordinary untitled draft still dispatches the no-paid peer once.
     // Starting the job answers at once with its id.
     let started = Instant::now();
     let reply = service
@@ -746,7 +814,7 @@ async fn a_title_job_without_an_answer_delays_no_read_and_no_save() {
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
     // The model never answers: the job ends with the description label, saved as a title not generated.
-    release.store(true, std::sync::atomic::Ordering::SeqCst);
+    peer.release.store(true, SeqCst);
     let mut done = Value::Null;
     for _ in 0..200 {
         let read = service.machine(poll()).await.unwrap();
@@ -767,9 +835,9 @@ async fn a_title_job_without_an_answer_delays_no_read_and_no_save() {
         "Held title task"
     );
     assert_eq!(product["result"]["tasks"][&task]["titleState"], "failed");
+    assert_eq!(peer.dispatches.load(SeqCst), 1);
     held().lock().unwrap().retain(|(r, _)| r != &root);
     service.stop().await.unwrap();
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 fn sprint_state(name: &str, sprints: Value) -> (PathBuf, PathBuf) {

@@ -59,10 +59,11 @@ Writes, command launches, questions, submissions, access/scope/escalation
 requests, availability probes (`check_preflight`), external calls, publishing,
 lifecycle actions and recursive batching are not batchable.
 
-Images returned by `read_source` or `project_read` require an individual MCP call; a batch returns
-an explicit `batch_multimodal_unsupported` item error instead of flattening an
-image block into apparent text evidence. A rejected image adds no project
-read coverage. Text/base64 source metadata is preserved.
+A batch defers images from `read_source` and `project_read` without failing
+other reads. The item reports `status: "deferred"`, the
+`image_requires_individual_read` reason, and image metadata (hash, byte count and
+MIME type). Call that tool directly with the same arguments to receive the image.
+There is no `large_output_id`, and the metadata grants no write or review coverage.
 
 ## Bounds and delivery
 
@@ -101,10 +102,9 @@ underlying truncation or integrity failure.
 Every member retains its id/tool and `ok`, `error`, `deferred` or `not_run`
 status; an `error` item carries the member's structured error (`code`, `field`
 when known, `hint`). The envelope reports executed, returned and deferred counts
-and complete/incomplete. A `deferred` item ran and is retained under its
-`large_output_id`: a normal outcome that keeps the batch complete and the MCP
-response not an error, so a real report above the inline bound is read through
-`read_large_output` without the batch looking failed. Only an `error` or
+and complete/incomplete. A `deferred` item is a normal outcome, not a batch
+error. Read a large result with its `large_output_id`; for an image, call the
+original tool directly. Only an `error` or
 `not_run` item makes the batch incomplete and the outer MCP response an error
 (`isError: true` with the full envelope); successful siblings are
 still usable evidence, never proof of the failed item. Complete describes batch

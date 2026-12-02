@@ -1,4 +1,4 @@
-import { checkAcceptanceBlocker } from "@cortex/workspace-domain";
+import { acceptedVersionSuffix, checkAcceptanceBlocker } from "@cortex/workspace-domain";
 import { repoOf, taskCheckout, worktreeWork } from "@cortex/workspace-domain";
 import type { Check, ConflictFile, DiffHunk, DiffLine, FileDiff, FolderEntry, FolderOverview, MergeState, ProjectRepo, RepoCheckout, Task, TaskChanges, WorkspaceState } from "@cortex/workspace-domain";
 import { checkCounts, staleResult, type ProjectSummary, type TaskView, type WorkspaceIndex } from "./selectors";
@@ -27,7 +27,7 @@ export function acceptBlocked(task: Task): string | null {
   if (!task.result) return "Available once a result is published";
   if (stale(task)) return `This version no longer matches the worktree. Request a new result`;
   if (task.conflict !== "none") return "Resolve the conflict first";
-  if (task.acceptance) return task.acceptance.automatic ? `Automatically accepted v${task.acceptance.version}` : `You accepted v${task.acceptance.version}`;
+  if (task.acceptance) return `${task.acceptance.automatic ? "Automatically accepted" : "You accepted"}${acceptedVersionSuffix(task.acceptance)}`;
   if (task.status === "done" || task.status === "closed_unverified") return "This task is closed";
   if (task.reviewActions?.accept === false) return task.reviewActions.reason ?? "Refresh this result before accepting";
   // A task that has not finished has no acceptable result yet; that, not missing evidence, is why Accept is off.
@@ -268,6 +268,7 @@ export function splitMatch(text: string, query: string, matchCase: boolean) {
 export type WorktreeState = { label: string; tone: string; icon: string; spin?: boolean };
 /** Named from the task it serves. A worktree with no task is orphaned, and that is always said. */
 export function worktreeState(state: WorkspaceState, checkout: RepoCheckout): WorktreeState {
+  if (checkout.unavailable) return { label: "Unavailable", tone: "st-warn", icon: "alert" };
   const { task } = worktreeWork(state, checkout);
   if (!task) return { label: "Orphaned", tone: "st-warn", icon: "alert" };
   if (task.conflict === "conflict" || task.conflict === "failed") return { label: "Conflict", tone: "st-bad", icon: "alert" };
@@ -290,7 +291,7 @@ export function worktreeRows(index: WorkspaceIndex, summary: ProjectSummary, rep
   return [...recorded, ...others];
 }
 export const defaultCheckout = (repo: ProjectRepo, id?: string) => id === undefined
-  ? repo.checkouts.find(c => c.taskId && c.kind === "worktree") ?? repo.checkouts[0]
+  ? repo.checkouts.find(c => c.taskId && c.kind === "worktree" && !c.unavailable) ?? repo.checkouts[0]
   : repo.checkouts.find(c => c.id === id);
 export const unavailableCheckout = (state: WorkspaceState, projectId: string, id: string) => state.tasks.some(t =>
   t.projectId === projectId && t.checkout.kind === "worktree" && t.checkout.id === id && t.checkout.unavailable);

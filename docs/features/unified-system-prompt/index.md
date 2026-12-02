@@ -119,8 +119,9 @@ discovers their tools through `tools/list`.
   prior delivery. Coordinator turns may also carry sprint dependency context and a
   skill-proposal planning instruction (`native_runtime.rs`).
 
-The project skill list is captured once at session start
-(`native_sessions.rs`) and reused for the turns of that session.
+The startup catalogue is captured from the bound execution checkout before the
+engine starts and included beginning with the first prompt. Later turns reuse
+the same catalogue (`native_sessions.rs`).
 
 Each prompt records digests, never text, of the instruction bundle, capsule,
 brief and served tool catalogue (`recovery_context::record_delivery_tx`).
@@ -170,19 +171,33 @@ execution and review stages.
 ## Project skills
 
 The project skill directories are `.agents/skills`, `.claude/skills` and
-`.codex/skills` below the project root, looked up in that order
+`.codex/skills` below the current execution checkout, looked up in that order
 (`PROJECT_SKILL_DIRECTORIES`). A project skill is a regular, single-link
 `<dir>/<name>/SKILL.md` of at most 65,536 bytes of UTF-8 text. Cortex never
 follows symbolic links, and user-level skill directories are neither listed nor
 read.
 
-The section lists up to 64 skills by name, path and description and is marked as
+For a managed Claude task, native `Glob` and `Grep` requests pass through the
+permission broker. The broker allows ordinary checkout searches and refuses
+declared skill-discovery searches both inside and outside the checkout. A direct
+read or text search of a named skill file follows the ordinary permission
+policy. The bound catalogue and `read_skill` provide the available project and
+bundled skill instructions. Codex uses the same catalogue without a native file
+search tool.
+
+The section lists the first 64 skills by name, path and description and is marked as
 project content that grants no tool access, scope or permission. The first
-directory wins for a duplicated name. A skill whose name equals a bundled Cortex
+directory wins for a duplicated name. Other paths with the same name remain selectable
+by their published paths. A skill whose name equals a bundled Cortex
 id is listed by path only. The description is the top-level `description`
 frontmatter value (plain, quoted or block form), read from the first 16 KiB and
-capped at 300 characters; this is not a YAML parser. The section is omitted when
-there are no project skills.
+capped at 300 characters by a bounded frontmatter reader. An empty catalogue
+says project skills are unavailable for the session. Larger catalogues provide
+a session-bound cursor for `list_project_skills`, which returns up to 64 captured
+entries and the next cursor without reading the filesystem. The model selects
+only from published entries and asks a focused question if the requested skill
+or the intent to use or create a skill is ambiguous. Explicit selection of a
+bundled skill remains subject to the role's bundled catalogue.
 
 Cortex MCP `read_skill` reads a bundled Cortex id allowed for the channel's
 profile, or a project skill by name, directory (`.agents/skills/<name>`) or file
@@ -194,7 +209,8 @@ SHA-256 and size. An unreadable skill is an ordinary tool error with a `code`:
 `project_skill_outside_project`, `project_skill_location_unrecognised`,
 `project_skill_missing`, `project_skill_symlink_refused`,
 `project_skill_not_regular`, `project_skill_too_large`,
-`project_skill_unreadable`, `project_skill_not_text`,
+`project_skill_unreadable`, `project_skill_not_text`, `project_skill_unlisted`,
+`project_skill_changed`,
 `project_skills_unavailable` or `invalid_arguments`. Source:
 `crates/workspace-service/src/native_skills.rs`. See also
 [skill management](../skill-management/index.md).

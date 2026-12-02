@@ -311,3 +311,67 @@ it.each([false, true])("reads command bytes only after expansion (worker: %s)", 
   expect(output()).toBeUndefined();
   expect(row.parentElement?.querySelector('[aria-label="Copy output (retained text)"]')).toBeNull();
 });
+
+it.each([false, true])("keeps an open command stable through refreshed running facts (worker: %s)", async worker => {
+  const state = working("Delayed command output"), session = emptySession("t");
+  const ref = { attemptId: "xa_a", toolCallRef: "native-command:pending" };
+  let version = 1;
+  const apply = (status: string, notice?: string) => {
+    const step = { title: "mcp__cortex__outside_command", kind: "execute", callId: `cortex-broker:${ref.attemptId}:${ref.toolCallRef}`, commandOutputRef: ref, status, notice };
+    session.timeline = [{ id: "h", kind: "fold", text: "Worked", steps: [STEP_PREFIX + JSON.stringify(step)] }];
+    state.sessions = [session];
+    state.workers = [live([{ sequence: 1, kind: "command", text: step.title, at: null, args: JSON.stringify(step), commandOutputRef: ref }])];
+  };
+  const running: CommandOutput = { operation: "outside_command", status: "running", argv: null, cwd: null, exitCode: null, signal: null, failure: null, output: { state: "pending" } };
+  let finish!: (value: CommandOutput) => void;
+  let reject!: (reason: Error) => void;
+  const read = vi.fn<NonNullable<WorkspacePort["readCommandOutput"]>>()
+    .mockResolvedValueOnce(running)
+    .mockImplementation(() => new Promise((resolve, refuse) => { finish = resolve; reject = refuse; }));
+  apply("in_progress");
+  const p = await mount(`/m/${LOCAL_MACHINE_ID}/t/t${worker ? "/workers/w" : ""}`, structuredClone(state), read);
+  const poll = async (status: string, notice?: string) => {
+    apply(status, notice); p.emit(projection(String(++version), structuredClone(state))); await settle();
+  };
+  const fold = document.querySelector<HTMLButtonElement>("button.fold")!;
+  fold.click(); await settle();
+  const row = document.querySelector<HTMLButtonElement>("button.step-row")!;
+  row.click(); await settle();
+  const detail = () => row.parentElement!.querySelector(".ws-step-detail:has(section[aria-label=Output])")!;
+  const button = () => detail().querySelector<HTMLButtonElement>(":scope > button")!;
+  const opened = detail(), refresh = button();
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(opened.textContent).toContain("Waiting for output…");
+  await poll("in_progress");
+  await poll("pending");
+  await poll("in_progress", "Updated running facts");
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(detail()).toBe(opened);
+  expect(button()).toBe(refresh);
+  expect(row.getAttribute("aria-expanded")).toBe("true");
+  expect(fold.getAttribute("aria-expanded")).toBe("true");
+
+  refresh.click(); await settle();
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(button()).toBe(refresh);
+  expect(refresh.disabled).toBe(true);
+  expect(opened.textContent).toContain("Waiting for output…");
+  expect(opened.textContent).not.toContain("Loading command input…");
+  reject(new Error("Connection interrupted")); await settle();
+  expect(opened.textContent).toContain("Command output could not be loaded.");
+  expect(button().textContent).toBe("Retry output read");
+
+  await poll("completed");
+  expect(read).toHaveBeenCalledTimes(3);
+  expect(detail()).toBe(opened);
+  expect(opened.textContent).toContain("Waiting for output…");
+  await poll("completed", "Updated completed facts");
+  expect(read).toHaveBeenCalledTimes(3);
+  finish({ ...running, status: "passed", exitCode: 0, output: { state: "available", encoding: "utf-8", chunk: "ready",
+    offset: 0, byteLength: 5, totalBytes: 5, nextOffset: null, truncated: false, captureComplete: true, complete: true } });
+  await settle();
+  expect(detail()).toBe(opened);
+  expect(opened.textContent).toContain("Command passed, exit 0");
+  expect(opened.querySelector('[aria-label="Command output"]')?.textContent).toBe("ready");
+  expect(row.getAttribute("aria-expanded")).toBe("true");
+});

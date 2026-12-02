@@ -190,6 +190,24 @@ The rank key moved the hot flag to position four, and `RANK_VERSION` is 11. Reje
 quota windows without a reset time expire after a bounded TTL, and a CLI window that stops
 being reported is pruned on the next successful refresh.
 
+### Purchased credits at 100% usage
+
+A route at or above 100% plan usage is normally unavailable (`quota_exhausted`). When the
+provider reports available credits for the connection, the route stays usable and ranks
+as hot, so non-hot routes are preferred. Today only Codex exposes this signal: the newest
+rollout `rate_limits.credits` object (`has_credits`, `unlimited`) is read read-only beside
+the usage windows (the balance is never read or stored). Claude exposes no credit signal,
+and an absent or malformed credit object is unknown; both keep the blocking behaviour. A
+`provider_quota_limited` or `engine_quota_exhausted` event does not block a route whose
+credits were observed available after the event; a later refusal, or no credits, blocks.
+Credits supersede only such quota events: every other unexpired hold on the route
+(expired login, rate limit, outage) is still evaluated and keeps blocking. The route menu
+and automatic routing share this one hold decision (`blocked` in
+`crates/workspace-service/src/native_routes/policy.rs`), so they always agree. A decision
+reads the provider observation (including the Codex rollout scan) once per route, shared
+by usage and credits (`usage_state`), and the hold check reads credits only when a
+matching quota event needs them, so a route with no hold events adds no extra scan.
+
 ### Plan usage ranks at any level
 
 The owner restored usage-based ranking on 2026-10-15. Whenever every

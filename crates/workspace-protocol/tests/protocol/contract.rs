@@ -90,9 +90,9 @@ fn json_schema_numbers_and_unicode_boundaries() {
     ))
     .unwrap();
     let mut command = vectors.iter().find(|v| v["name"] == "create").unwrap()["value"].clone();
-    command["payload"]["description"] = json!("😀".repeat(32000));
+    command["payload"]["description"] = json!("😀".repeat(workspace_protocol::TEXT_CHARACTERS));
     assert!(validate("Command", &command).is_ok());
-    command["payload"]["description"] = json!("😀".repeat(32001));
+    command["payload"]["description"] = json!("😀".repeat(workspace_protocol::TEXT_CHARACTERS + 1));
     assert!(validate("Command", &command).is_err());
     let page = json!({"items":[],"nextCursor":null,"highWatermark":"0","future":"é".repeat(33000)});
     assert_eq!(validate("TaskPage", &page).unwrap_err(), "page_too_large");
@@ -115,6 +115,21 @@ fn older_peers_have_no_new_limit_fields() {
     let result = workspace_protocol::negotiate(&current, &old).unwrap();
     assert_eq!(result["limits"]["frameBytes"], 1048576);
     assert!(result["limits"].get("attachmentBytes").is_none());
+}
+
+#[test]
+fn a_peer_that_still_limits_text_to_32000_characters_negotiates_down_to_it() {
+    assert!(TEXT_CHARACTERS > 32000);
+    let current = workspace_protocol::capabilities("current", "1", &["tasks.get"]).unwrap();
+    assert_eq!(current["limits"]["textCharacters"], TEXT_CHARACTERS);
+    let mut old = current.clone();
+    old["protocol"]["minor"] = json!(18);
+    old["limits"]["textCharacters"] = json!(32000);
+    let result = workspace_protocol::negotiate(&current, &old).unwrap();
+    assert_eq!(result["limits"]["textCharacters"], 32000);
+    // A peer cannot claim more than the wire allows.
+    old["limits"]["textCharacters"] = json!(TEXT_CHARACTERS + 1);
+    assert!(workspace_protocol::negotiate(&current, &old).is_err());
 }
 
 #[test]

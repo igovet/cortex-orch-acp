@@ -869,6 +869,21 @@ impl Fixture {
             &json!({"seven_day":{"used":used,"resets_at":4102444800.0,"source":"event"}}),
         );
     }
+    /// A Codex rollout limit line, optionally carrying a provider `credits` object.
+    fn used_with_credits(&self, used: f64, credits: Option<Value>) {
+        let day = self.base.join("credentials/sessions/2026/11/12");
+        std::fs::create_dir_all(&day).unwrap();
+        let mut limits = json!({"primary":{"used_percent":used,"resets_at":4102444800.0}});
+        if let Some(credits) = credits {
+            limits["credits"] = credits;
+        }
+        std::fs::write(
+            day.join("rollout.jsonl"),
+            json!({"timestamp":"2026-11-12T10:00:00.000Z","payload":{"rate_limits":limits}})
+                .to_string(),
+        )
+        .unwrap();
+    }
     fn task(&self, goal: &str) -> cortex_core::Store {
         self.task_with_owner(goal).0
     }
@@ -2246,6 +2261,226 @@ fn escalation_blocks_qa_when_listed_models_are_not_usable_for_quality() {
 }
 
 #[test]
+fn purchased_credits_keep_a_route_at_100_percent_usable_only_when_reported() {
+    let (f, _) = profile_fixture();
+    let route = |complexity: &str| f.load().unwrap().sprint_route(complexity).unwrap();
+    f.used("cn_claude", 100.0);
+    // Credits reported available: Codex at 100% stays usable (ranked as hot).
+    for credits in [
+        json!({"has_credits":true,"unlimited":false,"balance":"10.0"}),
+        json!({"has_credits":false,"unlimited":true,"balance":null}),
+    ] {
+        f.used_with_credits(100.0, Some(credits));
+        let selected = route("high").expect("credits keep the route usable");
+        assert_eq!(selected["engine"], "codex-acp");
+        assert_eq!(selected["usedPercent"], 100.0);
+    }
+    // No credits, or an unknown credit state, keeps today's blocking.
+    f.used_with_credits(
+        100.0,
+        Some(json!({"has_credits":false,"unlimited":false,"balance":"0"})),
+    );
+    assert!(route("high").is_none());
+    f.used_with_credits(100.0, None);
+    assert!(route("high").is_none());
+    // Malformed credit data is unknown, not available.
+    f.used_with_credits(100.0, Some(json!({"has_credits":"yes"})));
+    assert!(route("high").is_none());
+}
+
+#[test]
+fn quota_events_block_unless_credits_were_observed_after_them() {
+    let f = Fixture::new();
+    let mut rules = f.parity();
+    rules["models"]["codex-acp"]["policy"]["sol"]["preferred_for"] = json!(["review"]);
+    f.write("config/cortex/routing.json", &rules);
+    let credits = json!({"has_credits":true,"unlimited":false,"balance":"5.0"});
+    // Rollout credits were observed at 2026-11-12T10:00:00Z = 1_794_477_600 s.
+    let observed_ms = 1_794_477_600_000_i64;
+    let pick = |event: Value| {
+        let evidence = cortex_core::routing::Evidence {
+            unavailable: vec![event],
+            ..Default::default()
+        };
+        f.load()
+            .unwrap()
+            .choose("worker-code-reviewer", &json!({}), &evidence, false, None)
+    };
+    let event = |reason: &str, at: i64| {
+        json!({"connection_id":"cn_fixture","reason":reason,"observed_at_ms":at})
+    };
+    f.used_with_credits(40.0, Some(credits.clone()));
+    let baseline = f
+        .load()
+        .unwrap()
+        .choose("worker-code-reviewer", &json!({}), &Default::default(), false, None)
+        .unwrap();
+    assert_eq!(baseline.engine(), "codex-acp");
+    // A quota-limit event older than the credits observation does not block.
+    let selected = pick(event("provider_quota_limited", observed_ms - 1000)).unwrap();
+    assert_eq!(selected.engine(), "codex-acp");
+    // A credits-exhausted refusal after the observation still blocks the route.
+    let blocked = pick(event("engine_quota_exhausted", observed_ms + 1000));
+    assert!(blocked.map_or(true, |s| s.engine() != "codex-acp"));
+    // Without credits the event blocks.
+    f.used_with_credits(
+        40.0,
+        Some(json!({"has_credits":false,"unlimited":false,"balance":"0"})),
+    );
+    let blocked = pick(event("provider_quota_limited", observed_ms - 1000));
+    assert!(blocked.map_or(true, |s| s.engine() != "codex-acp"));
+}
+
+/// The route menu and automatic routing share one hold decision: a quota event
+/// is superseded only by credits observed after it, and every other unexpired hold
+/// (authentication, outage) keeps blocking. Events are listed newest first, as the
+/// runtime supplies them.
+#[test]
+fn credits_supersede_only_quota_holds_and_menu_agrees_with_automatic_routing() {
+    let f = Fixture::new();
+    let mut rules = f.parity();
+    rules["models"]["codex-acp"]["policy"]["sol"]["preferred_for"] = json!(["review"]);
+    f.write("config/cortex/routing.json", &rules);
+    // Rollout credits were observed at 2026-11-12T10:00:00Z = 1_794_477_600 s.
+    let observed_ms = 1_794_477_600_000_i64;
+    let available = json!({"has_credits":true,"unlimited":false,"balance":"5.0"});
+    let none = json!({"has_credits":false,"unlimited":false,"balance":"0"});
+    let event = |reason: &str, at: i64| {
+        json!({"connection_id":"cn_fixture","reason":reason,"observed_at_ms":at,
+            "expires_at":"2100-01-01T00:00:00+00:00"})
+    };
+    // (name, credits, events newest first, route usable)
+    let cases: Vec<(&str, Value, Vec<Value>, bool)> = vec![
+        (
+            "quota only, credits observed after it",
+            available.clone(),
+            vec![event("provider_quota_limited", observed_ms - 1000)],
+            true,
+        ),
+        (
+            "engine quota refusal, credits observed after it",
+            available.clone(),
+            vec![event("engine_quota_exhausted", observed_ms - 1000)],
+            true,
+        ),
+        (
+            "older auth hold, newer quota, credits after both",
+            available.clone(),
+            vec![
+                event("provider_quota_limited", observed_ms - 1000),
+                event("engine_authentication_required", observed_ms - 2000),
+            ],
+            false,
+        ),
+        (
+            "older outage hold, newer quota, credits after both",
+            available.clone(),
+            vec![
+                event("provider_quota_limited", observed_ms - 1000),
+                event("provider_error", observed_ms - 2000),
+            ],
+            false,
+        ),
+        (
+            "two quota events, credits after both",
+            available.clone(),
+            vec![
+                event("provider_quota_limited", observed_ms - 1000),
+                event("engine_quota_exhausted", observed_ms - 2000),
+            ],
+            true,
+        ),
+        (
+            "credits older than the quota event",
+            available.clone(),
+            vec![event("provider_quota_limited", observed_ms + 1000)],
+            false,
+        ),
+        (
+            "older quota, newer auth hold: auth blocks",
+            available.clone(),
+            vec![
+                event("engine_authentication_required", observed_ms - 1000),
+                event("provider_quota_limited", observed_ms - 2000),
+            ],
+            false,
+        ),
+        (
+            "quota event with no credits",
+            none.clone(),
+            vec![event("provider_quota_limited", observed_ms - 1000)],
+            false,
+        ),
+    ];
+    for (name, credits, events, usable) in cases {
+        f.used_with_credits(40.0, Some(credits));
+        let evidence = cortex_core::routing::Evidence {
+            unavailable: events,
+            ..Default::default()
+        };
+        let menu = f.load().unwrap().menu(&evidence).unwrap();
+        let state = menu["tiers"]["standard"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["model"] == "sol")
+            .unwrap()["state"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let chosen = f
+            .load()
+            .unwrap()
+            .choose("worker-code-reviewer", &json!({}), &evidence, false, None);
+        let automatic = chosen.as_ref().is_ok_and(|s| s.engine() == "codex-acp");
+        if usable {
+            assert_eq!(state, "available", "menu: {name}");
+        } else {
+            assert!(state.starts_with("unavailable_until:"), "menu: {name}: {state}");
+        }
+        assert_eq!(automatic, usable, "automatic routing: {name}");
+    }
+}
+
+/// With no hold events the decision reads one provider observation for usage and
+/// credits together: 100 % usage with credits is available, without credits it is
+/// exhausted, in the route menu and in automatic routing alike.
+#[test]
+fn full_usage_without_hold_events_follows_credits_in_menu_and_automatic_routing() {
+    let f = Fixture::new();
+    let mut rules = f.parity();
+    rules["models"]["codex-acp"]["policy"]["sol"]["preferred_for"] = json!(["review"]);
+    f.write("config/cortex/routing.json", &rules);
+    let available = json!({"has_credits":true,"unlimited":false,"balance":"5.0"});
+    let none = json!({"has_credits":false,"unlimited":false,"balance":"0"});
+    for (name, credits, usable) in [
+        ("credits at 100 percent", Some(available), true),
+        ("no credits at 100 percent", Some(none), false),
+        ("unknown credits at 100 percent", None, false),
+    ] {
+        f.used_with_credits(100.0, credits);
+        let evidence = cortex_core::routing::Evidence::default();
+        let menu = f.load().unwrap().menu(&evidence).unwrap();
+        let state = menu["tiers"]["standard"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["model"] == "sol")
+            .unwrap()["state"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(state, if usable { "available" } else { "exhausted" }, "menu: {name}");
+        let chosen = f
+            .load()
+            .unwrap()
+            .choose("worker-code-reviewer", &json!({}), &evidence, false, None);
+        let automatic = chosen.as_ref().is_ok_and(|s| s.engine() == "codex-acp");
+        assert_eq!(automatic, usable, "automatic routing: {name}");
+    }
+}
+
+#[test]
 fn escalation_quota_failover_stays_at_the_target_tier_then_one_adjacent_tier() {
     let f = Fixture::new();
     let mut rules = f.parity();
@@ -2909,14 +3144,17 @@ fn coordinator_models_list_replaces_worker_tiers_for_every_coordinator_choice() 
 fn sprint_routes_come_from_the_coordinator_list_ranked_by_provider_limits() {
     let f = coordinator_list_fixture();
     let route = |complexity: &str| f.load().unwrap().sprint_route(complexity).unwrap();
-    // Normal work: Standard. Both listed Standard models are unused; the
-    // first configured one wins, at the Standard target inside its range.
+    // Normal work: Standard. Both listed Standard models have unknown usage;
+    // the first configured one wins, at the Standard target inside its range.
     let normal = route("normal").unwrap();
     assert_eq!(
         (normal["model"].as_str(), normal["tier"].as_str()),
         (Some("untiered"), Some("standard"))
     );
     assert_eq!(normal["effort"], "medium");
+    // A real, cool usage reading outranks an unknown reading.
+    f.used("cn_fixture", 30.0);
+    assert_eq!(route("normal").unwrap()["model"], "legacy");
     // A used-up provider is skipped: the other Standard model takes it.
     f.used("cn_claude", 100.0);
     let normal = route("normal").unwrap();

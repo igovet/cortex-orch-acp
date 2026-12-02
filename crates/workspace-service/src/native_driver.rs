@@ -13,6 +13,15 @@ use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 
 struct WorkspaceScheduling(bool);
+struct VerificationLease<'a> {
+    running: &'a std::sync::Mutex<std::collections::HashSet<String>>,
+    task: String,
+}
+impl Drop for VerificationLease<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut running) = self.running.lock() { running.remove(&self.task); }
+    }
+}
 impl scheduler::SchedulingPolicy for WorkspaceScheduling {
     fn may_claim(&self, _: &rusqlite::Transaction<'_>, _: &str, _: &str) -> CoreResult<bool> {
         Ok(true)
@@ -67,6 +76,14 @@ pub(crate) fn assignment_brief(
         [task],
         |row| row.get(0),
     )?;
+    if let Some(mut contract) = cortex_core::deliverables::runtime_contract(db, task)? {
+        if stage == "execution" {
+            if let Some(owned) = cortex_core::deliverables::assigned_outputs(db, task, revision, node)? {
+                contract["produces"] = serde_json::to_value(owned)?;
+            }
+        }
+        item["sprint_deliverables"] = contract;
+    }
     if let Some(answer) = lifecycle::obstacles::retry_decision_answer(db, task, node, revision)? {
         item["owner_decision_answer"] = json!(answer);
     }
@@ -180,7 +197,12 @@ impl NativeHost {
                 return Ok(Vec::new());
             }
             lifecycle::obstacles::retry_unblocked_tx(db, &t)?;
+            let localized = lifecycle::obstacles::has_local_handoff_failure(db, &t)?;
+            if localized {
+                lifecycle::obstacles::return_handoff_to_coordinator_tx(db, &t)?;
+            }
             if lifecycle::obstacles::unparked_failure(db, &t)?
+                && !localized
                 && !lifecycle::obstacles::parked(db, &t)?.iter()
                     .any(|(_, class, _)| class == lifecycle::obstacles::OWNER_DECISION)
             {
@@ -229,7 +251,7 @@ impl NativeHost {
         owner: OwnerEpoch,
         recheck_after_verification: bool,
     ) -> CoreResult<Value> {
-        let driver = self.driver.lock().await;
+        let mut driver = self.driver.lock().await;
         for _ in 0..8 {
             let t = task.clone();
             let o = owner.clone();
@@ -315,8 +337,16 @@ impl NativeHost {
                                 // Do not abandon an unresolved decision or its pending
                                 // question when a different node fails or is stopped.
                                 // The current graph remains claimable until the decision settles.
+                                let coordinator_stopped = domain::coordinator_stop_pending(db, &t)?;
                                 let owner_stopped = !failed && !active && domain::owner_stopped_work_is_idle_tx(db, &t)?;
-                                if !active && (failed || owner_stopped) {
+                                if coordinator_stopped && !active {
+                                    let reason = "worker_stopped_by_coordinator";
+                                    if !domain::return_to_coordinator_tx(db, &t, reason)? {
+                                        domain::stop_tx(db, &t, reason)?;
+                                    }
+                                } else if failed && lifecycle::obstacles::has_local_handoff_failure(db,&t)? {
+                                    lifecycle::obstacles::return_handoff_to_coordinator_tx(db, &t)?;
+                                } else if !active && (failed || owner_stopped) {
                                     let decision_waiting = lifecycle::obstacles::parked(db, &t)?.iter()
                                         .any(|(_, class, _)| class == lifecycle::obstacles::OWNER_DECISION);
                                     if !decision_waiting {
@@ -446,7 +476,34 @@ impl NativeHost {
                     if !outputs_ready {
                         continue;
                     }
-                    if let Verified::Waiting(left) = self.verify_plan(&task, &owner).await? {
+                    // The host-wide scheduling lock must not serialize independent
+                    // tasks' physical checks. A task-local lease still prevents a
+                    // second caller from settling its live intent as interrupted.
+                    {
+                        let mut running = self.verification_running.lock()
+                            .map_err(|_| CoreError::Refused("verification_guard_unavailable"))?;
+                        if !running.insert(task.clone()) {
+                            return Ok(json!({"state":"VERIFYING","assignments":[],"verificationRunning":true}));
+                        }
+                    }
+                    let lease = VerificationLease { running:&self.verification_running, task:task.clone() };
+                    let checking = task.clone();
+                    let isolated = recv(self.executor.read(move |db| {
+                        let raw:String=db.query_row("SELECT plan_json FROM runtime_tasks WHERE task_id=?",[&checking],|r|r.get(0))?;
+                        let commands=cortex_core::lifecycle::plan::verification(&serde_json::from_str::<Value>(&raw)?["verification"])?;
+                        Ok(!commands.is_empty() && commands.iter().all(|argv|
+                            argv.first().map(String::as_str)==Some("cortex-verify-container")))
+                    })?).await?;
+                    let verified = if isolated {
+                        drop(driver);
+                        let result = self.verify_plan(&task, &owner).await;
+                        driver = self.driver.lock().await;
+                        result
+                    } else {
+                        self.verify_plan(&task, &owner).await
+                    };
+                    drop(lease);
+                    if let Verified::Waiting(left) = verified? {
                         // The runtime's own wait for the verifier's environment: no
                         // model call. The progress loop comes back after a short pause
                         // (and takes owner messages meanwhile); other callers decide.

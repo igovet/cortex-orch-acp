@@ -52,14 +52,43 @@ function renderLink(links: Links, props: Parameters<typeof ResultLink>[0]) {
   links.markLink?.();
   return <ResultLink {...props} />;
 }
+function trimUrl(token: string): string {
+  const openers = "([{", closers = ")]}";
+  const stack: number[] = [];
+  const matched = new Uint8Array(token.length);
+  for (let i = 0; i < token.length; i++) {
+    const char = token[i], opener = openers.indexOf(char);
+    if (opener !== -1) stack.push(opener);
+    else if (closers.indexOf(char) === stack[stack.length - 1]) {
+      stack.pop();
+      matched[i] = 1;
+    }
+  }
+  // An unmatched closer earlier in the URL doesn't invalidate a later matched pair.
+  let end = token.length;
+  while (end > 0) {
+    const last = token[end - 1];
+    if (!/[.,;:!?'"’”»]/.test(last) && (!closers.includes(last) || matched[end - 1])) break;
+    end--;
+  }
+  return token.slice(0, end);
+}
 function prose(text: string, links: Links): JSX.Element {
   if (!links.paths) return text;
-  // Don't pick a suffix out of an already-tokenized URI or a different path.
-  const candidates = /(?<![\p{L}\d_./:@%\\-])(?:\/|(?:\.\.?\/)+)?[\p{L}\d_./-]+(?::\d+(?::\d+)?|#L\d+)?/gu;
+  // A whole http(s) URL is one token (handed to the safe opener). Don't pick a suffix out of another URI or path; keep a `~/` prefix.
+  const candidates = /https?:\/\/[^\s<>"'`]+|(?<![\p{L}\d_./:@%\\~-])(?:~\/|\/|(?:\.\.?\/)+)?[\p{L}\d_./-]+(?::\d+(?::\d+)?|#L\d+)?/gu;
   const out: JSX.Element[] = [];
   let at = 0;
   for (const match of text.matchAll(candidates)) {
-    const token = match[0].replace(/\.+$/, ""), start = match.index!;
+    const start = match.index!;
+    if (/^https?:\/\//i.test(match[0])) {
+      const url = trimUrl(match[0]);
+      if (!/^https?:\/\/[^/\s]+/i.test(url)) continue;
+      out.push(text.slice(at, start), renderLink(links, { href: url, children: url }));
+      at = start + url.length;
+      continue;
+    }
+    const token = match[0].replace(/\.+$/, "");
     const ref = fileReference(token) ?? (links.bare ? bareFileReference(token) : undefined);
     if (!ref) continue;
     out.push(text.slice(at, start), renderLink(links, { href: "#", reference: ref, children: token }));

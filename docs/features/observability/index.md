@@ -290,6 +290,20 @@ no retained text stays a compact `Edit · Preparing file…` row and never turns
 empty `{}`/`[]` transport placeholders into a raw JSON detail view; the panel
 does not infer a diff from the current file or from a status-only event.
 
+New failed native ACP tool updates retain a bounded structured diagnostic:
+the reported code, if available, or a category such as `native_edit_failed`
+when the adapter provided only a failed status. The diagnostic distinguishes the
+two cases and records the producing engine and role from the bound session.
+A category is not a root-cause diagnosis. The added fields do not reveal
+additional tool output or fill in missing details in older events.
+
+A Command Wait observes a separate command. When an adapter marks the wait
+failed but supplies an explicit successful Cortex reply with a settled receipt,
+the wait row is shown as completed. A refusal or an opaque failed update stays
+failed. The command keeps its own outcome, such as a timeout, a signal or a
+nonzero exit. Failed Shell rows with known interruption receipts direct you to
+check the retained output and any effects before retrying.
+
 ## 2. Usage/cost attribution
 
 The Rust session driver records one immutable `usage_records` row per sent

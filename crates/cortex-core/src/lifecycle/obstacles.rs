@@ -29,7 +29,7 @@
 //! `FAILURE_CLASSIFIED` records each classification. `TASK_PROGRESS` marks real
 //! progress ([`progress_for`]). Events are additive in format 12.
 use super::{domain, event_tx};
-use crate::{error::refuse, CoreResult, TaskState};
+use crate::{error::refuse, CoreError, CoreResult, TaskState};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 
@@ -1717,6 +1717,9 @@ pub fn unparked_failure(db: &Connection, task: &str) -> CoreResult<bool> {
         .iter()
         .any(|f| !parked.contains(&f.node)))
 }
+
+mod handoff;
+pub use handoff::{coordinator_handoff_retry_tx, handoff_trigger, has_local_handoff_failure, return_handoff_to_coordinator_tx, HandoffTrigger};
 
 /// Retry, at once, each parked node whose access action was resolved or whose
 /// external wait ended. Returns the retried nodes.

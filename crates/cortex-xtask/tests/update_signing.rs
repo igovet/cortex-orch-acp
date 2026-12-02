@@ -49,7 +49,8 @@ fn no_secret(output: &Output, secret: &[u8]) {
 #[test]
 fn sign_and_verify_real_deb_without_logging_the_private_key() {
     let tmp = Temp::new();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // Resolve the checkout at execution time when the test binary is shared.
+    let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../..");
     let key = tmp.0.join("signing/release.key");
     let public = tmp.0.join("release.pub");
     let init = command(&root, &key)

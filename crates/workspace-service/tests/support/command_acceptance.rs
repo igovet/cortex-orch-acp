@@ -48,7 +48,7 @@ pub(super) struct Inputs {
 impl Inputs {
     // Called before the harness creates any threads.
     pub(super) fn new() -> Self {
-        let outside = Project::new_at(&std::env::temp_dir(), "cw-command-inputs");
+        let outside = Project::new_temp("cw-command-inputs");
         fs::write(outside.0.join("secret"), SENTINEL).unwrap();
         let path = outside.0.join("agent");
         let directory = fs::File::open(&outside.0).unwrap();
@@ -128,7 +128,7 @@ pub(super) struct VerifierInputs {
 
 impl VerifierInputs {
     pub(super) fn new() -> Self {
-        let outside = Project::new_at(&std::env::temp_dir(), "cw-live-verifier-input");
+        let outside = Project::new_temp("cw-live-verifier-input");
         fs::write(outside.0.join("input"), "benign-host-input").unwrap();
         Self { outside }
     }

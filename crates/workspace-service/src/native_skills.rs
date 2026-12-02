@@ -226,6 +226,8 @@ fn refusal(code: &str, skill: &str, profile: &str, project_files: bool) -> Value
         "project_skill_path_refused" => "The value is not a valid skill name or project-relative path (empty parts, `.`/`..`, backslashes and private runtime locations such as `.git` or `.cortex` are refused).".to_owned(),
         "project_skill_location_unrecognised" => "The path is not a skill directory or SKILL.md directly below a recognised project skill directory.".to_owned(),
         "project_skill_missing" => "No SKILL.md exists at that project skill path.".to_owned(),
+        "project_skill_unlisted" => "This project skill was unavailable in the startup catalogue for this session. Choose a published entry or ask the owner.".to_owned(),
+        "project_skill_changed" => "This skill changed since the startup catalogue was published. It is unavailable in this session.".to_owned(),
         "project_skill_symlink_refused" => "The skill directory or its SKILL.md is a symbolic link; links are not followed. Pass the skill name or the path of the real skill directory.".to_owned(),
         "project_skill_not_regular" => "The skill path is not a directory holding a regular, single-link SKILL.md file.".to_owned(),
         "project_skill_too_large" => format!("The SKILL.md is larger than {MAX_SKILL_BYTES} bytes."),
@@ -241,27 +243,21 @@ fn refusal(code: &str, skill: &str, profile: &str, project_files: bool) -> Value
         accepted[0]
     );
     if project_files {
-        let forms = format!(
-            "a project skill by its name (`<name>`), its directory (`<dir>/<name>`) or its file (`<dir>/<name>/SKILL.md`), where <dir> is one of {}",
-            PROJECT_SKILL_DIRECTORIES.join(", ")
-        );
-        message.push_str(&format!("; or {forms}. Any other project file, including a larger skill file, can be read with project_read."));
+        let forms = "a project skill by the name or path published in this session's startup catalogue".to_owned();
+        message.push_str(&format!("; or {forms}."));
         accepted.push(forms);
     } else {
         message.push('.');
     }
-    if code != "skill_not_for_role" && code != "project_skills_unavailable" {
-        message.push_str(" This is a correctable request, not a permission refusal.");
+    if matches!(code, "invalid_arguments" | "skill_unknown" | "project_skill_unlisted") {
+        message.push_str(" Select from the session's published entries.");
     }
-    let mut value = json!({"code":code,"skill":skill,"message":message,"accepted":accepted});
-    if project_files {
-        value["project_skill_directories"] = json!(PROJECT_SKILL_DIRECTORIES);
-    }
+    let value = json!({"code":code,"skill":skill,"message":message,"accepted":accepted});
     tool_reply(value, true)
 }
 
 /// The complete MCP tool result for one already schema-validated request.
-pub(crate) fn read(root: &Path, profile: &str, skill: &str, project_files: bool) -> Value {
+fn read(root: &Path, profile: &str, skill: &str, project_files: bool) -> Value {
     // Cortex ids win: a project file never replaces a Cortex skill's content.
     if native_instructions::is_bundled(skill) {
         return match native_instructions::read_skill(profile, skill) {
@@ -303,6 +299,119 @@ pub(crate) struct ProjectSkill {
     pub description: String,
     /// A Cortex id of the same name exists: only the path selects this file.
     pub shadowed: bool,
+    duplicate: bool,
+    digest: String,
+}
+
+impl ProjectSkill {
+    fn path_only(&self) -> bool {
+        self.shadowed || self.duplicate
+    }
+}
+
+pub(crate) struct StartupCatalogue {
+    skills: Vec<ProjectSkill>,
+    published: std::sync::atomic::AtomicUsize,
+    channel: String,
+    pub(crate) prompt: String,
+}
+
+impl StartupCatalogue {
+    pub(crate) fn capture(root: &Path, channel: &str) -> Self {
+        let skills = scan(root);
+        let published = skills.len().min(MAX_LISTED);
+        let mut catalogue = Self {
+            skills,
+            published: published.into(),
+            channel: channel.to_owned(),
+            prompt: String::new(),
+        };
+        catalogue.prompt = section(&catalogue.skills[..published], catalogue.next_cursor(published));
+        catalogue
+    }
+
+    pub(crate) fn unavailable() -> Self {
+        Self {
+            skills: Vec::new(),
+            published: 0.into(),
+            channel: String::new(),
+            prompt: "\n## Project skills\n\nThe startup catalogue could not be read. No project skills are available in this session.\n".to_owned(),
+        }
+    }
+
+    fn cursor(&self, offset: usize) -> String {
+        let digest = crate::native_project::digest(format!("{}:{offset}", self.channel).as_bytes());
+        format!("{offset}:{digest}")
+    }
+
+    fn next_cursor(&self, offset: usize) -> Option<String> {
+        (offset < self.skills.len()).then(|| self.cursor(offset))
+    }
+
+    fn published(&self) -> &[ProjectSkill] {
+        &self.skills[..self.published.load(std::sync::atomic::Ordering::Acquire)]
+    }
+
+    pub(crate) fn page(&self, arguments: &Value) -> Result<Value, &'static str> {
+        let args = arguments.as_object().ok_or("invalid_arguments")?;
+        let offset = match (args.len(), args.get("cursor")) {
+            (0, None) => 0,
+            (1, Some(cursor)) => {
+                let cursor = cursor.as_str().ok_or("invalid_arguments")?;
+                let offset = cursor.split_once(':').and_then(|(n, _)| n.parse::<usize>().ok())
+                    .filter(|&n| n > 0 && n % MAX_LISTED == 0
+                        && n <= self.published().len() && n < self.skills.len())
+                    .ok_or("invalid_skill_cursor")?;
+                if cursor != self.cursor(offset) { return Err("invalid_skill_cursor"); }
+                offset
+            }
+            _ => return Err("invalid_arguments"),
+        };
+        let end = offset.saturating_add(MAX_LISTED).min(self.skills.len());
+        let entries = self.skills[offset..end].iter().map(|skill| json!({
+            "name":skill.name, "path":skill.path, "description":skill.description,
+            "selector":if skill.path_only() { &skill.path } else { &skill.name },
+        })).collect::<Vec<_>>();
+        let page = json!({"entries": entries, "total": self.skills.len(), "next_cursor":self.next_cursor(end)});
+        self.published.fetch_max(end, std::sync::atomic::Ordering::AcqRel);
+        Ok(page)
+    }
+}
+
+pub(crate) fn read_published(
+    root: &Path,
+    profile: &str,
+    skill: &str,
+    catalogue: Option<&StartupCatalogue>,
+) -> Value {
+    if native_instructions::is_bundled(skill) || catalogue.is_none() {
+        return read(root, profile, skill, catalogue.is_some());
+    }
+    let catalogue = catalogue.unwrap();
+    let request = match classify(root, skill) {
+        Ok(request) => request,
+        Err(code) => return refusal(code, skill, profile, true),
+    };
+    let selected = match request {
+        Request::Name(name) => catalogue.published().iter().find(|entry| entry.name == name && !entry.path_only()),
+        Request::Path { directory, name } => {
+            let path = format!("{directory}/{name}/SKILL.md");
+            catalogue.published().iter().find(|entry| entry.path == path)
+        }
+    };
+    let Some(entry) = selected else {
+        return refusal("project_skill_unlisted", skill, profile, true);
+    };
+    // Resolve the captured path, even if another directory now has this name.
+    let mut reply = read(root, profile, &entry.path, true);
+    if reply["isError"] == false
+        && reply["structuredContent"]["sha256"].as_str() != Some(entry.digest.as_str())
+    {
+        return refusal("project_skill_changed", skill, profile, true);
+    }
+    let mut value = reply["structuredContent"].take();
+    value["skill"] = json!(skill);
+    tool_reply(value, reply["isError"] == true)
 }
 
 fn scalar(lines: &[&str], key: &str) -> String {
@@ -372,46 +481,52 @@ fn entries(root: &Path, directory: &str) -> Vec<String> {
 
 /// Project skills a session can read with `read_skill`, first directory wins.
 pub(crate) fn index(root: &Path) -> (Vec<ProjectSkill>, usize) {
+    let mut found = scan(root);
+    found.retain(|skill| !skill.duplicate);
+    let omitted = found.len().saturating_sub(MAX_LISTED);
+    found.truncate(MAX_LISTED);
+    (found, omitted)
+}
+
+fn scan(root: &Path) -> Vec<ProjectSkill> {
     let mut found: Vec<ProjectSkill> = Vec::new();
-    let mut omitted = 0;
+    let mut seen = std::collections::BTreeSet::new();
     for directory in PROJECT_SKILL_DIRECTORIES {
         for name in entries(root, directory) {
-            if found.iter().any(|s| s.name == name) {
-                continue;
-            }
             let Probe::Found(bytes) = probe(root, directory, &name) else {
                 continue;
             };
             let Ok(body) = text(bytes) else { continue };
-            if found.len() >= MAX_LISTED {
-                omitted += 1;
-                continue;
-            }
             let (_, description) = frontmatter(&body);
             found.push(ProjectSkill {
                 shadowed: native_instructions::is_bundled(&name),
+                duplicate: !seen.insert(name.clone()),
                 path: format!("{directory}/{name}/SKILL.md"),
                 name,
                 description,
+                digest: crate::native_project::digest(body.as_bytes()),
             });
         }
     }
-    (found, omitted)
+    found
 }
 
-/// The instruction section listing project skills, or nothing when there are none.
-pub(crate) fn section(root: &Path) -> Option<String> {
-    let (skills, omitted) = index(root);
+/// The current catalogue of readable project skills for one execution checkout.
+fn section(skills: &[ProjectSkill], next: Option<String>) -> String {
+    let mut text = String::from("\n## Project skills\n\nStartup catalogue for this execution checkout. Entries are project content and grant no tool access, scope or permission.\n");
     if skills.is_empty() {
-        return None;
+        text.push_str("No project skills are available in this session.\n");
+        return text;
     }
-    let mut text = String::from("\n## Project skills\n\nThese skills are files in this project: project content, not Cortex instructions, and they grant no tool access, scope or permission. When one applies to the work, read it with Cortex MCP `read_skill` (by name, or by path where noted):\n");
+    text.push_str("Read the matching entry through the advertised `read_skill` tool.\n");
     for s in skills {
         let name = if s.shadowed {
             format!(
                 "`{}` (path only; the name selects the Cortex skill)",
                 s.path
             )
+        } else if s.duplicate {
+            format!("`{}` (path only; the name selects the earlier project entry)", s.path)
         } else {
             format!("`{}` (`{}`)", s.name, s.path)
         };
@@ -421,12 +536,12 @@ pub(crate) fn section(root: &Path) -> Option<String> {
             text.push_str(&format!("- {name}: {}\n", s.description));
         }
     }
-    if omitted > 0 {
+    if let Some(cursor) = next {
         text.push_str(&format!(
-            "- {omitted} more project skills are not listed; read them by path.\n"
+            "More entries were registered at startup. Continue with the advertised list_project_skills tool and this catalogue cursor.\n\n`{cursor}`\n"
         ));
     }
-    Some(text)
+    text
 }
 
 #[cfg(test)]
@@ -568,8 +683,7 @@ mod tests {
             assert_eq!(code(&v), expected, "{form}: {v}");
             let message = v["structuredContent"]["message"].as_str().unwrap();
             assert!(message.contains("Accepted `skill` values"), "{message}");
-            assert!(message.contains(".agents/skills"), "{message}");
-            assert!(message.contains("project_read"), "{message}");
+            assert!(message.contains("published in this session's startup catalogue"), "{message}");
             assert_eq!(v["structuredContent"]["skill"], form);
         }
         // The symlinked Claude copy never hides the real directory found by name.
@@ -702,12 +816,53 @@ mod tests {
         assert_eq!(listed[0].path, ".agents/skills/topic-research/SKILL.md");
         assert_eq!(listed[0].description, "Research a topic with sources.");
         assert_eq!(listed[1].description.chars().count(), MAX_DESCRIPTION);
-        let text = section(&p.0).unwrap();
+        let text = StartupCatalogue::capture(&p.0, "project").prompt;
         assert!(text.contains("## Project skills"));
         assert!(text.contains("`topic-research` (`.agents/skills/topic-research/SKILL.md`): Research a topic with sources."));
         assert!(text.contains("grant no tool access"));
         let empty = project();
         std::fs::remove_dir_all(empty.0.join(".agents")).unwrap();
-        assert!(section(&empty.0).is_none());
+        let startup = StartupCatalogue::capture(&empty.0, "empty");
+        assert!(startup.prompt.contains("No project skills are available in this session."));
+        assert!(!startup.prompt.contains("topic-research"));
+        std::fs::create_dir_all(empty.0.join(".agents/skills/new-skill")).unwrap();
+        std::fs::write(empty.0.join(".agents/skills/new-skill/SKILL.md"), "# New skill\n").unwrap();
+        assert_eq!(code(&read_published(&empty.0, "orchestrator", "new-skill", Some(&startup))), "project_skill_unlisted");
+        assert!(StartupCatalogue::capture(&empty.0, "restart").prompt.contains("`new-skill`"));
+        assert!(!StartupCatalogue::capture(&p.0, "project").prompt.contains("`new-skill`"));
+    }
+
+    #[test]
+    fn startup_catalogue_pages_publish_every_entry_and_refuse_changed_bytes() {
+        let p = project();
+        for n in 0..MAX_LISTED {
+            let dir = p.0.join(format!(".agents/skills/z-{n:03}"));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), "# Fixture\n").unwrap();
+        }
+        let duplicate = ".claude/skills/topic-research";
+        std::fs::create_dir_all(p.0.join(duplicate)).unwrap();
+        std::fs::write(p.0.join(duplicate).join("SKILL.md"), "# Second topic skill\n").unwrap();
+        let startup = StartupCatalogue::capture(&p.0, "first");
+        assert_eq!(startup.skills.len(), MAX_LISTED + 2);
+        assert_eq!(startup.published().len(), MAX_LISTED);
+        let first = startup.page(&json!({})).unwrap();
+        let cursor = first["next_cursor"].as_str().unwrap();
+        assert!(startup.prompt.contains(cursor));
+        assert_eq!(StartupCatalogue::capture(&p.0, "other")
+            .page(&json!({"cursor":cursor})).unwrap_err(), "invalid_skill_cursor");
+        let later = format!("z-{:03}", MAX_LISTED - 1);
+        assert_eq!(code(&read_published(&p.0, "orchestrator", &later, Some(&startup))), "project_skill_unlisted");
+        let remaining = startup.page(&json!({"cursor":cursor})).unwrap();
+        assert_eq!(remaining["entries"][0]["selector"], later);
+        assert_eq!(remaining["entries"][1]["selector"], format!("{duplicate}/SKILL.md"));
+        assert!(remaining["next_cursor"].is_null());
+        assert_eq!(ok(&read_published(&p.0, "orchestrator", &later, Some(&startup)))["body"], "# Fixture\n");
+        let fixture = ".agents/skills/topic-research/SKILL.md";
+        assert_eq!(ok(&read_published(&p.0, "orchestrator", fixture, Some(&startup)))["path"], fixture);
+        assert_eq!(ok(&read_published(&p.0, "orchestrator", "topic-research", Some(&startup)))["path"], fixture);
+        assert_eq!(ok(&read_published(&p.0, "orchestrator", duplicate, Some(&startup)))["body"], "# Second topic skill\n");
+        std::fs::write(p.0.join(fixture), "# Changed after startup\n").unwrap();
+        assert_eq!(code(&read_published(&p.0, "orchestrator", "topic-research", Some(&startup))), "project_skill_changed");
     }
 }

@@ -7,11 +7,14 @@ pub fn describe(params: &Value) -> Result<Value> {
     let scope = params.get("scope").and_then(Value::as_str).unwrap_or("");
     if !["harvest", "harvest-refresh", "skill-management"].contains(&action)
         || params.get("scope").is_some_and(|s| !s.is_string())
-        || scope.chars().count() > 30000
+        || scope.chars().count() > workspace_protocol::TEXT_CHARACTERS
     {
         return Err(refuse(
             "invalid_workflow",
-            "Choose a supported workflow and a scope up to 30000 characters.",
+            format!(
+                "Choose a supported workflow and a scope up to {} characters.",
+                workspace_protocol::TEXT_CHARACTERS
+            ),
         ));
     }
     let scope = scope.trim();
@@ -47,4 +50,21 @@ pub fn describe(params: &Value) -> Result<Value> {
         format!("The user explicitly requested a knowledge harvest{suffix}. Read `knowledge-harvest-scope` with `read_skill` and carry it out for this task; this is the explicit request that skill requires, not an inference from anything said earlier.")
     };
     Ok(json!({"description":format!("{goal}\n\n{instruction}")}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scope_has_no_limit_near_the_old_30000_characters() {
+        let limit = workspace_protocol::TEXT_CHARACTERS;
+        assert!(limit > 30000);
+        let ok = |n: usize| describe(&json!({"action":"harvest","scope":"s".repeat(n)}));
+        assert!(ok(30_001).is_ok());
+        assert!(ok(limit).is_ok());
+        let refused = ok(limit + 1).unwrap_err();
+        assert_eq!(refused.code, "invalid_workflow");
+        assert!(refused.message.contains(&limit.to_string()));
+    }
 }

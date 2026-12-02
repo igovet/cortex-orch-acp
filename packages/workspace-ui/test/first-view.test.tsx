@@ -71,6 +71,11 @@ beforeEach(() => { localStorage.clear(); sessionStorage.clear(); });
 afterEach(() => { dispose?.(); dispose = undefined; document.body.innerHTML = ""; vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); delete document.documentElement.dataset.shell; history.replaceState(null, "", "/"); });
 const settle = async (n = 12) => { for (let i = 0; i < n; i++) await flush(); };
 const feed = () => document.querySelector<HTMLElement>(".task-panel .timeline");
+// First view joins several reads. Under parallel test load it can still be
+// loading at Vitest's 1 s polling deadline; wait for the rendered reply.
+const waitForCoordinatorReply = (task = "task-1") => vi.waitFor(
+  () => expect(feed()?.textContent).toContain(`Coordinator reply for ${task}.`), { timeout: 4000 },
+);
 
 /** Opens a task's conversation and records every state of the feed it ever showed. */
 function open(svc: ReturnType<typeof machine>, task = "task-1", boardStorage?: Storage, updates?: PortUpdate[]) {
@@ -92,7 +97,7 @@ it.each([true, false])("keeps the actual question without the duplicate waiting 
   const marker = "[Ended turn: waiting for the owner's answer]";
   const { root, stop } = open(machine(1, { open: pending, beforeQuestion: marker }));
   try {
-    await vi.waitFor(() => expect(feed()?.textContent).toContain("Coordinator reply for task-1."));
+    await waitForCoordinatorReply();
     expect(root.textContent).toContain("Which branch for exec-1?");
     expect(root.textContent).not.toContain(marker);
   } finally { stop(); }
@@ -129,7 +134,7 @@ it.each(["history", "decisions", "facts"] as const)("shows the conversation skel
   expect(root.querySelector(".dock .ws-team")).toBeNull();
   expect(seen).toEqual([]);
   wait.release();
-  await vi.waitFor(() => expect(feed()?.textContent).toContain("Coordinator reply for task-1."), { timeout: 4000 });
+  await waitForCoordinatorReply();
   stop();
   // One reveal: every state the feed ever showed already held the transcript and its answered question together.
   expect(seen.length).toBeGreaterThan(0);
@@ -166,7 +171,7 @@ it("does not reveal a cached-board conversation or combine mismatched native rev
   expect(feed()?.getAttribute("aria-busy")).toBe("true");
   expect(seen).toEqual([]);
   svc.snapshot.decisions = newer;
-  await vi.waitFor(() => expect(feed()?.textContent).toContain("Coordinator reply for task-1."), {timeout:4000});
+  await waitForCoordinatorReply();
   stop();
   expect(seen.length).toBeGreaterThan(0);
   for (const text of seen) {
@@ -198,7 +203,7 @@ it("uses a running conversation's confirmed revision before asking for its board
   const updates: PortUpdate[] = [];
   const { stop } = open(svc, "task-1", undefined, updates);
   try {
-    await vi.waitFor(() => expect(feed()?.textContent).toContain("Coordinator reply for task-1."));
+    await waitForCoordinatorReply();
     await settle();
     const before = svc.decisionCalls.length;
     const observed = updates.length;
@@ -262,7 +267,7 @@ it("does not settle a 1.12 feed whose history omitted the decision revision", as
   expect(feed()?.textContent).not.toContain("Which branch");
   svc.snapshot.history = baseline;
   feed()?.querySelector<HTMLButtonElement>('[role="alert"] button')?.click();
-  await vi.waitFor(() => expect(feed()?.textContent).toContain("Coordinator reply for task-1."));
+  await waitForCoordinatorReply();
   stop();
 });
 
@@ -286,7 +291,7 @@ it("keeps the conversation skeleton, with no error, for as long as a slow read t
     expect(feed()!.textContent).not.toContain("Which branch");
   }
   wait.release();
-  await vi.waitFor(() => expect(feed()?.textContent).toContain("Coordinator reply for task-1."), { timeout: 4000 });
+  await waitForCoordinatorReply();
   expect(feed()!.textContent).toContain("Which branch for exec-1?");
   expect(root.querySelector(".ws-first-notice")).toBeNull();
 });
@@ -294,7 +299,7 @@ it("keeps the conversation skeleton, with no error, for as long as a slow read t
 it("reads the questions of the task on screen first, before the board's other tasks", async () => {
   const svc = machine(3);
   open(svc, "task-3");
-  await vi.waitFor(() => expect(feed()?.textContent).toContain("Coordinator reply for task-3."), { timeout: 4000 });
+  await waitForCoordinatorReply("task-3");
   await vi.waitFor(() => expect(new Set(svc.decisionCalls)).toEqual(new Set(["exec-1", "exec-2", "exec-3"])), { timeout: 4000 });
   // At most the one board read already under way when the task's identity was confirmed comes before it.
   expect(svc.decisionCalls.indexOf("exec-3")).toBeLessThanOrEqual(1);
@@ -327,7 +332,7 @@ it("gates the phone shell's conversation the same way", async () => {
   expect(feed()!.querySelector(".ws-skel")).not.toBeNull();
   expect(feed()!.textContent).not.toContain("Which branch");
   wait.release();
-  await vi.waitFor(() => expect(feed()?.textContent).toContain("Coordinator reply for task-1."), { timeout: 4000 });
+  await waitForCoordinatorReply();
   expect(feed()!.textContent).toContain("Which branch for exec-1?");
 });
 
@@ -571,7 +576,7 @@ it("brings the question into view when Answer is pressed while the conversation 
     await settle(4);
     expect(into).toEqual([]);
     wait.release();
-    await vi.waitFor(() => expect(feed()?.textContent).toContain("Coordinator reply for task-1."), { timeout: 4000 });
+    await waitForCoordinatorReply();
     await vi.waitFor(() => {
       const choice = root.querySelector(".dc button[role=radio]");
       expect(choice?.closest(".dc")?.textContent).toContain("Which branch for exec-1?");

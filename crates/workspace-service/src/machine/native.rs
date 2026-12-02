@@ -208,6 +208,7 @@ pub fn supported(op: &str) -> bool {
             | "config.mcp.marketplace.install"
             | "project.config.read"
             | "project.config.save"
+            | "project.paste_file"
             | "cleanup.run"
             | "workers"
             | "command.output"
@@ -266,6 +267,8 @@ pub async fn run(
             if let Some(root) = root {
                 if let Some(store) = context::open(root, cortex_core::OpenMode::LiveReadOnly)? {
                     super::task_rework::project(&store, project, &mut saved, true)?;
+                    crate::native_owner_controls::project_board_owner_fields(&store, project, &mut saved)
+                        .map_err(context::core)?;
                     super::task_facts::release_board(&store, root, project, &mut saved).await?;
                 }
             }
@@ -351,6 +354,48 @@ pub async fn run(
                 }
                 "project.config.read" => super::project_config::read(root, config),
                 "project.config.save" => super::project_config_save::save(root, config, params),
+                "project.paste_file" => {
+                    use super::{files, paste_file, settings::Lock};
+                    let id = string(params, "uploadId")?;
+                    let wanted = string(params, "checkoutId")?;
+                    let task = params.get("taskId").map(|value| {
+                        value.as_str().filter(|id| !id.is_empty() && id.len() <= 200)
+                            .ok_or_else(|| refuse("invalid_request", "Select a valid task."))
+                    }).transpose()?;
+                    if id.len() != 36 || !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+                        || wanted.is_empty() || wanted.len() > 200
+                    {
+                        return Err(refuse("invalid_request", "Select a valid checkout and upload."));
+                    }
+                    let scope = files::revision(json!([project, wanted, task, id]).to_string().as_bytes());
+                    let _upload = Lock::new(state, "paste-uploads.lock")?;
+                    let staging = crate::local::private_directory(&state.join("paste-uploads"))?;
+                    let scoped = staging.join(&scope);
+                    match params["action"].as_str() {
+                        Some("stage") => {
+                            paste_file::sweep(&staging);
+                            paste_file::stage(&scoped, string(params, "chunk")?)
+                        }
+                        Some("cancel") => {
+                            paste_file::clear(&scoped)?;
+                            Ok(json!({}))
+                        }
+                        Some("save") if params["confirmed"] == true => {
+                            let _repo = super::pull_handoff::lock(state, root)?;
+                            // Starts also take this lock before admitting a writer.
+                            let _machine = Lock::new(state, "machine.lock")?;
+                            let checkout = context::paste_checkout(root, project, wanted, task)?;
+                            if checkout == root && super::pull_handoff::active(
+                                &super::pull_handoff::read(state, project, root)?
+                            ) {
+                                return Err(super::pull_handoff::busy());
+                            }
+                            context::require_idle_checkout(root, project, &checkout)?;
+                            paste_file::write(&scoped, &checkout, &params["chunks"])
+                        }
+                        _ => Err(refuse("confirmation_required", "Confirm saving the pasted text to the selected checkout.")),
+                    }
+                }
                 "automatic.finish" if params["sprintMerge"] == true => {
                     super::integration::automatic_sprint_merge(root, project, state, params, &mut git).await
                 }
@@ -408,11 +453,17 @@ pub async fn run(
                 }
                 "repo.context" => context::product(root, state, project, &mut git).await,
                 "repo.snapshot" => {
-                    let context = match repository_context {
-                        Some(value) => value.clone(),
-                        None => context::product(root, state, project, &mut git).await?,
-                    };
-                    git.snapshot(root, project, state, Some(&context)).await
+                    // Keep the owner-read lane and let normal large checkouts finish, but
+                    // a stuck Git inspection must not leave the Git tab pending forever.
+                    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                        let context = match repository_context {
+                            Some(value) => value.clone(),
+                            None => context::product(root, state, project, &mut git).await?,
+                        };
+                        git.snapshot(root, project, state, Some(&context)).await
+                    })
+                    .await
+                    .map_err(|_| refuse("git_timeout", "Git took too long to read this checkout."))?
                 }
                 "git" | "git_init" => {
                     let p = if op == "git_init" {

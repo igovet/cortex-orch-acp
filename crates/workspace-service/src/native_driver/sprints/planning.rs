@@ -11,7 +11,10 @@ use std::{collections::BTreeSet, io};
 pub(crate) const MAX_PART_BYTES: usize = 128 * 1024;
 const MAX_PLAN_BYTES: usize = 512 * 1024;
 /// The draft description limit of `tasks.create`.
-const MAX_REQUEST_CHARS: usize = 32_000;
+const MAX_REQUEST_CHARS: usize = workspace_protocol::TEXT_CHARACTERS;
+/// The planning prompt (instructions, description and saved conversation) becomes the planning task's own description, so it
+/// has the same limit.
+const MAX_PLANNING_PROMPT_CHARS: usize = workspace_protocol::TEXT_CHARACTERS;
 
 /// A rejected plan: a stable `code` plus a short owner-safe `detail`
 /// naming the failing task (1-based index and sanitized key) and rule. The
@@ -85,7 +88,7 @@ pub(crate) fn check_tasks(value: &Value, complete: bool) -> Result<Vec<Value>, P
             Some(d) if d.chars().count() > MAX_REQUEST_CHARS => {
                 return Err(fail(
                     "invalid_task",
-                    format!("{label}: description is longer than 32000 characters"),
+                    format!("{label}: description is longer than {MAX_REQUEST_CHARS} characters"),
                 ))
             }
             Some(_) => {}
@@ -315,8 +318,8 @@ pub(crate) fn planning_request(
         text.push_str(&earlier.join("\n"));
     }
     let length = text.chars().count();
-    if length > MAX_REQUEST_CHARS {
-        return Err(format!("The planning request is too long ({length} characters; limit {MAX_REQUEST_CHARS}, including instructions and saved conversation). Shorten the sprint description before retrying."));
+    if length > MAX_PLANNING_PROMPT_CHARS {
+        return Err(format!("The planning request is too long ({length} characters; limit {MAX_PLANNING_PROMPT_CHARS}, including instructions and saved conversation). Shorten the sprint description before retrying."));
     }
     Ok(text)
 }

@@ -1,28 +1,34 @@
 import { LoadingBar } from "./skeleton";
+import { shortcutKey } from "./markdown-field";
 import { currentModelId, plainChoice, classifiedPlanningFailure, stoppedPlanningComposerText } from "./selectors";
 import { createEffect, createMemo, createRenderEffect, createSignal, createUniqueId, For, on, onCleanup, onMount, Show, untrack, useContext, type Accessor, type JSX } from "solid-js";
 import { capabilityOf, FEATURES, machineDefaults, machineEffort, orderedEfforts, resolveEffort, type Attachment, type AttachmentInput, type AttachmentRef, type Message, type SessionOptions, type TaskSettings, type WorkspaceCommand } from "@cortex/workspace-domain";
-import { attachmentFile, attachmentName, attachmentPreview, attachmentRef, keepBytes, readAttachments, wireAttachments } from "./attachments";
+import { attachmentBytes, attachmentFile, attachmentName, attachmentPreview, attachmentRef, exceedsTextLimit, keepBytes, PASTE_ATTACH_CHARS, pastedText, pastedTextFile, prepareTextSubmission, readAttachments, sizeLabel, textAttachmentNote, textAtSelection, wireAttachments } from "./attachments";
 import { autoGrow } from "./autogrow";
 import { workspaceCopy } from "./copy";
 import { useWs } from "./ctx";
 import { setDragPreview } from "./drag-preview";
 import { REQUESTING, RequestStatus } from "./request-feedback";
-import { createUnsent, onScreen, ScreenActive } from "./freshness";
+import { createTabRetention, createUnsent, onScreen, ScreenActive } from "./freshness";
 import { createLocalDictation } from "./voice";
 import { voiceLanguageName } from "./voice-client";
 import { I, MenuItem, Pop } from "./kit";
 import { Action, Whole } from "./layout";
 import { createLocalInput, taskDraftScope } from "./local-drafts";
 import { createSuggest, SUGGEST_HINT, SuggestList, type SlashCommand, type SuggestOptions } from "./suggest";
-import { MarkdownMirror, fenceCompletion, onFenceLine } from "./markdown-field";
+import { MarkdownMirror, fenceCompletion, onFenceLine, MIRROR_MAX_CHARS } from "./markdown-field";
 import { acceptBlocked, changesOffered, stale } from "./review-model";
 import type { ResultQuestions } from "./result-questions";
 import { duration, reworkBinding, resumeState, stopLabel, taskSettings, workingNow, type ComposerMode, type SessionModel } from "./session-model";
 import { PlanningPlace, usePlanningSprint, useTaskRoutes } from "./task-place";
 
 /** Attached files are uploaded once, as they are added; the draft holds their references until an explicit send or queue action. */
+type PasteOutcome = { name: string; remove?: string } | { text: string; at?: { value: string; start: number; end: number } };
+// Textareas normalize line endings; keep the original bytes for upload but match their displayed form in the draft.
+const textareaText = (text: string) => text.replace(/\r\n?/g, "\n");
 function createAttachmentStage(ws: ReturnType<typeof useWs>) {
+  const [pastes, setPastes] = createSignal<PasteOutcome[]>([]);
+  const [unattached, setUnattached] = createSignal<string[]>([]);
   const [files, setFiles] = createSignal<AttachmentInput[]>([]);
   const [error, setError] = createSignal(""), [busy, setBusy] = createSignal(false);
   let pending = Promise.resolve(), reading = 0;
@@ -41,6 +47,26 @@ function createAttachmentStage(ws: ReturnType<typeof useWs>) {
       catch (e) { setError(e instanceof Error ? e.message : "This file could not be read."); }
     }).finally(() => { reading--; setBusy(reading > 0); });
   };
+  // Compute the filename and remaining budget inside the queue so rapid pastes cannot claim the same slot.
+  const ingestText = (text: string, at?: { value: string; start: number; end: number }, retry = false) => {
+    reading++; setBusy(true);
+    pending = pending.then(async () => {
+      try {
+        const file = pastedTextFile(text, files());
+        add(await uploaded(await readAttachments([file], files())));
+        setError("");
+        setPastes(all => [...all, { name: file.name, ...(retry ? { remove: text } : {}) }]);
+      } catch (e) {
+        setError(`${e instanceof Error ? e.message : "The text file could not be attached."} The paste remains in the draft; resolve the attachment problem and retry.`);
+        if (!retry) { setUnattached(all => [...all, text]); setPastes(all => [...all, { text, at }]); }
+      }
+    }).finally(() => { reading--; setBusy(reading > 0); });
+  };
+  const prepare = (text: string, allowFiles = true, prefix?: string) => {
+    if (blocked(text)) { setError("A large paste could not be attached. Resolve the attachment problem and retry."); return null; }
+    try { return prepareTextSubmission(text, files(), allowFiles && ws.can(FEATURES.attachments), prefix); }
+    catch (e) { setError(e instanceof Error ? e.message : "The text file could not be attached."); return null; }
+  };
   /** `refused` keeps the bytes out and says why; `report` says so when the machine finds nothing to attach. */
   const pasteNative = (drop = false, how: { refused?: string; report?: boolean } = {}) => {
     reading++; setBusy(true);
@@ -57,9 +83,45 @@ function createAttachmentStage(ws: ReturnType<typeof useWs>) {
     const submitted = files();
     return () => { if (files() === submitted) setFiles([]); };
   };
-  return { files, error, busy, ingest, pasteNative, clearSubmitted, refuse: (message: string) => setError(message), set: (items: AttachmentInput[]) => setFiles(items), add, remove: (item: AttachmentInput) => { setFiles(files().filter(f => f !== item)); setError(""); }, clear: () => { setFiles([]); setError(""); } };
+  const blocked = (text: string) => unattached().some(paste => textareaText(text).includes(textareaText(paste)));
+  const pendingPaste = (text: string) => unattached().find(p => textareaText(text).includes(textareaText(p)));
+  const rememberPaste = (text: string) => setUnattached(all => [...all, text]);
+  const retryPaste = (text: string) => {
+    text = textareaText(text);
+    const paste = unattached().find(p => text.includes(textareaText(p)));
+    if (!paste || busy()) return;
+    const shown = textareaText(paste);
+    if (text.indexOf(shown) !== text.lastIndexOf(shown)) { setError("The pasted text appears more than once. Remove duplicates before attaching it so the right text is preserved."); return; }
+    ingestText(paste, undefined, true);
+  };
+  const finishRetry = (text: string) => setUnattached(all => { const i = all.indexOf(text); return i < 0 ? all : [...all.slice(0, i), ...all.slice(i + 1)]; });
+  return { files, error, busy, ingest, ingestText, pastes, blocked, pendingPaste, rememberPaste, retryPaste, finishRetry, clearPastes: () => setPastes([]), prepare, pasteNative, clearSubmitted, refuse: (message: string) => setError(message), set: (items: AttachmentInput[]) => setFiles(items), add, remove: (item: AttachmentInput) => { setFiles(files().filter(f => f !== item)); setError(""); }, clear: () => { setFiles([]); setError(""); setUnattached([]); } };
 }
 export type Attachments = ReturnType<typeof createAttachmentStage>;
+
+// Explicit handoff from a text-only surface. The conversation stages a file, but never sends it.
+const taskTextDrafts = new WeakMap<ReturnType<typeof useWs>, ReturnType<typeof newTaskTextDrafts>>();
+function newTaskTextDrafts() { return createSignal(new Map<string, string>()); }
+function taskTextStage(ws: ReturnType<typeof useWs>) {
+  let stage = taskTextDrafts.get(ws);
+  if (!stage) { stage = newTaskTextDrafts(); taskTextDrafts.set(ws, stage); }
+  return stage;
+}
+export function stageTaskText(ws: ReturnType<typeof useWs>, taskId: string, text: string, beforeMove?: () => void): string | undefined {
+  if (!ws.can(FEATURES.attachments)) return "This machine does not accept attachments. The text is still here.";
+  const [get, set] = taskTextStage(ws);
+  if (get().has(taskId)) return "Open the task conversation to finish moving the previous draft first.";
+  beforeMove?.();
+  set(new Map(get()).set(taskId, text));
+}
+export function moveSideChatText(ws: ReturnType<typeof useWs>, taskId: string, text: string, beforeMove: () => void) {
+  const view = ws.store.index().byId.get(taskId);
+  if (!view || view.unknown || view.task.archive || view.column === "archive" || view.machine.connection !== "connected")
+    return "The task conversation cannot take a message right now. The text is still here.";
+  const reason = stageTaskText(ws, taskId, text, beforeMove);
+  if (!reason) ws.go({ name: "task", machine: view.machine.id, task: taskId });
+  return reason;
+}
 const staged = new WeakMap<ReturnType<typeof useWs>, Map<string, Attachments>>();
 
 /** A read or upload belongs to the editor where it began, even after navigation. */
@@ -82,6 +144,14 @@ export function createAttachments(scope?: Accessor<readonly (string | null)[] | 
   return {
     files: () => active().files(), error: () => active().error(), busy: () => active().busy(),
     ingest: (items: File[]) => active().ingest(items),
+    ingestText: (text: string, at?: { value: string; start: number; end: number }) => active().ingestText(text, at),
+    pastes: () => active().pastes(), clearPastes: () => active().clearPastes(),
+    blocked: (text: string) => active().blocked(text),
+    pendingPaste: (text: string) => active().pendingPaste(text),
+    rememberPaste: (text: string) => active().rememberPaste(text),
+    retryPaste: (text: string) => active().retryPaste(text),
+    finishRetry: (text: string) => active().finishRetry(text),
+    prepare: (text: string, allowFiles?: boolean, prefix?: string) => active().prepare(text, allowFiles, prefix),
     pasteNative: (drop?: boolean, how?: { refused?: string; report?: boolean }) => active().pasteNative(drop, how),
     refuse: (message: string) => active().refuse(message),
     set: (items: AttachmentInput[]) => active().set(items),
@@ -91,7 +161,7 @@ export function createAttachments(scope?: Accessor<readonly (string | null)[] | 
     clearSubmitted: () => active().clearSubmitted(),
   };
 }
-export function attachmentEvents(a: Attachments, enabled: () => boolean = () => true) {
+export function attachmentEvents(a: Attachments, enabled: () => boolean, onRetain: (text: string, field: HTMLTextAreaElement) => void) {
   const ws = useWs();
   const can = () => enabled() && ws.can(FEATURES.attachments);
   const refusal = () => ws.can(FEATURES.attachments) ? "Attachments can't be added here right now." : "Attachments are not available on this machine.";
@@ -102,8 +172,17 @@ export function attachmentEvents(a: Attachments, enabled: () => boolean = () => 
       const clip = e.clipboardData;
       if (!clip) return;
       const types = [...(clip.types ?? [])];
+      const pasted = clip.getData?.("text/plain") ?? "";
+      if (pasted) {
+        if (!exceedsTextLimit(pasted, PASTE_ATTACH_CHARS) || !(e.target instanceof HTMLTextAreaElement)) return;
+        const field = e.target;
+        e.preventDefault();
+        if (!can()) { a.rememberPaste(pasted); onRetain(pasted, field); a.refuse(refusal()); return; }
+        a.ingestText(pasted, { value: field.value, start: field.selectionStart, end: field.selectionEnd });
+        return;
+      }
       // Ordinary text stays an ordinary paste, whatever else the clipboard offers.
-      if (types.includes("text/plain") || clip.getData?.("text/plain")) return;
+      if (types.includes("text/plain")) return;
       const named = [...(clip.files ?? [])], images = named.length ? [] : [...(clip.items ?? [])].flatMap(item => { const file = item.kind === "file" && item.type.startsWith("image/") ? item.getAsFile() : null; return file ? [file] : []; });
       const found = [...named, ...images];
       // No text will land in the field. WebKitGTK reports a clipboard image as nothing at all, or as only its text/html, so what it did not report is asked of the machine.
@@ -137,6 +216,8 @@ function AttachChip(props: { file: AttachmentInput; onRemove?: (name: Attachment
   const face = () => <>
     <Show when={preview()} fallback={<I n="file" s={12} />}>{src => <img class="ws-att-thumb" src={src()} alt="" />}</Show>
     <span class="trunc">{name()}</span>
+    {/* A text that was pasted as a file has no name of its own to recognise it by, so its size is shown. */}
+    <Show when={pastedText(name()) && attachmentBytes(props.file) > 0}><span class="ws-att-size">{sizeLabel(attachmentBytes(props.file))}</span></Show>
   </>;
   // A saved file opens by fetching its bytes then; its chip is drawn from its name and type alone.
   const openable = () => props.open ? attachmentFile(props.file) ?? attachmentRef(props.file) : null;
@@ -333,7 +414,7 @@ export function MicButton(props: { mic: Dictation; disabled?: string; describedB
   const shown = useContext(ScreenActive);
   onMount(() => {
     const key = (e: KeyboardEvent) => {
-      if (!shown() || e.defaultPrevented || e.repeat || !(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== "d") return;
+      if (!shown() || e.defaultPrevented || e.repeat || !(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || shortcutKey(e) !== "d") return;
       if (document.activeElement?.closest(".terminal")) return;
       const composer = document.activeElement?.closest(".composer");
       const first = [...onScreen().querySelectorAll<HTMLButtonElement>('[aria-label="Voice input"]')].find(b => b.getAttribute("aria-disabled") !== "true" && b.getClientRects().length);
@@ -392,11 +473,24 @@ export type MessageComposerProps = {
   autofocus?: boolean;
   inputRef?: (el: HTMLTextAreaElement) => void;
   inputId?: string;
+  /** A large paste stayed in a text-only field. */
+  onTextOnlyPaste?: () => void;
+  /** A materialized checkout to which the owner may explicitly save a large paste. */
+  pasteTarget?: { projectId: string; checkoutId: string; taskId: string; description: string };
   /** `@` files and `/` commands or skills offered while writing; left out where this field has none. */
   suggest?: SuggestOptions;
   class?: string;
   style?: JSX.CSSProperties;
 };
+
+/** Only an existing task with its actual checkout may offer a project-file handoff. */
+export function pasteTargetForTask(view: SessionModel["view"] | undefined): MessageComposerProps["pasteTarget"] {
+  if (!view || !view.task.executionId || view.task.archive) return undefined;
+  const checkout = view.task.checkout;
+  if (checkout.kind === "worktree") return checkout.id && !checkout.unavailable
+    ? { projectId: view.project.id, taskId: view.id, checkoutId: checkout.id, description: `the task worktree (${checkout.path})` } : undefined;
+  return { projectId: view.project.id, taskId: view.id, checkoutId: `${view.project.id}:main`, description: `the project folder (${view.project.repository})` };
+}
 
 /**
  * Every message draft in the app: an optional effect line, then files and dictation, the writing area, one row of tools
@@ -404,6 +498,7 @@ export type MessageComposerProps = {
  * A control that cannot be used stays in its place with its reason, so no composer ever looks like a different one.
  */
 export function MessageComposer(props: MessageComposerProps) {
+  const ws = useWs();
   const off = () => props.off;
   // Only an empty, closed writing area shows the reason as its placeholder. A retained draft must remain readable.
   const fieldId = props.inputId ?? createUniqueId();
@@ -411,13 +506,86 @@ export function MessageComposer(props: MessageComposerProps) {
   const offWithDraft = () => !!off() && props.text.length > 0;
   const said = () => off() ? (offWithDraft() ? offId : fieldId) : undefined;
   const append = (spoken: string) => props.onText(props.text.trim() ? `${props.text.trimEnd()} ${spoken}` : spoken);
-  const sendWhy = () => props.send ? (props.send.run ? props.send.why : off() ?? props.send.why) : undefined;
+  const sendWhy = () => props.send ? (props.send.run ? props.send.why : off() ?? (props.files.blocked(props.text) ? "A large paste could not be attached. Resolve the attachment problem and retry." : undefined) ?? props.send.why) : undefined;
   const submit = () => { if (props.send && !sendWhy()) props.send.go(); };
   let field: HTMLTextAreaElement | undefined;
   // While an input method composes, the field draws its own text (with the composition's underline) over the Markdown layer.
   const [composing, setComposing] = createSignal(false);
-  // The focused field paints its own text and caret; the layer only previews an unfocused draft.
+  createTabRetention(() => composing() || props.files.busy() || props.mic.on());
+  // The focused field paints its own text and caret, with non-text decorations behind it.
   const [editing, setEditing] = createSignal(false);
+  const [savingPaste, setSavingPaste] = createSignal(false);
+  createTabRetention(savingPaste);
+  let mounted = true;
+  onCleanup(() => { mounted = false; });
+  const savePaste = async () => {
+    const target = props.pasteTarget, original = props.files.pendingPaste(props.text), snapshot = props.text;
+    if (!target || !original || savingPaste() || !ws.store.canSavePastedProjectFile()) return;
+    const shown = textareaText(original), value = textareaText(snapshot);
+    if (value.indexOf(shown) !== value.lastIndexOf(shown)) { props.files.refuse("The pasted text appears more than once. Remove duplicates before saving it."); return; }
+    if (original.length > 64 * 1024 * 1024) { props.files.refuse("The pasted text exceeds the 64 MiB project file limit. Save the original clipboard to a project file yourself."); return; }
+    setSavingPaste(true);
+    try {
+      const bytes = new TextEncoder().encode(original);
+      if (bytes.length > 64 * 1024 * 1024) throw new Error("The pasted text exceeds the 64 MiB project file limit. Save the original clipboard to a project file yourself.");
+      const digest = [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))].map(b => b.toString(16).padStart(2, "0")).join("");
+      if (!mounted || props.text !== snapshot || JSON.stringify(props.pasteTarget) !== JSON.stringify(target)) return;
+      const path = `cortex-pasted-text/${digest}.txt`;
+      let writing = false;
+      ws.open({ kind: "confirm", title: "Save pasted text to project?", action: "Save file", note: `Create ${path} in ${target.description} (${bytes.length.toLocaleString("en-US")} bytes). This file may appear in Git. The message will refer to it; nothing is sent yet.`, go: async () => {
+        if (writing) return false;
+        if (!mounted || props.text !== snapshot || JSON.stringify(props.pasteTarget) !== JSON.stringify(target)) { props.files.refuse("The draft or checkout changed. Try saving the paste again."); return false; }
+        writing = true; setSavingPaste(true);
+        try {
+          const result = await ws.store.savePastedProjectFile(target.projectId, target.checkoutId, target.taskId, original);
+          if (result.path !== path || result.sha256 !== digest || result.size !== bytes.length) throw new Error("The saved file identity did not match the paste. The draft is unchanged.");
+          if (mounted && props.text === snapshot && JSON.stringify(props.pasteTarget) === JSON.stringify(target)) {
+            const i = value.indexOf(shown);
+            props.onText(value.slice(0, i) + `Owner-pasted text is in project file ${path} (SHA-256 ${digest}). Read it in bounded pages as needed.` + value.slice(i + shown.length));
+            props.files.finishRetry(original);
+          } else if (mounted) { props.files.refuse(`Saved ${path}, but the draft or checkout changed. The draft is unchanged.`); return false; }
+          return true;
+        } catch (e) { props.files.refuse(e instanceof Error ? e.message : "The pasted text could not be saved."); return false; }
+        finally { writing = false; if (mounted) setSavingPaste(false); }
+      } });
+    } catch (e) { props.files.refuse(e instanceof Error ? e.message : "The pasted text could not be prepared."); }
+    finally { setSavingPaste(false); }
+  };
+  // A very long draft is shown as plain text: painting its Markdown layer would redo the whole text on every key.
+  const large = createMemo(() => props.text.length > MIRROR_MAX_CHARS);
+  // A completed paste belongs to its attachment stage even if the editor moved or unmounted during upload.
+  createEffect(() => {
+    const pastes = props.files.pastes();
+    if (!pastes.length || off()) return;
+    untrack(() => {
+      props.files.clearPastes();
+      let value = props.text;
+      for (const paste of pastes) {
+        if ("name" in paste) {
+          if (paste.remove) {
+            value = textareaText(value);
+            const shown = textareaText(paste.remove), i = value.indexOf(shown);
+            if (i < 0 || i === value.lastIndexOf(shown)) {
+              if (i >= 0) value = value.slice(0, i) + value.slice(i + shown.length);
+              props.files.finishRetry(paste.remove);
+            } else props.files.refuse("The attachment was added, but the pasted text appears more than once in the draft. Remove the intended copy manually.");
+          }
+          if (!value.trim()) value = textAttachmentNote(paste.name);
+          continue;
+        }
+        const at = paste.at;
+        // Put it back at the selection if nothing changed; otherwise keep both edits.
+        value = at && value === at.value ? value.slice(0, at.start) + paste.text + value.slice(at.end)
+          : value.trim() ? `${value}\n${paste.text}` : paste.text;
+      }
+      if (value !== props.text) props.onText(value);
+    });
+  });
+  const retainPaste = (pasted: string, field: HTMLTextAreaElement) => {
+    if (props.off || field.readOnly || field.disabled) return;
+    props.onText(textAtSelection(field, pasted));
+    props.onTextOnlyPaste?.();
+  };
   const suggest = createSuggest({ options: () => off() ? undefined : props.suggest, text: () => props.text, setText: v => props.onText(v), field: () => field });
   // WebKit emits beforeinput for the generated edit as well; do not pair it a second time.
   let insertingFence = false;
@@ -446,16 +614,17 @@ export function MessageComposer(props: MessageComposerProps) {
     submit();
   };
   const insertAndSend = () => props.send?.insertAndSend && !off() ? (spoken: string) => props.send!.insertAndSend!(props.text.trim() ? `${props.text.trimEnd()} ${spoken}` : spoken) : undefined;
-  return <div class={`composer mc${props.class ? ` ${props.class}` : ""}`} style={props.style} role={props.group ? "group" : undefined} aria-label={props.group} {...attachmentEvents(props.files, () => !off() && !props.attachOff)}>
+  return <div class={`composer mc${props.class ? ` ${props.class}` : ""}`} style={props.style} role={props.group ? "group" : undefined} aria-label={props.group} {...attachmentEvents(props.files, () => !off() && !props.attachOff, retainPaste)}>
     <Show when={props.effect}><div class="mc-effect">{props.effect}</div></Show>
     <Show when={props.draft?.warning}>{warning => <div class="mc-effect st-warn" role="status">{warning()}</div>}</Show>
     <AttachmentStatus a={props.files} />
+    <Show when={props.files.blocked(props.text)}><div class="mc-effect st-warn" role="status">A large paste is still in the draft because it could not be attached.<Show when={!props.attachOff && ws.can(FEATURES.attachments)}> Free attachment space, then <button type="button" class="lnk" disabled={props.files.busy()} onClick={() => props.files.retryPaste(props.text)}>attach the pasted text</button>.</Show><Show when={props.pasteTarget && ws.store.canSavePastedProjectFile()} fallback={<> For text over 4 MiB, save the original clipboard to a file in the project and refer to that file in your message.</>}> Or <button type="button" class="lnk" disabled={savingPaste() || props.files.busy()} onClick={() => void savePaste()}>save the pasted text to this checkout</button>.</Show></div></Show>
     <MicBar mic={props.mic} onInsert={append} onInsertAndSend={insertAndSend()} />
     <AttachChips files={props.files.files()} onRemove={props.files.remove} open />
     <Show when={offWithDraft()}><div id={offId} class="mc-effect">{off()}</div></Show>
     {/* The field is the one source of the text; the layer under it only shows that text's Markdown (markdown-field.tsx). */}
-    <div class="mc-field" data-composing={composing() ? "" : undefined} data-editing={editing() ? "" : undefined}>
-    <MarkdownMirror text={props.text} field={() => field} />
+    <div class="mc-field" data-composing={composing() ? "" : undefined} data-editing={editing() ? "" : undefined} data-large={large() ? "" : undefined}>
+    <MarkdownMirror text={props.text} field={() => field} slash={props.suggest ? suggest.slashKind : undefined} />
     <textarea id={fieldId} aria-label={props.label} aria-describedby={offWithDraft() ? offId : undefined} placeholder={off() ?? props.placeholder} disabled={!!off()}
       on:beforeinput={e => {
         if (insertingFence || e.defaultPrevented || !e.cancelable || e.isComposing || composing() || e.inputType !== "insertText" || e.data !== "`") return;
@@ -694,13 +863,15 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
   // guidance through the ordinary queue so a slow start cannot lose the draft.
   const startWithGuidance = async () => {
     if (sending() || files.busy()) return;
-    const value = text(), taskId = id(), attachments = files.files(), draft = local.snapshot(), clearFiles = files.clearSubmitted();
+    const value = text(), taskId = id(), draft = local.snapshot(), clearFiles = files.clearSubmitted();
+    const prepared = files.prepare(value);
+    if (!prepared) return;
     setSending(true);
     try {
       const started = await ws.run({ type: "start_task", taskId, now: now() });
       if (!started.ok) return;
-      if (value.trim() || attachments.length) {
-        const queued = await ws.run({ type: "send_message", taskId, text: value, attachments, mode: "queue", resume: false, now: now() });
+      if (value.trim() || prepared.attachments.length) {
+        const queued = await ws.run({ type: "send_message", taskId, ...prepared, mode: "queue", resume: false, now: now() });
         if (!queued.ok) return;
       }
       if (draft) draft.confirm();
@@ -710,10 +881,9 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
   };
   const send = (value: string) => {
     if (sending() || !value.trim() || files.busy() || planning() && (planningOff() || planningPending() || mode() === "stopping")) return;
-    const attachments = files.files();
     if (reviewResult()) {
       const discussion = props.discussion;
-      if (!discussion || questionOff() || discussion.pending() || attachments.length || [...value].length > 4000) return;
+      if (!discussion || questionOff() || discussion.pending() || files.files().length || exceedsTextLimit(value, PASTE_ATTACH_CHARS)) return;
       if (local.enabled() && text() !== value) local.set(value);
       const draft = local.snapshot(), current = discussion.key();
       void discussion.ask(value, draft?.version).then(confirmed => {
@@ -723,9 +893,12 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
       });
       return;
     }
+    const originalFiles = files.files();
+    const prepared = files.prepare(value);
+    if (!prepared) return;
     const target = binding();
     if (target) {
-      if (!reworking() || reworkPending() || ws.gate("rework_task") || [...value].length > 32_000) return;
+      if (!reworking() || reworkPending() || ws.gate("rework_task")) return;
       const taskId = id();
       const submit = () => {
         const current = binding();
@@ -738,10 +911,10 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
         setReworkPending(true);
         if (local.enabled() && value !== text()) local.set(value);
         const draft = local.snapshot(), clearSubmitted = files.clearSubmitted();
-        void ws.run({ type: "rework_task", taskId, ...target, text: value, attachments }).then(receipt => {
+        void ws.run({ type: "rework_task", taskId, ...target, ...prepared }).then(receipt => {
           if (receipt.ok) {
             if (draft) { draft.confirm(); clearSubmitted(); }
-            else if (text() === value && files.files() === attachments) done();
+            else if (text() === value && files.files() === originalFiles) done();
             setRework(false);
           }
           else setReworkError(receipt.message);
@@ -760,9 +933,9 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
     if (reworkPending() || (rework() && mode() !== "live")) return;
     const sprint = planning();
     // A finished result has nobody to steer: a message sends it back and reopens the task.
-    const command: WorkspaceCommand = sprint ? { type: "plan_message", sprintId: sprint.id, text: value, attachments, now: now() }
-      : mode() === "review" ? { type: "request_changes", taskId: id(), text: value, attachments, now: now() }
-      : { type: "send_message", taskId: id(), text: value, mode: mode() === "live" ? delivery() : "send_now", resume: mode() === "paused" || mode() === "stopping", now: now(), attachments };
+    const command: WorkspaceCommand = sprint ? { type: "plan_message", sprintId: sprint.id, ...prepared, now: now() }
+      : mode() === "review" ? { type: "request_changes", taskId: id(), ...prepared, now: now() }
+      : { type: "send_message", taskId: id(), ...prepared, mode: mode() === "live" ? delivery() : "send_now", resume: mode() === "paused" || mode() === "stopping", now: now() };
     const draft = local.snapshot();
     if (draft) ws.store.sends.trackDraft(command, draft);
     const clearSubmitted = files.clearSubmitted();
@@ -861,9 +1034,9 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
     return s && !changingRequest() && (mode() === "draft" || (s.planning === "planning" && s.planningTaskId && !props.model()))
       ? mode() === "draft" ? "Planning is starting." : "Loading the planning conversation…" : undefined;
   };
-  const sendWhy = () => reviewResult() && (questionOff() || props.discussion?.pending() || files.files().length || [...text()].length > 4000)
+  const sendWhy = () => reviewResult() && (questionOff() || props.discussion?.pending() || files.files().length || exceedsTextLimit(text(), PASTE_ATTACH_CHARS))
     ? questionOff() ?? (props.discussion?.pending() ? ws.t("sendingResultQuestion") : files.files().length ? ws.t("resultQuestionFiles") : ws.t("resultQuestionLimit"))
-    : mode() === "stopping" ? (text().trim() ? undefined : "Write a message first") : planningPending() ?? (files.busy() ? "Attachments are still loading" : text().trim() ? reworking() && [...text()].length > 32_000 ? "Write no more than 32,000 characters" : undefined : "Write a message first");
+    : mode() === "stopping" ? (text().trim() ? undefined : "Write a message first") : planningPending() ?? (files.busy() ? "Attachments are still loading" : text().trim() ? undefined : "Write a message first");
   const planningEffect = () => control()?.effect ?? (changingRequest() ? (classifiedPlanningFailure(planning()!) ? "Sending your amendment starts planning again." : "Sending your changes resumes planning.") : props.folded ? "To the planner, not an answer to the question."
     : planning()!.planning === "ready" ? "Sending asks for changes to the plan. Create tasks waits for the revised plan." : undefined);
   const effect = () => reviewResult() ? ws.t("resultQuestionEffect") : planning() ? planningEffect() : reworking() ? "Sending reopens this task for rework" : control()?.effect ?? (mode() === "review" ? "Sending requests changes and reopens this task. Acceptance of this result is cleared."
@@ -906,6 +1079,25 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
     ws.dismissRework();
     queueMicrotask(() => { if (shown()) input?.focus(); });
   });
+  const [stagedText, setStagedText] = taskTextStage(ws);
+  createEffect(() => {
+    if (!shown() || !props.model() || readOnly() || mode() === "stopping" || !ws.can(FEATURES.attachments)) return;
+    const taskId = id(), moved = stagedText().get(taskId);
+    if (moved === undefined) return;
+    if (reviewResult()) { props.onExitResultQuestion?.(); return; }
+    untrack(() => {
+      const remaining = new Map(stagedText());
+      remaining.delete(taskId);
+      setStagedText(remaining);
+      files.ingestText(moved);
+      setOpened(true);
+      queueMicrotask(() => { if (shown()) input?.focus(); });
+    });
+  });
+  const moveResultQuestion = () => {
+    const reason = stageTaskText(ws, id(), text(), () => write(""));
+    if (reason) files.refuse(reason);
+  };
   createEffect(() => { if (planning() ? readOnly() : mode() !== "live" && mode() !== "paused") mic.stop(); });
   return <>
     <Show when={showQueue()}>
@@ -932,7 +1124,8 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
       <Show when={reworkError()}><div class="mc-effect st-bad" role="alert">{reworkError()}</div></Show>
       <Show when={reviewResult() && props.discussion?.error()}><div class="mc-effect st-bad" role="alert">{props.discussion?.error()} <button type="button" class="lnk" onClick={() => props.discussion?.retry()}>{ws.t("resultQuestionsRefresh")}</button></div></Show>
       <MessageComposer group="Task composer" label={planning() ? "Message the planner" : reviewResult() ? questionLabel() : "Message"}
-        extra={<><Show when={reviewResult() && props.onExitResultQuestion}><button type="button" class="btn btn-line btn-sm" onClick={props.onExitResultQuestion}>{ws.t("sendTaskMessage")}…</button></Show><Show when={changesAvailable() && unsent()}><button type="button" class="btn btn-line btn-sm" {...ws.needs("request_changes")} disabled={files.busy() || props.discussion?.pending()} onClick={changeRequest}>{ws.t("resultRequestChanges")}…</button></Show></>} inputId={planning() ? "ws-plan-input" : undefined} placeholder={placeholder()} text={text()} onText={write} files={files} mic={mic}
+        pasteTarget={planning() || reviewResult() ? undefined : pasteTargetForTask(props.model()?.view)}
+        extra={<><Show when={reviewResult() && props.onExitResultQuestion}><button type="button" class="btn btn-line btn-sm" onClick={exceedsTextLimit(text(), PASTE_ATTACH_CHARS) ? moveResultQuestion : props.onExitResultQuestion}>{exceedsTextLimit(text(), PASTE_ATTACH_CHARS) ? "Move text to task message" : ws.t("sendTaskMessage") + "…"}</button></Show><Show when={changesAvailable() && unsent()}><button type="button" class="btn btn-line btn-sm" {...ws.needs("request_changes")} disabled={files.busy() || props.discussion?.pending()} onClick={changeRequest}>{ws.t("resultRequestChanges")}…</button></Show></>} inputId={planning() ? "ws-plan-input" : undefined} placeholder={placeholder()} text={text()} onText={write} files={files} mic={mic}
         suggest={reviewResult() ? undefined : { projectId: planning()?.projectId ?? m().view.project.id, taskId: props.model()?.view.id, commands: props.model() ? commands : undefined, skills: true }}
         effect={effect()} off={readOnly()} attachOff={mode() === "stopping" ? STOPPING : undefined} voiceOff={mode() === "stopping" ? STOPPING : undefined}
         draft={{ shown: local.hasDraft(), warning: local.warning() ? ws.t("textDraftStorageUnavailable") : undefined, discard: () => local.set("") }}

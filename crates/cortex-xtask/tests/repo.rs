@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    // Cargo sets the current manifest directory when running a test, even when
+    // a shared target cache contains a binary built from another checkout.
+    PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
         .join("../..")
         .canonicalize()
         .unwrap()
@@ -125,11 +127,21 @@ fn test_fast_preserves_the_invokers_tmpdir_and_target_dir_for_steps() {
     )
     .unwrap();
     let cargo = bin.join("cargo");
-    fs::write(
-        &cargo,
-        "#!/bin/sh\n[ \"${TMPDIR:-}\" = \"$EXPECTED_TMPDIR\" ] || { echo \"Unexpected TMPDIR: $TMPDIR\" >&2; exit 73; }\n[ \"$CARGO_TARGET_DIR\" = \"$EXPECTED_TARGET_DIR\" ] || { echo \"Unexpected CARGO_TARGET_DIR: $CARGO_TARGET_DIR\" >&2; exit 74; }\nmkdir -p \"$CARGO_TARGET_DIR\" && touch \"$CARGO_TARGET_DIR/build-finished\"\n",
-    )
-    .unwrap();
+    let fixture = r#"#!/bin/sh
+[ "${TMPDIR:-}" = "$EXPECTED_TMPDIR" ] || { echo "Unexpected TMPDIR: $TMPDIR" >&2; exit 73; }
+[ "$CARGO_TARGET_DIR" = "$EXPECTED_TARGET_DIR" ] || { echo "Unexpected CARGO_TARGET_DIR: $CARGO_TARGET_DIR" >&2; exit 74; }
+mkdir -p "$CARGO_TARGET_DIR" && touch "$CARGO_TARGET_DIR/build-finished"
+"#;
+    // Parallel test threads spawn children. They can briefly inherit a writable
+    // descriptor opened by this process, even with close-on-exec, and Linux
+    // refuses to execute the fixture while one of those descriptors is open.
+    // Write it in a child that has exited before making it executable.
+    assert!(Command::new("/bin/sh")
+        .args(["-c", r#"printf '%s' "$1" > "$2""#, "write-test-cargo", fixture])
+        .arg(&cargo)
+        .status()
+        .unwrap()
+        .success());
     fs::set_permissions(&cargo, fs::Permissions::from_mode(0o700)).unwrap();
     let path = std::env::join_paths(
         std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),

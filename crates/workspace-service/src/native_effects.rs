@@ -267,7 +267,8 @@ pub(super) async fn verify_worktree(
     let sandbox = tokio::task::spawn_blocking(move || crate::native_command_sandbox::Sandbox::prepare_worktree(&r, &logical, &[]))
         .await.map_err(|_| refused())?
         .map_err(|_| CoreError::Refused("native_verification_sandbox_unavailable"))?;
-    run_verifier(Command::from(sandbox.command(argv)?), root, argv, cancel, VERIFICATION_DEADLINE).await
+    let command = verifier_command(&sandbox, argv, None)?;
+    run_verifier(command, root, argv, cancel, VERIFICATION_DEADLINE).await
 }
 pub(super) async fn verify_cargo(
     root: PathBuf,
@@ -278,24 +279,30 @@ pub(super) async fn verify_cargo(
     cancel: tokio::sync::watch::Receiver<bool>,
 ) -> CoreResult<Value> {
     let physical = root.clone();
+    let worktree = logical.is_some();
     let rebuild = mode == crate::native_cargo::Mode::Rebuild;
-    let mut sandbox = tokio::task::spawn_blocking(move || match logical {
-        Some(logical) => crate::native_command_sandbox::Sandbox::prepare_worktree(&physical, &logical, &[]),
+    let (mut sandbox, target_granted) = tokio::task::spawn_blocking(move || match logical {
+        Some(logical) => Ok::<_, std::io::Error>((
+            crate::native_command_sandbox::Sandbox::prepare_worktree(&physical, &logical, &[])?,
+            false,
+        )),
         None => {
             let writes = if rebuild { Vec::new() } else { ignored_directories(&physical)? };
-            Sandbox::prepare(&physical, Profile::ReadOnly, &writes, &[], false)
+            let granted = writes.iter().any(|path| path == &physical.join("target"));
+            Ok((Sandbox::prepare(&physical, Profile::ReadOnly, &writes, &[], false)?, granted))
         }
     }).await.map_err(|_| refused())?
         .map_err(|_| CoreError::Refused("native_verification_sandbox_unavailable"))?;
-    let target = if rebuild {
+    let private_target = cargo_target_private(worktree, rebuild, target_granted);
+    let target = if private_target {
         let target = sandbox.scratch().join("target");
-        sandbox.set_environment("CARGO_TARGET_DIR", target.clone().into_os_string());
-        sandbox.set_environment("CARGO_BUILD_BUILD_DIR", target.clone().into_os_string());
         sandbox.set_environment("CARGO_INCREMENTAL", "0".into());
         target
     } else {
         root.join("target")
     };
+    sandbox.set_environment("CARGO_TARGET_DIR", target.clone().into_os_string());
+    sandbox.set_environment("CARGO_BUILD_BUILD_DIR", target.clone().into_os_string());
     let actual = selection.instrumented(argv);
     let command = sandbox.command(&actual)?;
     if !crate::native_cargo::is_pinned_cargo(&command) {
@@ -338,7 +345,7 @@ pub(super) async fn verify_cargo(
             && crate::native_cargo::same_artifact(artifact, &built)
             && crate::native_cargo::launched_harness(&receipt, &target, artifact, argv, selection))
         {
-            built["private_target"] = json!(rebuild);
+            built["private_target"] = json!(private_target);
             built["build_ref"] = build_ref;
             built["build_exit"] = json!(0);
             receipt["cargo_artifact"] = built;
@@ -359,6 +366,18 @@ pub(super) async fn verify_cargo(
     }
     Ok(receipt)
 }
+
+fn cargo_target_private(worktree: bool, rebuild: bool, target_granted: bool) -> bool {
+    worktree || rebuild || !target_granted
+}
+/// Repository wrappers must use a target the verifier can actually write.
+fn verifier_command(sandbox: &Sandbox, argv: &[String], checkout_target: Option<PathBuf>) -> CoreResult<Command> {
+    let target = checkout_target.unwrap_or_else(|| sandbox.scratch().join("target"));
+    let mut command = Command::from(sandbox.command(argv)?);
+    command.env("CORTEX_BUILD_MOUNT", "").env("CARGO_TARGET_DIR", target);
+    Ok(command)
+}
+
 /// Production uses the owner's resolved tool path; tests can supply a fixture environment.
 async fn verify_in(
     root: PathBuf,
@@ -383,7 +402,7 @@ async fn verify_with_deadline(
     deadline: Duration,
 ) -> CoreResult<Value> {
     let r = root.clone();
-    let sandbox = tokio::task::spawn_blocking(move || {
+    let (sandbox, target) = tokio::task::spawn_blocking(move || {
         let environment = environment.unwrap_or_else(crate::tool_path::environment);
         // A HOME-rooted project is itself the owner's broad host view. Do not
         // recursively enumerate its ignored directories or secret index before
@@ -393,20 +412,21 @@ async fn verify_with_deadline(
             .and_then(|home| std::path::Path::new(home).canonicalize().ok())
             .is_some_and(|home| home == r.canonicalize().unwrap_or_else(|_| r.clone()));
         if home_is_root {
-            Sandbox::system_verifier(&r, environment)
+            Ok::<_, std::io::Error>((Sandbox::system_verifier(&r, environment)?, None))
         } else {
-            ignored_directories(&r).and_then(|ignored|
-                Sandbox::with_environment(&r, Profile::ReadOnly, &ignored, &[], false, environment)
-            )
+            let ignored = ignored_directories(&r)?;
+            let target = r.join("target");
+            let writable_target = ignored.contains(&target).then_some(target);
+            Ok((Sandbox::with_environment(&r, Profile::ReadOnly, &ignored, &[], false, environment)?, writable_target))
         }
     })
     .await
     .map_err(|_| refused())?
     .map_err(|_| CoreError::Refused("native_verification_sandbox_unavailable"))?;
-    run_verifier(Command::from(sandbox.command(argv)?), root, argv, cancel, deadline).await
+    run_verifier(verifier_command(&sandbox, argv, target)?, root, argv, cancel, deadline).await
 }
 
-async fn run_verifier(
+pub(super) async fn run_verifier(
     command: Command, root: PathBuf, argv: &[String],
     cancel: tokio::sync::watch::Receiver<bool>, deadline: Duration,
 ) -> CoreResult<Value> {
@@ -521,10 +541,18 @@ pub(super) async fn checkout_preflight(
     let Some(logical) = logical else { return verification_preflight(root, verification).await; };
     let commands = cortex_core::lifecycle::plan::verification(verification)?;
     if commands.is_empty() { return Ok(()); }
+    for argv in &commands {
+        if let Some(spec) = crate::native_shared_verification::selection(argv)? {
+            crate::native_shared_verification::preflight(&spec).await?;
+            continue;
+        }
+        cargo_target_preflight(root.clone(), Some(logical.clone()), argv).await?;
+    }
     tokio::task::spawn_blocking(move || {
         let view = crate::native_command_sandbox::Sandbox::prepare_worktree(&root, &logical, &[])
             .map_err(|_| CoreError::Refused("native_verification_sandbox_unavailable"))?;
         for argv in commands {
+            if crate::native_shared_verification::selection(&argv)?.is_some() { continue; }
             let mut programs = vec![argv[0].as_str()];
             if let Some(inner) = cortex_core::lifecycle::completion::launched_program(&argv)
                 .filter(|p| !p.contains('/') || p.starts_with('/')) {
@@ -577,6 +605,10 @@ async fn verification_preflight_checks(
     qualification_deadline: Option<Duration>,
 ) -> CoreResult<()> {
     for argv in cortex_core::lifecycle::plan::verification(verification)? {
+        if let Some(spec) = crate::native_shared_verification::selection(&argv)? {
+            crate::native_shared_verification::preflight(&spec).await?;
+            continue;
+        }
         // A launcher (`timeout 900 cargo ...`) finds its program on the same search
         // path the launcher itself was found on: both are probed, so a program the
         // verifier would not find is reported here, not as exit 127 at verification.
@@ -592,8 +624,84 @@ async fn verification_preflight_checks(
             verification_program_available(&root, &program, &environment, qualification_deadline)
                 .await?;
         }
+        cargo_target_preflight(root.clone(), None, &argv).await?;
     }
     Ok(())
+}
+
+/// Check the exact target used by the first Cargo verification pass before any
+/// test command is launched. The probe writes and removes one private marker in
+/// `target`, so it establishes the sandbox's real write boundary without touching
+/// source files or running the planned command.
+async fn cargo_target_preflight(
+    root: PathBuf,
+    logical: Option<PathBuf>,
+    argv: &[String],
+) -> CoreResult<()> {
+    if !cargo_target_check(argv) {
+        return Ok(());
+    }
+    let physical = root.clone();
+    let (sandbox, target_granted) = tokio::task::spawn_blocking(move || match logical {
+        Some(logical) => Ok::<_, std::io::Error>((
+            crate::native_command_sandbox::Sandbox::prepare_worktree(&physical, &logical, &[])?,
+            false,
+        )),
+        None => {
+            let writes = ignored_directories(&physical)?;
+            let granted = writes.iter().any(|path| path == &physical.join("target"));
+            Ok((Sandbox::prepare(&physical, Profile::ReadOnly, &writes, &[], false)?, granted))
+        }
+    })
+    .await
+    .map_err(|_| refused())?
+    .map_err(|_| CoreError::Refused("native_verification_sandbox_unavailable"))?;
+    let marker = identity()?;
+    let target = if target_granted {
+        root.join("target")
+    } else {
+        sandbox.scratch().join("target")
+    };
+    let mut command = Command::from(sandbox.command(&[
+        "/bin/sh".into(),
+        "-ec".into(),
+        "set -C; mkdir -p \"$CARGO_TARGET_DIR\" && test -w \"$CARGO_TARGET_DIR\" && marker=\"$CARGO_TARGET_DIR/.cortex-target-$CORTEX_PROBE_ID\" && : >\"$marker\" && /bin/rm -f -- \"$marker\"".into(),
+    ])?);
+    command
+        .env("CARGO_TARGET_DIR", target)
+        .env("CORTEX_BUILD_MOUNT", "")
+        .env("CORTEX_PROBE_ID", marker);
+    let (_cancel, receiver) = tokio::sync::watch::channel(false);
+    let receipt = run_verifier(
+        command,
+        root,
+        &["cargo-target-preflight".into()],
+        receiver,
+        Duration::from_secs(10),
+    )
+    .await?;
+    if receipt["observation"]["complete"] != true || receipt["observation"]["exit_code"] != 0 {
+        return Err(CoreError::Refused("verification_target_unavailable"));
+    }
+    Ok(())
+}
+
+fn cargo_target_check(argv: &[String]) -> bool {
+    let Some((program, args)) = argv.split_first() else { return false };
+    let name = Path::new(program).file_name().and_then(|name| name.to_str());
+    match name {
+        Some("cargo" | "cortex-xtask.sh") => true,
+        Some("with-build-storage.sh") => {
+            let args = if args.first().is_some_and(|arg| arg == "--worktree") {
+                &args[1..]
+            } else {
+                args
+            };
+            args.first().and_then(|arg| Path::new(arg).file_name())
+                .is_some_and(|name| name == "cargo" || name == "cortex-xtask.sh")
+        }
+        _ => false,
+    }
 }
 
 async fn verification_program_available(
@@ -1356,6 +1464,23 @@ async fn observe_listed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cargo_observe_uses_private_target_without_a_checkout_grant() {
+        assert!(cargo_target_private(true, false, false));
+        assert!(cargo_target_private(false, false, false));
+        assert!(cargo_target_private(false, true, true));
+        assert!(!cargo_target_private(false, false, true));
+    }
+
+    #[test]
+    fn cargo_target_preflight_covers_direct_and_wrapped_checks_only() {
+        assert!(cargo_target_check(&["cargo".into(), "test".into(), "--locked".into(), "--offline".into(), "-p".into(), "fixture".into(), "--lib".into()]));
+        assert!(cargo_target_check(&["scripts/cortex-xtask.sh".into(), "test-fast".into()]));
+        assert!(cargo_target_check(&["scripts/with-build-storage.sh".into(), "--worktree".into(), "~/.cargo/bin/cargo".into(), "test".into()]));
+        assert!(!cargo_target_check(&["npm".into(), "run".into(), "verify".into()]));
+    }
+
     #[test]
     fn manifest_lists_content_hashes_nested_checkouts_and_empty_directories() {
         let base = std::env::temp_dir().join(format!("native-manifest-{}", std::process::id()));
@@ -2204,6 +2329,9 @@ mod tests {
             "/bin/sh".into(),
             "-ec".into(),
             r#"
+                test "${CORTEX_BUILD_MOUNT-unset}" = ''
+                test "$CARGO_TARGET_DIR" = "$TMPDIR/target"
+                mkdir "$CARGO_TARGET_DIR"
                 test "$(cat "$1")" = 'benign host input'
                 if touch "$HOME/unapproved" 2>/dev/null; then exit 86; fi
                 if cat .cortex/private 2>/dev/null || cat .cortex-dev/private 2>/dev/null; then exit 87; fi

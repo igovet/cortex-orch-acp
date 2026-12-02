@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import fixtures from "./fixtures.json" with { type: "json" };
-import { validate, decodeResponse, capabilities, negotiate, encodeFrame, decodeFrame } from "./index.js";
+import { LIMITS, validate, decodeResponse, capabilities, negotiate, encodeFrame, decodeFrame } from "./index.js";
 for (const fixture of fixtures) {
   if (fixture.valid) assert.doesNotThrow(() => validate(fixture.type, fixture.value), fixture.name);
   else assert.throws(() => validate(fixture.type, fixture.value), undefined, fixture.name);
@@ -26,7 +26,7 @@ const message = { text: "hello\n😀" };
 assert.deepEqual(decodeFrame(encodeFrame(message)), message);
 assert.throws(() => decodeFrame(new Uint8Array([0, 16, 0, 1])));
 const create = structuredClone(fixtures.find(v => v.name === "create").value);
-create.payload.description = "😀".repeat(32000);
+create.payload.description = "😀".repeat(LIMITS.textCharacters);
 assert.doesNotThrow(() => validate("Command", create));
 create.payload.description += "x";
 assert.throws(() => validate("Command", create));
